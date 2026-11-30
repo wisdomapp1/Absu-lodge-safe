@@ -1,5 +1,5 @@
 import {
-  computeSplitAmounts,
+  computeDirectPlatformCharges,
   corsHeaders,
   getAuthenticatedUser,
   getServiceClient,
@@ -33,12 +33,20 @@ Deno.serve(async (req) => {
       return jsonResponse({ error: 'Forbidden: booking belongs to another student.' }, 403);
     }
 
-    // Idempotent check if already verified
-    if (booking.payment_status === 'held' || booking.status === 'awaiting_inspection') {
-      return jsonResponse({ verified: true, duplicate: true, booking });
+    const { data: property } = await supabase
+      .from('properties')
+      .select('id, title, landlord_id, landlord_name, landlord_phone')
+      .eq('id', booking.property_id)
+      .single();
+
+    const { data: landlord } = property?.landlord_id
+      ? await supabase.from('landlords').select('*').eq('id', property.landlord_id).single()
+      : { data: null };
+
+    if (booking.payment_status === 'held' || booking.status === 'awaiting_direct_rent_transfer') {
+      return jsonResponse({ verified: true, duplicate: true, booking, landlordBank: landlord });
     }
 
-    // Server-side verification directly against Paystack API (never trust client success callbacks)
     const psRes = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`, {
       headers: { Authorization: `Bearer ${paystackSecret}` },
     });
@@ -57,9 +65,17 @@ Deno.serve(async (req) => {
       return jsonResponse({ error: 'Amount mismatch during Paystack verification.' }, 400);
     }
 
+    const { data: room } = booking.room_id
+      ? await supabase.from('rooms').select('yearly_rent_kobo').eq('id', booking.room_id).single()
+      : { data: null };
+
+    const yearlyRentKobo = Number(room?.yearly_rent_kobo || Number(booking.agent_fee_kobo || 0) * 10);
+    const split = computeDirectPlatformCharges(yearlyRentKobo, {
+      inspectionFeeKobo: Number(booking.inspection_fee_kobo || 0),
+      infrastructureFeeKobo: Number(booking.infrastructure_fee_kobo || 300000),
+    });
+
     const paidAt = psData.data.paid_at || new Date().toISOString();
-    const splitAt = new Date(new Date(paidAt).getTime() + 48 * 60 * 60 * 1000).toISOString();
-    const split = computeSplitAmounts(Number(booking.agent_fee_kobo));
 
     await supabase.from('payments').upsert(
       {
@@ -69,21 +85,56 @@ Deno.serve(async (req) => {
         status: 'held',
         agent_share_kobo: split.agentShareKobo,
         sug_share_kobo: split.sugShareKobo,
-        platform_agent_share_kobo: split.platformAgentShareKobo,
-        platform_inspection_fee_kobo: split.platformInspectionFeeKobo,
+        platform_agent_share_kobo: split.techTeamShareKobo,
+        platform_inspection_fee_kobo: split.infrastructureFeeKobo,
         paid_at: paidAt,
-        split_at: splitAt,
       },
       { onConflict: 'paystack_reference' }
     );
 
+    // Record 40/35/25 Commission Allocations + 100% Infrastructure Fee Allocation
+    await supabase.from('commission_allocations').insert([
+      {
+        booking_reference: reference,
+        beneficiary_type: 'agent',
+        beneficiary_name: 'Verified Agent (40%)',
+        percentage_applied: 40,
+        amount_kobo: split.agentShareKobo,
+        payout_status: 'allocated',
+      },
+      {
+        booking_reference: reference,
+        beneficiary_type: 'sug',
+        beneficiary_name: 'ABSU SUG Treasury (35%)',
+        percentage_applied: 35,
+        amount_kobo: split.sugShareKobo,
+        payout_status: 'allocated',
+      },
+      {
+        booking_reference: reference,
+        beneficiary_type: 'tech_team',
+        beneficiary_name: 'Technical Team (25%)',
+        percentage_applied: 25,
+        amount_kobo: split.techTeamShareKobo,
+        payout_status: 'allocated',
+      },
+      {
+        booking_reference: reference,
+        beneficiary_type: 'infrastructure',
+        beneficiary_name: 'Platform Infrastructure Fee (100%)',
+        percentage_applied: 100,
+        amount_kobo: split.infrastructureFeeKobo,
+        payout_status: 'allocated',
+      },
+    ]);
+
     const { data: updatedBooking } = await supabase
       .from('bookings')
       .update({
-        status: 'awaiting_inspection',
+        status: 'awaiting_direct_rent_transfer',
         payment_status: 'held',
         paid_at: paidAt,
-        split_at: splitAt,
+        landlord_bank_unlocked_at: paidAt,
       })
       .eq('id', booking.id)
       .select('*')
@@ -92,7 +143,15 @@ Deno.serve(async (req) => {
     return jsonResponse({
       verified: true,
       booking: updatedBooking,
-      split_at: splitAt,
+      landlordBank: landlord
+        ? {
+            bank_name: landlord.bank_name,
+            account_name: landlord.account_name,
+            account_number: landlord.account_number,
+            full_name: landlord.full_name,
+            expected_rent_kobo: yearlyRentKobo,
+          }
+        : null,
     });
   } catch (err: any) {
     return jsonResponse({ error: err?.message || 'Verification failed.' }, 500);

@@ -15,6 +15,10 @@ export function isSugAdminRole(role?: string | null): boolean {
   return role === 'sug_admin' || role === 'sug_president';
 }
 
+export function isAnyAdminRole(role?: string | null): boolean {
+  return isSuperAdminRole(role) || isSugAdminRole(role);
+}
+
 export function normalizeRole(role?: string | null): UserRole {
   if (role === 'tech_manager' || role === 'tech_admin' || role === 'super_admin') {
     return 'super_admin';
@@ -52,6 +56,8 @@ export type AllowedAgentFeeNaira = (typeof ALLOWED_AGENT_FEES_NAIRA)[number];
 
 export type AvailabilityStatus = 'Available' | 'Unavailable';
 
+export type RoomStatus = 'Available' | 'Reserved' | 'Occupied' | 'Maintenance';
+
 export type LodgeStatus =
   | 'Draft'
   | 'Pending'
@@ -74,8 +80,12 @@ export type AgentStatus =
   | 'Banned';
 
 export type BookingStatus =
+  | 'Room Reserved'
   | 'Pending Payment'
   | 'Payment Failed'
+  | 'Platform Charges Paid'
+  | 'Awaiting Direct Rent Transfer'
+  | 'Rent Payment Verification'
   | 'Payment Successful'
   | 'Awaiting Inspection'
   | 'Inspection Scheduled'
@@ -87,6 +97,7 @@ export type BookingStatus =
   | 'Confirmed'
   | 'Settlement Processing'
   | 'Settled'
+  | 'Expired'
   | 'Cancelled';
 
 export type PaymentHoldStatus =
@@ -133,31 +144,40 @@ export type DisputeStatus =
   | 'Escalated'
   | 'Closed';
 
+export type MediaCategory = 'exterior' | 'room' | 'bathroom' | 'kitchen' | 'road';
+
 export interface PlatformSettings {
-  inspectionFeeKobo: number; // Fixed ₦3,000 = 300000 kobo (100% Platform Backend Management)
-  agentSharePct: number; // 40% of agent fee
-  sugSharePct: number; // 35% of agent fee
-  platformSharePct: number; // 25% of agent fee
-  holdDurationHours: number; // 48 hours
+  agentCommissionPct: number; // Default 10% of annual rent
+  inspectionFeeKobo: number; // Admin-configurable inspection fee (default ₦0)
+  infrastructureFeeKobo: number; // Admin-configurable platform infrastructure fee (default ₦3,000 = 300000 kobo)
+  reservationWindowMinutes: number; // Default 30 minutes atomic lock
+  agentSharePct: number; // 40% of agent commission
+  sugSharePct: number; // 35% of agent commission
+  platformSharePct: number; // 25% of agent commission (Technical Team)
+  holdDurationHours: number; // 48 hours settlement hold window
   maxCommissionPctOfRent: number;
   paymentMode: 'test_disabled' | 'paystack_test' | 'paystack_live';
   paystackPartnerApproved: boolean;
+  absuMainGateLat: number; // Admin-configurable ABSU Main Gate starting latitude
+  absuMainGateLng: number; // Admin-configurable ABSU Main Gate starting longitude
+  absuMainGateLabel: string; // Starting landmark label
   updatedAt: string;
 }
 
 export interface FinancialBreakdown {
-  yearlyRentKobo: number; // Paid DIRECT to landlord/caretaker after inspection (NEVER on platform)
-  agentCommissionKobo: number; // Agent fee
-  inspectionFeeKobo: number; // Fixed ₦3,000 (300000 kobo)
-  totalBookingFeeKobo: number; // agentCommissionKobo + inspectionFeeKobo
-  totalPayableKobo: number; // Amount payable now on platform (= totalBookingFeeKobo)
+  yearlyRentKobo: number; // Paid DIRECT to verified landlord bank account
+  agentCommissionKobo: number; // 10% of yearly rent
+  inspectionFeeKobo: number; // Admin-configurable optional inspection fee (default ₦0)
+  infrastructureFeeKobo: number; // ₦3,000 (300000 kobo) Platform Infrastructure Fee
+  totalBookingFeeKobo: number; // agentCommissionKobo + inspectionFeeKobo + infrastructureFeeKobo
+  totalPayableKobo: number; // Total Platform Charges payable online (= totalBookingFeeKobo)
   agentSharePct: number; // 40
   sugSharePct: number; // 35
-  platformSharePct: number; // 25
+  platformSharePct: number; // 25 (Tech Team)
   agentEarningsKobo: number; // 40% of agentCommissionKobo
   sugAllocationKobo: number; // 35% of agentCommissionKobo
-  platformAgentShareKobo: number; // 25% of agentCommissionKobo
-  platformInspectionFeeKobo: number; // 100% of inspectionFeeKobo
+  platformAgentShareKobo: number; // 25% of agentCommissionKobo (Technical Team)
+  platformInspectionFeeKobo: number; // infrastructureFeeKobo + inspectionFeeKobo
   platformTotalKobo: number; // platformAgentShareKobo + platformInspectionFeeKobo
   processingFeeEstimateKobo: number;
 }
@@ -185,7 +205,7 @@ export interface AgentProfile {
   email: string;
   absuId: string;
   ninLast4?: string;
-  ninProtectedRef?: string; // Never exposed in public queries
+  ninProtectedRef?: string;
   operatingArea: LocationArea;
   idDocumentName: string;
   idDocumentUrl?: string;
@@ -203,14 +223,72 @@ export interface AgentProfile {
   createdAt: string;
 }
 
+export interface LandlordRecord {
+  landlordId: string;
+  agentId: string;
+  agentUid: string;
+  fullName: string;
+  phone: string;
+  whatsappNumber?: string;
+  bankName: string;
+  accountNumber: string;
+  accountName: string;
+  verificationStatus: 'Pending Verification' | 'Verified' | 'Rejected' | 'Suspended';
+  consentDocUrl: string;
+  bankLocked: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LandlordBankChangeRequest {
+  requestId: string;
+  landlordId: string;
+  landlordName: string;
+  requestedByAgentId: string;
+  requestedByAgentName: string;
+  oldBank: { bankName: string; accountNumber: string; accountName: string };
+  newBank: { bankName: string; accountNumber: string; accountName: string };
+  reason: string;
+  status: 'pending' | 'approved' | 'rejected';
+  reviewedBy?: string;
+  reviewedAt?: string;
+  createdAt: string;
+}
+
 export interface PropertyMediaItem {
   id: string;
   type: 'image' | 'video';
+  category?: MediaCategory;
   url: string;
   cloudinaryPublicId?: string;
   caption: string;
   fileName: string;
   sizeBytes: number;
+}
+
+export interface RoomUnit {
+  roomId: string;
+  propertyId: string;
+  roomNumber: string;
+  roomType: PropertyCategory;
+  floorLabel: string;
+  yearlyRentKobo: number;
+  status: RoomStatus;
+  media: PropertyMediaItem[];
+  amenities: string[];
+  updatedAt: string;
+}
+
+export interface RoomReservation {
+  reservationId: string;
+  roomId: string;
+  propertyId: string;
+  studentUid: string;
+  status: 'active' | 'payment_verification' | 'confirmed' | 'expired' | 'released';
+  expiresAt: string;
+  lockPausedForVerification: boolean;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface PropertyReview {
@@ -225,6 +303,7 @@ export interface PropertyReview {
 
 export interface PropertyListing {
   propertyId: string;
+  landlordId?: string;
   agentUid: string;
   agentId: string;
   agentName: string;
@@ -233,10 +312,18 @@ export interface PropertyListing {
   locationArea: LocationArea;
   preciseAddress: string;
   coordinates: { lat: number; lng: number };
+  entranceVerified?: boolean;
+  startingLandmark?: string;
+  distanceFromGateKm?: number;
+  estimatedWalkMins?: number;
+  estimatedDriveMins?: number;
+  mapsVerificationStatus?: 'Verified Pin' | 'Pending Pin Audit';
+  lastVerifiedAt?: string;
   yearlyRentKobo: number;
   agentCommissionKobo: number;
   inspectionFeeKobo: number;
   availableRooms: number;
+  rooms: RoomUnit[];
   availabilityStatus: AvailabilityStatus;
   lodgeStatus: LodgeStatus;
   verificationStatus: VerificationStatus;
@@ -246,9 +333,13 @@ export interface PropertyListing {
   featured: boolean;
   coverImageUrl: string;
   media: PropertyMediaItem[];
+  roadMedia: PropertyMediaItem[];
   videoTourUrl?: string;
   description: string;
   amenities: string[];
+  electricityInfo?: string;
+  waterInfo?: string;
+  securityInfo?: string;
   landlordName: string;
   landlordPhone: string;
   caretakerName: string;
@@ -268,6 +359,46 @@ export interface InspectionContactDetails {
   submittedAt: string;
 }
 
+export interface LandlordPaymentReport {
+  reportId: string;
+  bookingReference: string;
+  roomId: string;
+  studentUid: string;
+  landlordId?: string;
+  expectedRentKobo: number;
+  amountTransferredKobo: number;
+  transferReference: string;
+  transferDate: string;
+  depositorName: string;
+  proofUrl?: string;
+  verificationStatus: 'pending_landlord_confirmation' | 'confirmed' | 'disputed' | 'admin_verified';
+  verifiedBy?: string;
+  verifiedAt?: string;
+  createdAt: string;
+}
+
+export interface LandlordConfirmationTokenRecord {
+  token: string;
+  bookingReference: string;
+  propertyId: string;
+  propertyTitle: string;
+  roomId: string;
+  roomNumber: string;
+  expectedRentKobo: number;
+  amountTransferredKobo: number;
+  transferReference: string;
+  transferDate: string;
+  depositorName: string;
+  studentName: string;
+  landlordName: string;
+  landlordPhone: string;
+  expiresAt: string;
+  usedAt?: string;
+  decision?: 'confirmed' | 'disputed';
+  decisionNote?: string;
+  createdAt: string;
+}
+
 export interface BookingRecord {
   bookingId: string;
   bookingReference: string;
@@ -282,18 +413,34 @@ export interface BookingRecord {
   propertyId: string;
   propertyTitle: string;
   propertyRoomType?: string;
+  roomId?: string;
+  roomNumber?: string;
+  reservationId?: string;
+  reservationExpiresAt?: string;
   propertyCoverUrl: string;
   locationArea: LocationArea;
   breakdown: FinancialBreakdown;
   status: BookingStatus;
   paymentStatus: 'Unpaid' | 'Held' | 'Test Paid' | 'Failed' | 'Refund Pending' | 'Refunded' | 'Settled';
   paymentHoldStatus: PaymentHoldStatus;
-  inspectionStatus: 'Pending Schedule' | 'Scheduled' | 'Completed' | 'Disputed';
+  inspectionRequested?: boolean;
+  inspectionStatus: 'Optional / Not Requested' | 'Pending Schedule' | 'Scheduled' | 'Completed' | 'Disputed';
   inspectionDate: string;
   inspectionTimeSlot?: InspectionTimeSlot | string;
   inspectionContact?: InspectionContactDetails;
+  landlordBankUnlocked?: {
+    landlordId?: string;
+    bankName: string;
+    accountName: string;
+    accountNumber: string;
+    landlordName: string;
+    expectedRentKobo: number;
+    unlockedAt: string;
+  };
+  landlordPaymentReport?: LandlordPaymentReport;
+  confirmationToken?: string;
   paidAt?: string;
-  splitAt?: string; // paidAt + 48 hours
+  splitAt?: string;
   confirmedAt?: string;
   autoConfirmed?: boolean;
   settlementAuthorizationCode?: string;
@@ -302,11 +449,34 @@ export interface BookingRecord {
   updatedAt: string;
 }
 
+export interface BeneficiaryAccount {
+  id: string;
+  beneficiaryType: 'agent' | 'sug' | 'tech_team' | 'infrastructure';
+  accountLabel: string;
+  bankName: string;
+  accountNumber: string;
+  accountName: string;
+  paystackRecipientCode?: string;
+  active: boolean;
+  updatedAt: string;
+}
+
+export interface CommissionAllocation {
+  allocationId: string;
+  bookingReference: string;
+  beneficiaryType: 'agent' | 'sug' | 'tech_team' | 'infrastructure';
+  beneficiaryName: string;
+  percentageApplied: number;
+  amountKobo: number;
+  payoutStatus: 'allocated' | 'processing' | 'paid' | 'failed' | 'reversed';
+  createdAt: string;
+}
+
 export interface SettlementTransferRecord {
   settlementId: string;
   bookingId: string;
   bookingReference: string;
-  recipientType: 'agent' | 'sug' | 'platform';
+  recipientType: 'agent' | 'sug' | 'platform' | 'infrastructure';
   recipientName: string;
   amountKobo: number;
   transferCode?: string;
@@ -389,13 +559,39 @@ export interface NotificationItem {
   category?: 'booking' | 'inspection' | 'dispute' | 'verification' | 'payment' | 'system';
 }
 
+export interface NotificationDeliveryLog {
+  logId: string;
+  recipientPhone: string;
+  recipientName: string;
+  channel: 'whatsapp' | 'sms' | 'in_app' | 'email';
+  templateName: string;
+  relatedBookingRef?: string;
+  status: 'queued' | 'sent' | 'failed' | 'unconfigured';
+  retryCount: number;
+  lastError?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface AuditLogEntry {
   logId: string;
   actorUid: string;
   actorName: string;
   actorRole: UserRole;
   action: string;
-  targetType: 'property' | 'agent' | 'booking' | 'dispute' | 'settings' | 'system' | 'payment' | 'user' | 'settlement' | 'refund';
+  targetType:
+    | 'property'
+    | 'room'
+    | 'landlord'
+    | 'agent'
+    | 'booking'
+    | 'dispute'
+    | 'settings'
+    | 'system'
+    | 'payment'
+    | 'user'
+    | 'settlement'
+    | 'refund';
   targetId: string;
   summary: string;
   createdAt: string;

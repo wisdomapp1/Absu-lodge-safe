@@ -300,7 +300,7 @@ export function AuthModal() {
                       <span>Student (Chinedu Okafor)</span>
                     </p>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      Book lodges, boarding form, confirm/refund
+                      Lock rooms, pay direct rent, receipts &amp; invoices
                     </p>
                   </button>
 
@@ -314,7 +314,7 @@ export function AuthModal() {
                       <span>Verified Agent (Emeka Nwosu)</span>
                     </p>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      My Lodges, Booking Alerts, 40% Earnings
+                      Lodges &amp; rooms, landlords, 40% commission
                     </p>
                   </button>
 
@@ -342,7 +342,7 @@ export function AuthModal() {
                       <span>Super Admin (Engr. Somto)</span>
                     </p>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      Agents KYC, 48h Splits, Refunds, Diagnostics
+                      Settings, Bank Changes, 48h Splits &amp; Confirmations
                     </p>
                   </button>
                 </div>

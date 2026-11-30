@@ -1,5 +1,5 @@
 import {
-  computeSplitAmounts,
+  computeDirectPlatformCharges,
   corsHeaders,
   getServiceClient,
   jsonResponse,
@@ -50,8 +50,14 @@ Deno.serve(async (req) => {
         .single();
       if (booking && booking.payment_status === 'unpaid') {
         const paidAt = event?.data?.paid_at || new Date().toISOString();
-        const splitAt = new Date(new Date(paidAt).getTime() + 48 * 60 * 60 * 1000).toISOString();
-        const split = computeSplitAmounts(Number(booking.agent_fee_kobo));
+        const { data: room } = booking.room_id
+          ? await supabase.from('rooms').select('yearly_rent_kobo').eq('id', booking.room_id).single()
+          : { data: null };
+        const yearlyRentKobo = Number(room?.yearly_rent_kobo || Number(booking.agent_fee_kobo || 0) * 10);
+        const split = computeDirectPlatformCharges(yearlyRentKobo, {
+          inspectionFeeKobo: Number(booking.inspection_fee_kobo || 0),
+          infrastructureFeeKobo: Number(booking.infrastructure_fee_kobo || 300000),
+        });
 
         await supabase.from('payments').upsert(
           {
@@ -61,16 +67,20 @@ Deno.serve(async (req) => {
             status: 'held',
             agent_share_kobo: split.agentShareKobo,
             sug_share_kobo: split.sugShareKobo,
-            platform_agent_share_kobo: split.platformAgentShareKobo,
-            platform_inspection_fee_kobo: split.platformInspectionFeeKobo,
+            platform_agent_share_kobo: split.techTeamShareKobo,
+            platform_inspection_fee_kobo: split.infrastructureFeeKobo,
             paid_at: paidAt,
-            split_at: splitAt,
           },
           { onConflict: 'paystack_reference' }
         );
         await supabase
           .from('bookings')
-          .update({ status: 'awaiting_inspection', payment_status: 'held', paid_at: paidAt, split_at: splitAt })
+          .update({
+            status: 'awaiting_direct_rent_transfer',
+            payment_status: 'held',
+            paid_at: paidAt,
+            landlord_bank_unlocked_at: paidAt,
+          })
           .eq('id', booking.id);
       }
     } else if (eventType === 'transfer.success' && event?.data?.transfer_code) {

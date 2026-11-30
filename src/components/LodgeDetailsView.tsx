@@ -1,22 +1,35 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   CalendarCheck,
   Check,
   ChevronLeft,
   ChevronRight,
+  DoorOpen,
+  Droplets,
   Flag,
   Lock,
-  MapPin,
   Play,
+  Shield,
   ShieldAlert,
   ShieldCheck,
   Star,
   UserCheck,
+  Zap,
 } from 'lucide-react';
 import { useMarketplace } from '../context/MarketplaceContext';
-import { calculateFinancialBreakdown, formatNairaFromKobo } from '../domain/finance';
+import { calculateDirectBookingBreakdown, formatNairaFromKobo } from '../domain/finance';
+import { MediaCategory } from '../domain/types';
 import { getOptimizedImageUrl, getOptimizedVideoUrl } from '../lib/cloudinary';
+import { LodgeDirectionsAndStreetView } from './GoogleMapsLodgeExperience';
+
+const GALLERY_CATEGORIES: { id: 'all' | MediaCategory; label: string }[] = [
+  { id: 'all', label: 'All Photos' },
+  { id: 'room', label: 'Rooms' },
+  { id: 'exterior', label: 'Exterior' },
+  { id: 'kitchen', label: 'Kitchen' },
+  { id: 'bathroom', label: 'Bathroom' },
+];
 
 export function LodgeDetailsView() {
   const {
@@ -26,24 +39,39 @@ export function LodgeDetailsView() {
     agents,
     reviews,
     bookings,
+    reservations,
     settings,
     currentUser,
     setAuthModalOpen,
-    setCheckoutProperty,
+    reserveRoomForStudent,
     submitPropertyReview,
     reportPropertyOrAgent,
+    showToast,
   } = useMarketplace();
 
   const property =
     properties.find((p) => p.propertyId === selectedPropertyId) || properties[0];
 
   const [activePhotoIndex, setActivePhotoIndex] = useState(0);
+  const [galleryFilter, setGalleryFilter] = useState<'all' | MediaCategory>('all');
+  const [selectedRoomId, setSelectedRoomId] = useState<string>('');
+  const [reserving, setReserving] = useState(false);
   const [showVideoModal, setShowVideoModal] = useState(false);
   const [reportTarget, setReportTarget] = useState<'property' | 'agent' | null>(null);
   const [reportReason, setReportReason] = useState('');
   const [reviewRating, setReviewRating] = useState(5);
   const [reviewComment, setReviewComment] = useState('');
   const touchStartX = useRef<number | null>(null);
+
+  const rooms = property?.rooms || [];
+
+  useEffect(() => {
+    if (!property) return;
+    setActivePhotoIndex(0);
+    setGalleryFilter('all');
+    const firstAvailable = rooms.find((r) => r.status === 'Available') || rooms[0];
+    setSelectedRoomId(firstAvailable?.roomId || '');
+  }, [property?.propertyId]);
 
   if (!property) {
     return (
@@ -60,20 +88,23 @@ export function LodgeDetailsView() {
     );
   }
 
-  const agent = agents.find((a) => a.agentId === property.agentId || a.ownerUid === property.agentUid);
-  const breakdown = calculateFinancialBreakdown(
-    property.yearlyRentKobo,
-    property.agentCommissionKobo,
-    settings
+  const selectedRoom = useMemo(
+    () => rooms.find((r) => r.roomId === selectedRoomId) || rooms.find((r) => r.status === 'Available') || rooms[0],
+    [rooms, selectedRoomId]
   );
+
+  const effectiveRentKobo = selectedRoom?.yearlyRentKobo || property.yearlyRentKobo;
+  const breakdown = calculateDirectBookingBreakdown(effectiveRentKobo, settings);
+  const agent = agents.find((a) => a.agentId === property.agentId || a.ownerUid === property.agentUid);
   const propertyReviews = reviews.filter((r) => r.propertyId === property.propertyId);
+
   const hasConfirmedBookingForUser = Boolean(
     currentUser &&
       bookings.some(
         (b) =>
           b.propertyId === property.propertyId &&
           b.studentUid === currentUser.uid &&
-          b.status === 'Settled'
+          (b.status === 'Settled' || b.status === 'Confirmed')
       )
   );
   const hasAnyBookingForUser = Boolean(
@@ -83,21 +114,48 @@ export function LodgeDetailsView() {
           b.propertyId === property.propertyId &&
           b.studentUid === currentUser.uid &&
           b.status !== 'Payment Failed' &&
-          b.status !== 'Cancelled'
+          b.status !== 'Cancelled' &&
+          b.status !== 'Pending Payment'
       )
   );
 
-  const photos = property.media.filter((m) => m.type === 'image');
+  const allPhotos = useMemo(() => property.media.filter((m) => m.type === 'image'), [property.media]);
+  const photos = useMemo(() => {
+    if (galleryFilter === 'all') return allPhotos;
+    const filtered = allPhotos.filter((m) => m.category === galleryFilter);
+    return filtered.length > 0 ? filtered : allPhotos;
+  }, [allPhotos, galleryFilter]);
+
   const safePhotoIdx = Math.min(activePhotoIndex, Math.max(0, photos.length - 1));
   const currentImage = getOptimizedImageUrl(
     photos[safePhotoIdx]?.url || property.coverImageUrl,
     1200
   );
 
+  const availableRoomsCount =
+    rooms.length > 0 ? rooms.filter((r) => r.status === 'Available').length : property.availableRooms;
+
   const isApproved =
     property.lodgeStatus === 'Approved' || property.verificationStatus === 'SUG Verified';
-  const isAvailable =
-    property.availabilityStatus === 'Available' && property.lodgeStatus !== 'Taken';
+  const isAvailable = availableRoomsCount > 0 && property.availabilityStatus === 'Available';
+
+  const isSelectedRoomHeldByCurrentUser = Boolean(
+    currentUser &&
+      selectedRoom &&
+      reservations.some(
+        (r) =>
+          r.roomId === selectedRoom.roomId &&
+          r.studentUid === currentUser.uid &&
+          r.status === 'active' &&
+          new Date(r.expiresAt).getTime() > Date.now()
+      )
+  );
+
+  const canBookSelectedRoom = Boolean(
+    isApproved &&
+      selectedRoom &&
+      (selectedRoom.status === 'Available' || isSelectedRoomHeldByCurrentUser)
+  );
 
   const handlePrevPhoto = () => {
     if (photos.length <= 1) return;
@@ -124,12 +182,21 @@ export function LodgeDetailsView() {
     touchStartX.current = null;
   };
 
-  const handleBookClick = () => {
+  const handleBookClick = async () => {
     if (!currentUser) {
       setAuthModalOpen(true);
       return;
     }
-    setCheckoutProperty(property);
+    if (!selectedRoom) {
+      showToast('error', 'Please select an available room unit first.');
+      return;
+    }
+    setReserving(true);
+    const res = await reserveRoomForStudent(property, selectedRoom);
+    setReserving(false);
+    if (!res.ok) {
+      showToast('error', res.error || 'Could not reserve room.');
+    }
   };
 
   const handleReviewSubmit = (e: React.FormEvent) => {
@@ -177,30 +244,30 @@ export function LodgeDetailsView() {
               <span aria-hidden="true">·</span>
               <span>{property.category}</span>
               <span aria-hidden="true">·</span>
-              <span>{property.availableRooms} rooms available</span>
+              <span>{availableRoomsCount} room{availableRoomsCount === 1 ? '' : 's'} available</span>
               <span aria-hidden="true">·</span>
               <span>Last confirmed: {property.lastConfirmedAt.slice(0, 10)}</span>
             </div>
             <h1 className="text-2xl sm:text-3xl font-display font-bold text-[#111827]">
               {property.title}
             </h1>
-            <div className="flex flex-wrap items-center gap-3">
+            <div className="flex flex-wrap items-center gap-4 text-xs">
               {isApproved ? (
-                <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#15803D] bg-green-50 border border-green-200 px-3 py-1 rounded-full">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-[#15803D]">
                   <ShieldCheck className="w-4 h-4" />
                   <span>SUG Approved Lodge</span>
-                </div>
+                </span>
               ) : (
-                <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-3 py-1 rounded-full">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-amber-800">
                   <Lock className="w-4 h-4" />
                   <span>Status: {property.lodgeStatus}</span>
-                </div>
+                </span>
               )}
               {property.landlordVerified && (
-                <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#111827] bg-slate-100 border border-slate-200 px-3 py-1 rounded-full">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-[#111827]">
                   <UserCheck className="w-4 h-4 text-[#16A34A]" />
-                  <span>Verified Landlord On File</span>
-                </div>
+                  <span>Verified Landlord Bank On File</span>
+                </span>
               )}
             </div>
           </div>
@@ -227,9 +294,30 @@ export function LodgeDetailsView() {
 
         {/* Main 2-column content + contiguous booking module */}
         <div className="grid lg:grid-cols-12 gap-8 items-start">
-          {/* Left Column: Swipeable Gallery, Video, Description, Amenities, Privacy, Reviews */}
+          {/* Left Column */}
           <div className="lg:col-span-7 space-y-8">
+            {/* Categorized Photo Gallery + Video Walkthrough */}
             <div className="space-y-3">
+              <div className="flex flex-wrap items-center gap-2">
+                {GALLERY_CATEGORIES.map((cat) => (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    onClick={() => {
+                      setGalleryFilter(cat.id);
+                      setActivePhotoIndex(0);
+                    }}
+                    className={`px-3 py-1.5 text-xs font-semibold rounded-xl border transition-colors ${
+                      galleryFilter === cat.id
+                        ? 'bg-[#16A34A] text-white border-[#16A34A]'
+                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-[#16A34A]'
+                    }`}
+                  >
+                    {cat.label}
+                  </button>
+                ))}
+              </div>
+
               <div
                 onTouchStart={handleTouchStart}
                 onTouchEnd={handleTouchEnd}
@@ -262,6 +350,7 @@ export function LodgeDetailsView() {
                     </button>
                     <span className="absolute bottom-4 left-4 px-2.5 py-1 bg-black/70 text-white text-xs font-mono rounded-lg">
                       {safePhotoIdx + 1} / {photos.length}
+                      {photos[safePhotoIdx]?.category ? ` · ${photos[safePhotoIdx].category}` : ''}
                     </span>
                   </>
                 )}
@@ -301,11 +390,130 @@ export function LodgeDetailsView() {
               )}
             </div>
 
-            <div className="space-y-3">
-              <h2 className="text-lg font-display font-bold text-[#111827]">
-                About This Lodge
-              </h2>
-              <p className="text-sm text-slate-700 leading-relaxed">{property.description}</p>
+            {/* Individual Room Unit Selector */}
+            <section className="border border-slate-200 rounded-2xl p-5 space-y-4 bg-slate-50/70">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-lg font-display font-bold text-[#111827] flex items-center gap-2">
+                    <DoorOpen className="w-5 h-5 text-[#16A34A]" />
+                    <span>Select Your Room Unit</span>
+                  </h2>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    Pick a specific room below to calculate your Platform Charges and start a 30-minute reservation hold.
+                  </p>
+                </div>
+                <span className="text-xs font-mono font-semibold text-[#15803D]">
+                  {availableRoomsCount} of {rooms.length || property.availableRooms} Available
+                </span>
+              </div>
+
+              {rooms.length === 0 ? (
+                <p className="text-xs text-slate-600">Standard room allocation assigned on booking.</p>
+              ) : (
+                <div className="grid sm:grid-cols-2 gap-3">
+                  {rooms.map((rm) => {
+                    const heldByMe = Boolean(
+                      currentUser &&
+                        reservations.some(
+                          (r) =>
+                            r.roomId === rm.roomId &&
+                            r.studentUid === currentUser.uid &&
+                            r.status === 'active' &&
+                            new Date(r.expiresAt).getTime() > Date.now()
+                        )
+                    );
+                    const selectable = rm.status === 'Available' || heldByMe;
+                    const isSelected = selectedRoom?.roomId === rm.roomId;
+
+                    return (
+                      <button
+                        key={rm.roomId}
+                        type="button"
+                        disabled={!selectable}
+                        onClick={() => setSelectedRoomId(rm.roomId)}
+                        className={`text-left p-4 rounded-xl border-2 transition-all space-y-2 ${
+                          isSelected
+                            ? 'border-[#16A34A] bg-white shadow-sm'
+                            : selectable
+                            ? 'border-slate-200 bg-white hover:border-[#16A34A]/50'
+                            : 'border-slate-200 bg-slate-100 opacity-65 cursor-not-allowed'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-sm font-display font-bold text-[#111827]">
+                            {rm.roomNumber}
+                          </span>
+                          <span
+                            className={`text-[11px] font-bold ${
+                              rm.status === 'Available'
+                                ? 'text-[#15803D]'
+                                : rm.status === 'Reserved'
+                                ? 'text-amber-700'
+                                : 'text-rose-700'
+                            }`}
+                          >
+                            {heldByMe ? 'Locked by You' : rm.status}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-600">
+                          {rm.floorLabel} · {rm.roomType}
+                        </p>
+                        <p className="text-sm font-mono font-bold text-[#111827] tabular-nums">
+                          {formatNairaFromKobo(rm.yearlyRentKobo)}{' '}
+                          <span className="text-[11px] font-normal text-slate-500">/ yr</span>
+                        </p>
+                        {rm.amenities.length > 0 && (
+                          <p className="text-[11px] text-slate-500 truncate">
+                            {rm.amenities.join(' · ')}
+                          </p>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
+            {/* About + Utilities & Security */}
+            <div className="space-y-4">
+              <div className="space-y-2">
+                <h2 className="text-lg font-display font-bold text-[#111827]">
+                  About This Lodge
+                </h2>
+                <p className="text-sm text-slate-700 leading-relaxed">{property.description}</p>
+              </div>
+
+              {(property.electricityInfo || property.waterInfo || property.securityInfo) && (
+                <div className="grid sm:grid-cols-3 gap-3 text-xs">
+                  {property.electricityInfo && (
+                    <div className="border border-slate-200 rounded-xl p-3.5 bg-slate-50 space-y-1">
+                      <p className="font-semibold text-[#111827] flex items-center gap-1.5">
+                        <Zap className="w-3.5 h-3.5 text-[#16A34A]" />
+                        <span>Power Supply</span>
+                      </p>
+                      <p className="text-slate-600">{property.electricityInfo}</p>
+                    </div>
+                  )}
+                  {property.waterInfo && (
+                    <div className="border border-slate-200 rounded-xl p-3.5 bg-slate-50 space-y-1">
+                      <p className="font-semibold text-[#111827] flex items-center gap-1.5">
+                        <Droplets className="w-3.5 h-3.5 text-[#16A34A]" />
+                        <span>Water Supply</span>
+                      </p>
+                      <p className="text-slate-600">{property.waterInfo}</p>
+                    </div>
+                  )}
+                  {property.securityInfo && (
+                    <div className="border border-slate-200 rounded-xl p-3.5 bg-slate-50 space-y-1">
+                      <p className="font-semibold text-[#111827] flex items-center gap-1.5">
+                        <Shield className="w-3.5 h-3.5 text-[#16A34A]" />
+                        <span>Security</span>
+                      </p>
+                      <p className="text-slate-600">{property.securityInfo}</p>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="space-y-3">
@@ -325,24 +533,24 @@ export function LodgeDetailsView() {
               </div>
             </div>
 
+            {/* Live Google Maps Directions + Street View + Distinct Agent Road Media */}
+            <LodgeDirectionsAndStreetView
+              property={property}
+              originLat={settings.absuMainGateLat}
+              originLng={settings.absuMainGateLng}
+              originLabel={settings.absuMainGateLabel}
+            />
+
             {/* Privacy Protection for Landlord & Caretaker Details */}
-            <div className="border border-slate-200 rounded-2xl p-5 space-y-4 bg-slate-50/70">
-              <div className="flex items-center justify-between gap-4">
-                <div className="flex items-center gap-2 text-[#111827] font-display font-bold">
-                  <MapPin className="w-4 h-4 text-[#16A34A]" />
-                  <span>Location &amp; Landlord Privacy Protection</span>
-                </div>
-                <span className="text-xs font-mono text-slate-500">
-                  {property.coordinates.lat.toFixed(4)}°N, {property.coordinates.lng.toFixed(4)}°E
-                </span>
-              </div>
-              <p className="text-sm text-slate-700">
-                <strong>Approved Axis:</strong> {property.locationArea}, Uturu
+            <div className="border border-slate-200 rounded-2xl p-5 space-y-3 bg-slate-50/70">
+              <p className="text-sm font-display font-bold text-[#111827] flex items-center gap-2">
+                <Lock className="w-4 h-4 text-[#16A34A]" />
+                <span>Landlord Bank &amp; Contact Privacy Protection</span>
               </p>
               {hasAnyBookingForUser ? (
                 <div className="bg-white border border-green-200 rounded-xl p-4 text-xs text-slate-700 space-y-1.5">
                   <p className="font-semibold text-[#15803D]">
-                    Inspection Address &amp; Verified Property Contacts Unlocked:
+                    Address &amp; Verified Property Contacts Unlocked for Your Booking:
                   </p>
                   <p>
                     <strong>Address:</strong> {property.preciseAddress}
@@ -355,30 +563,10 @@ export function LodgeDetailsView() {
                   </p>
                 </div>
               ) : (
-                <div className="bg-white border border-slate-200 rounded-xl p-3.5 text-xs text-slate-600 flex items-start gap-2.5">
-                  <Lock className="w-4 h-4 text-slate-500 shrink-0 mt-0.5" />
-                  <p>
-                    Landlord and caretaker phone numbers and exact unit numbers are hidden before booking to prevent off-platform bypass scams and protect property owners. They unlock automatically after booking.
-                  </p>
-                </div>
-              )}
-
-              <div className="bg-white border border-slate-200 rounded-xl p-4">
-                <p className="text-xs font-medium text-slate-500 mb-3">
-                  ABSU Uturu Campus Accommodation Zones
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  Verified Landlord Bank Account details, phone numbers, and exact unit contacts stay hidden until your Platform Charges clear online—preventing off-platform fraud and guaranteeing room reservation locking.
                 </p>
-                <svg viewBox="0 0 600 170" className="w-full h-36 rounded-lg bg-green-50/50 border border-slate-200">
-                  <path d="M 30 105 Q 220 85 360 100 T 570 85" stroke="#94a3b8" strokeWidth="6" fill="none" />
-                  <circle cx="110" cy="95" r="9" fill={property.locationArea === 'Okigwe Road' ? '#16A34A' : '#cbd5e1'} />
-                  <text x="110" y="128" textAnchor="middle" fontSize="11" fill="#111827">Okigwe Road</text>
-                  <circle cx="240" cy="90" r="9" fill={property.locationArea === 'School Gate' ? '#16A34A' : '#cbd5e1'} />
-                  <text x="240" y="122" textAnchor="middle" fontSize="11" fill="#111827">School Gate</text>
-                  <circle cx="370" cy="70" r="10" fill={property.locationArea === 'ABSU Gate' ? '#16A34A' : '#cbd5e1'} />
-                  <text x="370" y="48" textAnchor="middle" fontSize="11" fontWeight="bold" fill="#111827">ABSU Gate</text>
-                  <circle cx="500" cy="85" r="9" fill={property.locationArea === 'Uturu' ? '#16A34A' : '#cbd5e1'} />
-                  <text x="500" y="118" textAnchor="middle" fontSize="11" fill="#111827">Uturu Axis</text>
-                </svg>
-              </div>
+              )}
             </div>
 
             {/* Verified Student Reviews */}
@@ -388,7 +576,7 @@ export function LodgeDetailsView() {
                   Verified Student Reviews ({propertyReviews.length})
                 </h2>
                 <span className="text-xs text-slate-500">
-                  Only students who completed physical inspection
+                  From verified ABSU student tenants
                 </span>
               </div>
 
@@ -443,7 +631,7 @@ export function LodgeDetailsView() {
                     onChange={(e) => setReviewComment(e.target.value)}
                     required
                     rows={2}
-                    placeholder="Share how the physical inspection compared to photos and amenities..."
+                    placeholder="Share how the room, utilities, and move-in experience compared to photos..."
                     className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl bg-white"
                   />
                   <button
@@ -457,43 +645,56 @@ export function LodgeDetailsView() {
             </div>
           </div>
 
-          {/* Right Column: Contiguous Price Breakdown & Booking Module */}
+          {/* Right Column: Contiguous Price Breakdown & Room Reservation Module */}
           <aside className="lg:col-span-5 lg:sticky lg:top-24 space-y-6">
             <div className="border border-slate-200 rounded-2xl p-6 bg-white space-y-5 shadow-sm">
               <div>
                 <p className="text-xs font-semibold text-[#16A34A] uppercase tracking-wide">
-                  Transparent Fee Breakdown
+                  Direct Online Booking Breakdown
                 </p>
                 <h2 className="text-lg font-display font-bold text-[#111827] mt-1">
-                  Pay Booking Fee Now · Pay Rent Direct Later
+                  {selectedRoom ? `${selectedRoom.roomNumber} · ${selectedRoom.roomType}` : property.category}
                 </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Pay Platform Charges now to unlock Verified Landlord Bank Details.
+                </p>
               </div>
 
               <dl className="space-y-3 text-sm border-y border-slate-200 py-4">
                 <div className="flex items-center justify-between">
-                  <dt className="text-slate-600">Annual Rent (Direct to Landlord)</dt>
+                  <dt className="text-slate-600">Annual Rent (Direct to Verified Landlord)</dt>
                   <dd className="font-mono font-semibold text-[#111827] tabular-nums">
                     {formatNairaFromKobo(breakdown.yearlyRentKobo)}
                   </dd>
                 </div>
                 <div className="flex items-center justify-between">
-                  <dt className="text-slate-600">Agent Fee</dt>
+                  <dt className="text-slate-600">
+                    Agent Commission ({settings.agentCommissionPct}%)
+                  </dt>
                   <dd className="font-mono font-semibold text-[#111827] tabular-nums">
                     {formatNairaFromKobo(breakdown.agentCommissionKobo)}
                   </dd>
                 </div>
                 <div className="flex items-center justify-between">
-                  <dt className="text-slate-600">Inspection Fee</dt>
+                  <dt className="text-slate-600">Platform Infrastructure Fee</dt>
+                  <dd className="font-mono font-semibold text-[#111827] tabular-nums">
+                    {formatNairaFromKobo(breakdown.infrastructureFeeKobo)}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between">
+                  <dt className="text-slate-600">
+                    Inspection Fee ({breakdown.inspectionFeeKobo === 0 ? 'Optional' : 'Configured'})
+                  </dt>
                   <dd className="font-mono font-semibold text-[#111827] tabular-nums">
                     {formatNairaFromKobo(breakdown.inspectionFeeKobo)}
                   </dd>
                 </div>
                 <div className="flex items-center justify-between pt-3 border-t border-slate-100 text-base">
                   <dt className="font-display font-bold text-[#111827]">
-                    Total Booking Fee (Pay Now)
+                    Total Platform Charges (Pay Now)
                   </dt>
                   <dd className="font-mono font-bold text-[#16A34A] tabular-nums">
-                    {formatNairaFromKobo(breakdown.totalBookingFeeKobo)}
+                    {formatNairaFromKobo(breakdown.totalPayableKobo)}
                   </dd>
                 </div>
               </dl>
@@ -501,17 +702,20 @@ export function LodgeDetailsView() {
               <div className="bg-amber-50 border border-amber-200 rounded-xl p-3.5 text-xs text-amber-950 flex items-start gap-2.5 leading-relaxed">
                 <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
                 <p className="font-medium">
-                  Rent is paid DIRECT to the landlord or caretaker after inspection, with a receipt. The agent must never collect rent.
+                  Verified Landlord Bank Details unlock right after Platform Charges clear. Transfer Annual Rent directly to the landlord—never pay rent to an agent.
                 </p>
               </div>
 
-              {isApproved && isAvailable ? (
+              {canBookSelectedRoom ? (
                 <button
                   type="button"
+                  disabled={reserving}
                   onClick={handleBookClick}
-                  className="w-full py-3.5 px-5 min-h-[48px] bg-[#16A34A] hover:bg-[#15803D] text-white text-sm font-bold rounded-xl transition-colors"
+                  className="w-full py-3.5 px-5 min-h-[48px] bg-[#16A34A] hover:bg-[#15803D] text-white text-sm font-bold rounded-xl transition-colors disabled:opacity-60"
                 >
-                  BOOK LODGE ({formatNairaFromKobo(breakdown.totalBookingFeeKobo)})
+                  {reserving
+                    ? `Locking ${selectedRoom?.roomNumber || 'Room'}...`
+                    : `Reserve ${selectedRoom?.roomNumber || 'Room'} & Pay Platform Charges (${formatNairaFromKobo(breakdown.totalPayableKobo)})`}
                 </button>
               ) : (
                 <button
@@ -519,13 +723,19 @@ export function LodgeDetailsView() {
                   disabled
                   className="w-full py-3.5 px-5 min-h-[48px] bg-slate-200 text-slate-500 text-sm font-bold rounded-xl cursor-not-allowed"
                 >
-                  {!isApproved ? 'Awaiting SUG Approval' : 'Currently Taken / Unavailable'}
+                  {!isApproved
+                    ? 'Awaiting SUG Approval'
+                    : !isAvailable
+                    ? 'All Rooms Occupied / Unavailable'
+                    : `${selectedRoom?.roomNumber || 'Selected Room'} Is Currently ${selectedRoom?.status || 'Unavailable'}`}
                 </button>
               )}
 
               <div className="flex items-center gap-2 text-xs text-slate-600 pt-1">
                 <CalendarCheck className="w-4 h-4 text-[#16A34A] shrink-0" />
-                <span>48-hour payment protection hold · Full refund if agent fails inspection.</span>
+                <span>
+                  {settings.reservationWindowMinutes}-minute atomic room lock · Physical inspection optional · 48-hour payment protection.
+                </span>
               </div>
             </div>
 
@@ -549,13 +759,13 @@ export function LodgeDetailsView() {
                     </p>
                   </div>
                 </div>
-                <span className="text-xs font-semibold text-[#15803D] bg-green-50 border border-green-200 px-2.5 py-0.5 rounded-full">
+                <span className="text-xs font-semibold text-[#15803D]">
                   {agent?.status || 'Approved'}
                 </span>
               </div>
               <div className="text-xs text-slate-600 space-y-1 pt-1 border-t border-slate-200">
                 <p>
-                  Completed Inspections:{' '}
+                  Completed Bookings:{' '}
                   <span className="font-mono font-semibold text-[#111827]">
                     {agent?.completedInspections ?? 0}
                   </span>{' '}
@@ -609,9 +819,7 @@ export function LodgeDetailsView() {
                   />
                   <div className="relative z-10 space-y-2 max-w-md">
                     <Play className="w-10 h-10 mx-auto text-[#16A34A]" />
-                    <p className="text-sm font-semibold">
-                      MP4 Walkthrough Preview
-                    </p>
+                    <p className="text-sm font-semibold">MP4 Walkthrough Preview</p>
                     <p className="text-xs text-slate-200">
                       Walkthrough videos uploaded by agents stream directly via Cloudinary CDN when configured.
                     </p>
@@ -646,7 +854,7 @@ export function LodgeDetailsView() {
                 rows={3}
                 value={reportReason}
                 onChange={(e) => setReportReason(e.target.value)}
-                placeholder="e.g., Agent demanded extra fee or rent payment before inspection..."
+                placeholder="e.g., Agent demanded extra fee or rent payment..."
                 className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl"
               />
             </div>

@@ -2,8 +2,12 @@ import type { BookingStatus, UserRole } from './types.ts';
 import { isSugAdminRole, isSuperAdminRole } from './types.ts';
 
 export const ALL_BOOKING_STATUSES: BookingStatus[] = [
+  'Room Reserved',
   'Pending Payment',
   'Payment Failed',
+  'Platform Charges Paid',
+  'Awaiting Direct Rent Transfer',
+  'Rent Payment Verification',
   'Payment Successful',
   'Awaiting Inspection',
   'Inspection Scheduled',
@@ -15,23 +19,50 @@ export const ALL_BOOKING_STATUSES: BookingStatus[] = [
   'Confirmed',
   'Settlement Processing',
   'Settled',
+  'Expired',
   'Cancelled',
 ];
 
 const ALLOWED_TRANSITIONS: Record<BookingStatus, BookingStatus[]> = {
-  'Pending Payment': ['Payment Successful', 'Payment Failed', 'Cancelled'],
-  'Payment Failed': ['Pending Payment', 'Cancelled'],
-  'Payment Successful': ['Awaiting Inspection'],
+  'Room Reserved': ['Pending Payment', 'Awaiting Direct Rent Transfer', 'Platform Charges Paid', 'Expired', 'Cancelled'],
+  'Pending Payment': [
+    'Platform Charges Paid',
+    'Awaiting Direct Rent Transfer',
+    'Payment Successful',
+    'Payment Failed',
+    'Expired',
+    'Cancelled',
+  ],
+  'Payment Failed': ['Pending Payment', 'Room Reserved', 'Expired', 'Cancelled'],
+  'Platform Charges Paid': ['Awaiting Direct Rent Transfer', 'Rent Payment Verification', 'Dispute Requested'],
+  'Awaiting Direct Rent Transfer': [
+    'Rent Payment Verification',
+    'Inspection Scheduled',
+    'Confirmed',
+    'Dispute Requested',
+    'Expired',
+    'Cancelled',
+  ],
+  'Rent Payment Verification': ['Confirmed', 'Dispute Requested', 'Under SUG Review', 'Settled'],
+  'Payment Successful': ['Awaiting Inspection', 'Awaiting Direct Rent Transfer'],
   'Awaiting Inspection': ['Inspection Scheduled', 'Confirmed', 'Dispute Requested', 'Cancelled'],
-  'Inspection Scheduled': ['Confirmed', 'Dispute Requested'],
-  'Dispute Requested': ['Under SUG Review', 'Refund Processing'],
-  'Under SUG Review': ['Refund Approved', 'Refund Processing', 'Awaiting Inspection', 'Inspection Scheduled'],
+  'Inspection Scheduled': ['Confirmed', 'Dispute Requested', 'Awaiting Direct Rent Transfer'],
+  'Dispute Requested': ['Under SUG Review', 'Refund Processing', 'Confirmed'],
+  'Under SUG Review': [
+    'Refund Approved',
+    'Refund Processing',
+    'Awaiting Inspection',
+    'Inspection Scheduled',
+    'Awaiting Direct Rent Transfer',
+    'Confirmed',
+  ],
   'Refund Approved': ['Refund Processing', 'Refunded'],
   'Refund Processing': ['Refunded'],
   Refunded: [],
   Confirmed: ['Settlement Processing', 'Settled'],
   'Settlement Processing': ['Settled'],
   Settled: [],
+  Expired: [],
   Cancelled: [],
 };
 
@@ -52,33 +83,47 @@ export function canTransitionBooking(
   const isSug = isSugAdminRole(actorRole);
   const isSuper = isSuperAdminRole(actorRole);
 
-  // Strict permission checks
-  if (key === 'Pending Payment->Payment Successful' || key === 'Pending Payment->Payment Failed') {
+  if (
+    to === 'Platform Charges Paid' ||
+    to === 'Awaiting Direct Rent Transfer' ||
+    to === 'Payment Successful' ||
+    to === 'Payment Failed' ||
+    to === 'Pending Payment'
+  ) {
     if (actorRole === 'student' || isSuper || isSug) return { allowed: true };
   }
+
+  if (to === 'Rent Payment Verification') {
+    if (actorRole === 'student' || isSuper || isSug) return { allowed: true };
+  }
+
   if (key === 'Payment Successful->Awaiting Inspection') {
     if (actorRole === 'student' || isSuper || isSug) return { allowed: true };
   }
-  if (key === 'Awaiting Inspection->Inspection Scheduled') {
+
+  if (to === 'Inspection Scheduled') {
     if (actorRole === 'student' || actorRole === 'agent' || isSuper || isSug) return { allowed: true };
   }
-  if (key === 'Awaiting Inspection->Confirmed' || key === 'Inspection Scheduled->Confirmed') {
-    if (actorRole === 'student' || isSuper) return { allowed: true };
+
+  if (to === 'Confirmed') {
+    if (from === 'Rent Payment Verification') {
+      if (isSuper || isSug || actorRole === 'student') return { allowed: true };
+    }
+    if (actorRole === 'student' || isSuper || isSug) return { allowed: true };
   }
-  if (key === 'Awaiting Inspection->Dispute Requested' || key === 'Inspection Scheduled->Dispute Requested') {
-    if (actorRole === 'student') return { allowed: true };
+
+  if (to === 'Dispute Requested') {
+    if (actorRole === 'student' || isSuper || isSug) return { allowed: true };
   }
+
   if (key === 'Dispute Requested->Under SUG Review' || key === 'Dispute Requested->Refund Processing') {
     if (actorRole === 'student' || isSug || isSuper) return { allowed: true };
   }
-  if (
-    key === 'Under SUG Review->Refund Approved' ||
-    key === 'Under SUG Review->Refund Processing' ||
-    key === 'Under SUG Review->Awaiting Inspection' ||
-    key === 'Under SUG Review->Inspection Scheduled'
-  ) {
+
+  if (from === 'Under SUG Review' && to !== 'Refunded') {
     if (isSug || isSuper) return { allowed: true };
   }
+
   // CRITICAL: Only Super Admin executes Paystack refunds or settlements (SUG Admin CANNOT initiate refunds or bank transfers)
   if (
     key === 'Refund Approved->Refund Processing' ||
@@ -91,18 +136,21 @@ export function canTransitionBooking(
       reason: 'Only Super Admin can initiate or finalize refund transfers with Paystack.',
     };
   }
+
   if (
     key === 'Confirmed->Settlement Processing' ||
     key === 'Confirmed->Settled' ||
-    key === 'Settlement Processing->Settled'
+    key === 'Settlement Processing->Settled' ||
+    key === 'Rent Payment Verification->Settled'
   ) {
     if (isSuper) return { allowed: true };
     return {
       allowed: false,
-      reason: 'Settlement payouts are processed strictly after the 48-hour hold by scheduled Super Admin jobs.',
+      reason: 'Settlement payouts are processed strictly by Super Admin.',
     };
   }
-  if (key === 'Pending Payment->Cancelled' || key === 'Payment Failed->Cancelled' || key === 'Awaiting Inspection->Cancelled') {
+
+  if (to === 'Cancelled' || to === 'Expired') {
     if (actorRole === 'student' || isSug || isSuper) return { allowed: true };
   }
 
@@ -113,5 +161,5 @@ export function canTransitionBooking(
 }
 
 export function isTerminalBookingStatus(status: BookingStatus): boolean {
-  return status === 'Settled' || status === 'Refunded' || status === 'Cancelled';
+  return status === 'Settled' || status === 'Refunded' || status === 'Cancelled' || status === 'Expired';
 }

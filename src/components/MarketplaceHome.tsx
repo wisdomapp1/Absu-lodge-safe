@@ -1,7 +1,8 @@
 import React, { useMemo, useState } from 'react';
 import {
+  Building2,
   CheckCircle2,
-  ClipboardCheck,
+  CreditCard,
   Lock,
   RefreshCw,
   Search,
@@ -10,7 +11,7 @@ import {
 } from 'lucide-react';
 import { useMarketplace } from '../context/MarketplaceContext';
 import { IMAGES } from '../data/seedData';
-import { nairaToKobo } from '../domain/finance';
+import { formatNairaFromKobo, nairaToKobo } from '../domain/finance';
 import { isSuperAdminRole, LocationArea, PropertyCategory } from '../domain/types';
 import { RENT_PROTECTION_BANNER_TEXT } from '../domain/validation';
 import { LodgeCard } from './LodgeCard';
@@ -21,6 +22,8 @@ const LOCATIONS: Array<LocationArea | 'All'> = [
   'ABSU Gate',
   'Uturu',
   'Okigwe Road',
+  'Back Gate',
+  'Inside School',
 ];
 
 const CATEGORIES: Array<PropertyCategory | 'All'> = [
@@ -36,6 +39,7 @@ export function MarketplaceHome() {
   const {
     properties,
     agents,
+    settings,
     openPropertyDetails,
     announcements,
     setActivePage,
@@ -51,6 +55,7 @@ export function MarketplaceHome() {
   const [categoryFilter, setCategoryFilter] = useState<PropertyCategory | 'All'>('All');
   const [minRentNaira, setMinRentNaira] = useState('');
   const [maxRentNaira, setMaxRentNaira] = useState('');
+  const [onlyAvailable, setOnlyAvailable] = useState(false);
   const [sortBy, setSortBy] = useState<'newest' | 'lowest'>('newest');
 
   const publicProperties = useMemo(
@@ -77,6 +82,7 @@ export function MarketplaceHome() {
     const list = publicProperties.filter((p) => {
       if (locationFilter !== 'All' && p.locationArea !== locationFilter) return false;
       if (categoryFilter !== 'All' && p.category !== categoryFilter) return false;
+      if (onlyAvailable && p.availableRooms <= 0) return false;
       if (p.yearlyRentKobo < minKobo || p.yearlyRentKobo > maxKobo) return false;
       if (
         q &&
@@ -99,6 +105,7 @@ export function MarketplaceHome() {
     searchQuery,
     locationFilter,
     categoryFilter,
+    onlyAvailable,
     minRentNaira,
     maxRentNaira,
     sortBy,
@@ -110,11 +117,21 @@ export function MarketplaceHome() {
     setCategoryFilter('All');
     setMinRentNaira('');
     setMaxRentNaira('');
+    setOnlyAvailable(false);
     setSortBy('newest');
   };
 
   const getAgentMeta = (agentId: string, agentUid: string) =>
     agents.find((a) => a.agentId === agentId || a.ownerUid === agentUid);
+
+  const totalOpenRooms = useMemo(
+    () =>
+      publicProperties.reduce(
+        (sum, p) => sum + (p.rooms?.filter((r) => r.status === 'Available').length ?? p.availableRooms),
+        0
+      ),
+    [publicProperties]
+  );
 
   return (
     <div className="bg-white">
@@ -139,15 +156,13 @@ export function MarketplaceHome() {
             <div className="lg:col-span-7 flex flex-col justify-between gap-6">
               <div className="space-y-4">
                 <p className="text-xs font-semibold tracking-wide text-[#15803D]">
-                  Abia State University · Uturu · Official SUG Student Accommodation
+                  Abia State University · Uturu · Direct Online Student Accommodation
                 </p>
                 <h1 className="text-3xl sm:text-4xl lg:text-5xl font-display font-bold tracking-tight text-[#111827] leading-[1.12] [text-wrap:balance]">
-                  Find Your ABSU Lodge. Inspect First. Never Lose Rent.
+                  Book Your ABSU Lodge Online. Lock Your Room. Pay Landlord Direct.
                 </h1>
                 <p className="text-base text-slate-600 max-w-2xl leading-relaxed">
-                  Browse SUG-approved lodges around Uturu, School Gate, ABSU Gate, and Okigwe Road.
-                  Pay ONLY the Agent Fee plus ₦3,000 Inspection Fee online under a 48-hour protection
-                  hold—then pay annual rent directly to the landlord or caretaker with a receipt.
+                  Browse SUG-approved Uturu lodges with individual room availability, walkthrough videos, and Google Maps walking directions. Pay ONLY Platform Charges ({settings.agentCommissionPct}% Commission + {formatNairaFromKobo(settings.infrastructureFeeKobo)} Infrastructure Fee) online to lock your room for {settings.reservationWindowMinutes} minutes—then transfer Annual Rent directly to the unlocked verified landlord bank account. Physical inspection is optional.
                 </p>
               </div>
 
@@ -216,7 +231,7 @@ export function MarketplaceHome() {
                   </button>
                 )}
                 <span className="text-slate-600 text-xs">
-                  Fixed inspection fee: <strong className="font-mono text-[#111827]">₦3,000</strong> · 48-hour payment protection
+                  Platform charges: <strong className="font-mono text-[#111827]">{settings.agentCommissionPct}% + {formatNairaFromKobo(settings.infrastructureFeeKobo)}</strong> · {settings.reservationWindowMinutes}-min room lock · Inspection optional
                 </span>
               </div>
             </div>
@@ -231,10 +246,10 @@ export function MarketplaceHome() {
                 />
                 <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/95 via-black/75 to-transparent pt-12 p-5 text-white">
                   <p className="text-xs font-semibold text-emerald-300">
-                    Direct Rent Protection Guarantee
+                    Direct Bank Unlock · Book From Your Phone
                   </p>
                   <p className="text-sm font-semibold mt-0.5 text-white">
-                    Rent is paid DIRECT to the landlord or caretaker after inspection, with a receipt.
+                    Pay Platform Charges online to lock your exact room unit, unlock verified landlord bank details, and pay rent directly.
                   </p>
                 </div>
               </div>
@@ -244,25 +259,25 @@ export function MarketplaceHome() {
           {/* 4-Column Trust Strip below hero */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mt-8 pt-8 border-t border-slate-200">
             <div>
-              <p className="text-xs text-slate-500">Approved Lodges</p>
+              <p className="text-xs text-slate-500">Approved Inventory</p>
               <p className="text-xl font-display font-bold text-[#111827] tabular-nums mt-0.5">
-                {publicProperties.length} Active
+                {publicProperties.length} Lodges · {totalOpenRooms} Rooms
               </p>
             </div>
             <div>
-              <p className="text-xs text-slate-500">Inspection Fee</p>
+              <p className="text-xs text-slate-500">Platform Charges</p>
               <p className="text-xl font-mono font-bold text-[#15803D] tabular-nums mt-0.5">
-                ₦3,000 Fixed
+                {settings.agentCommissionPct}% + {formatNairaFromKobo(settings.infrastructureFeeKobo)}
               </p>
             </div>
             <div>
-              <p className="text-xs text-slate-500">Payment Hold Window</p>
+              <p className="text-xs text-slate-500">Atomic Room Lock</p>
               <p className="text-xl font-display font-bold text-[#111827] tabular-nums mt-0.5">
-                48 Hours Held
+                {settings.reservationWindowMinutes} Mins Hold
               </p>
             </div>
             <div>
-              <p className="text-xs text-slate-500">Rent Collection</p>
+              <p className="text-xs text-slate-500">Annual Rent Flow</p>
               <p className="text-xl font-display font-bold text-[#111827] mt-0.5">
                 Direct to Landlord
               </p>
@@ -318,7 +333,7 @@ export function MarketplaceHome() {
               Featured SUG-Approved Lodges
             </h2>
             <p className="text-sm text-slate-600 mt-1">
-              Verified listings with landlord &amp; caretaker records on file around Uturu.
+              Verified listings with individual room units, road media, and verified landlord bank accounts on file.
             </p>
           </div>
         </div>
@@ -336,6 +351,7 @@ export function MarketplaceHome() {
                 <LodgeCard
                   key={prop.propertyId}
                   property={prop}
+                  settings={settings}
                   agentRating={ag?.rating}
                   agentVerified={ag?.status === 'Approved'}
                   onViewDetails={openPropertyDetails}
@@ -355,16 +371,27 @@ export function MarketplaceHome() {
                 Browse All ABSU Accommodation
               </h2>
               <p className="text-sm text-slate-600 mt-1">
-                Filter by Uturu location, room type, annual rent budget, and sort order.
+                Filter by Uturu location, room type, annual rent budget, and availability.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={resetFilters}
-              className="text-xs font-semibold text-[#15803D] hover:underline"
-            >
-              Reset Filters
-            </button>
+            <div className="flex items-center gap-4">
+              <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={onlyAvailable}
+                  onChange={(e) => setOnlyAvailable(e.target.checked)}
+                  className="accent-[#16A34A]"
+                />
+                <span>Available rooms only</span>
+              </label>
+              <button
+                type="button"
+                onClick={resetFilters}
+                className="text-xs font-semibold text-[#15803D] hover:underline"
+              >
+                Reset Filters
+              </button>
+            </div>
           </div>
 
           {/* Filter Toolbar */}
@@ -483,6 +510,7 @@ export function MarketplaceHome() {
                   <LodgeCard
                     key={prop.propertyId}
                     property={prop}
+                    settings={settings}
                     agentRating={ag?.rating}
                     agentVerified={ag?.status === 'Approved'}
                     onViewDetails={openPropertyDetails}
@@ -494,52 +522,52 @@ export function MarketplaceHome() {
         </div>
       </section>
 
-      {/* How ABSU LodgeSafe Works + Student Safety */}
+      {/* How Direct Online Booking Works + Student Safety */}
       <section id="how-it-works" className="max-w-7xl mx-auto px-4 sm:px-6 py-14 space-y-12">
         <div className="max-w-2xl">
           <h2 className="text-2xl font-display font-bold text-[#111827]">
-            How 48-Hour Protected Inspection Booking Works
+            How Direct Online Room Booking Works
           </h2>
           <p className="text-sm text-slate-600 mt-1.5 leading-relaxed">
-            Rent never passes through this website or any agent. Only the Agent Fee + ₦3,000 Inspection Fee are held safely until you physically verify the lodge.
+            Book your exact room from your phone without compulsory travel. Platform Charges ({settings.agentCommissionPct}% Commission + {formatNairaFromKobo(settings.infrastructureFeeKobo)} Platform Infrastructure Fee) are collected online; Annual Rent goes directly to the verified landlord.
           </p>
         </div>
 
         <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-6">
           <div className="border border-slate-200 rounded-2xl p-5 space-y-2.5 bg-white">
-            <Search className="w-5 h-5 text-[#16A34A]" />
+            <Building2 className="w-5 h-5 text-[#16A34A]" />
             <h3 className="text-base font-display font-semibold text-[#111827]">
-              01. Pick an Approved Lodge
+              01. Pick Lodge &amp; Specific Room
             </h3>
             <p className="text-sm text-slate-600 leading-relaxed">
-              See Annual Rent (Direct to Landlord) separately from Agent Fee + fixed ₦3,000 Inspection Fee.
+              Inspect categorized photos, walkthrough videos, Google Maps directions from ABSU Gate, and choose an individual room unit (e.g. Room 101).
             </p>
           </div>
           <div className="border border-slate-200 rounded-2xl p-5 space-y-2.5 bg-white">
             <Lock className="w-5 h-5 text-[#16A34A]" />
             <h3 className="text-base font-display font-semibold text-[#111827]">
-              02. Pay Booking Fee (48h Hold)
+              02. Pay Platform Charges ({settings.reservationWindowMinutes}m Lock)
             </h3>
             <p className="text-sm text-slate-600 leading-relaxed">
-              Pay Agent Fee + ₦3,000 via Paystack, then complete your inspection boarding contact form.
+              Pay {settings.agentCommissionPct}% Agent Commission + {formatNairaFromKobo(settings.infrastructureFeeKobo)} Infrastructure Fee via Paystack to lock your room for {settings.reservationWindowMinutes} minutes.
             </p>
           </div>
           <div className="border border-slate-200 rounded-2xl p-5 space-y-2.5 bg-white">
-            <ClipboardCheck className="w-5 h-5 text-[#16A34A]" />
+            <CreditCard className="w-5 h-5 text-[#16A34A]" />
             <h3 className="text-base font-display font-semibold text-[#111827]">
-              03. Physical Inspection
+              03. Transfer Rent Direct to Landlord
             </h3>
             <p className="text-sm text-slate-600 leading-relaxed">
-              Meet the verified agent, inspect the lodge, and verify the landlord or caretaker in person.
+              Verified Landlord Bank Details unlock immediately. Transfer Annual Rent straight to the landlord and submit your transfer reference.
             </p>
           </div>
           <div className="border border-slate-200 rounded-2xl p-5 space-y-2.5 bg-white">
             <CheckCircle2 className="w-5 h-5 text-[#16A34A]" />
             <h3 className="text-base font-display font-semibold text-[#111827]">
-              04. Confirm or Click REFUND
+              04. Landlord Confirms Room Occupied
             </h3>
             <p className="text-sm text-slate-600 leading-relaxed">
-              Confirm if satisfied and pay rent directly to landlord with receipt, or click REFUND immediately if scammed.
+              The landlord confirms receipt via a single-use link (no login needed), marking your room Occupied and issuing official receipts.
             </p>
           </div>
         </div>
@@ -552,10 +580,10 @@ export function MarketplaceHome() {
               <span>ABSU Student Rent Protection Rule</span>
             </div>
             <h3 className="text-xl font-display font-bold">
-              Rent is paid DIRECT to the landlord or caretaker after inspection, with a receipt.
+              Rent is paid DIRECT to the unlocked Verified Landlord Bank Account — never to an agent.
             </h3>
             <p className="text-sm text-slate-300 leading-relaxed">
-              The agent must NEVER collect rent or extra charges. If an agent asks for rent or disappears during inspection, click REFUND in My Bookings before 48 hours to lock funds immediately.
+              Verified Landlord Bank Details unlock only after Platform Charges clear online. If an agent asks for rent or extra fees, or if anything differs upon move-in, request a refund during the 48-hour hold to freeze commission splits immediately.
             </p>
           </div>
           <div className="lg:col-span-4 flex flex-wrap lg:justify-end gap-3">
@@ -592,7 +620,7 @@ export function MarketplaceHome() {
             </p>
             <ul className="space-y-1 text-xs text-slate-600">
               <li>School Gate · ABSU Gate</li>
-              <li>Uturu · Okigwe Road</li>
+              <li>Uturu · Okigwe Road · Back Gate</li>
             </ul>
           </div>
           <div className="space-y-2">
@@ -607,7 +635,7 @@ export function MarketplaceHome() {
               </li>
               <li>
                 <button type="button" onClick={() => setActivePage('policies')} className="hover:text-[#16A34A] underline">
-                  48-Hour Hold &amp; Refund Policy
+                  30-Min Lock &amp; 48-Hour Protection Policy
                 </button>
               </li>
             </ul>

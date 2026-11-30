@@ -5,10 +5,13 @@ import {
   Building2,
   CheckCircle2,
   Clock,
+  Copy,
   CreditCard,
   Download,
+  ExternalLink,
   FileWarning,
   HelpCircle,
+  Landmark,
   LayoutDashboard,
   Lock,
   LogOut,
@@ -16,6 +19,7 @@ import {
   PhoneCall,
   RotateCcw,
   Send,
+  Star,
   User,
 } from 'lucide-react';
 import { useMarketplace } from '../context/MarketplaceContext';
@@ -45,6 +49,8 @@ const DISPUTE_REASONS: DisputeReason[] = [
   'Caretaker does not know agent',
   'Lodge already taken',
   'Agent asked for extra money',
+  'Property differs from advertised photographs.',
+  'Landlord authorization could not be verified.',
 ];
 
 export function StudentDashboard() {
@@ -54,11 +60,16 @@ export function StudentDashboard() {
     disputes,
     notifications,
     properties,
+    reservations,
+    settings,
     openPropertyDetails,
     setActivePage,
+    releaseRoomReservation,
+    submitDirectRentPaymentReport,
     confirmLodgeAndReleaseFunds,
     submitInspectionContactInfo,
     submitRefundDispute,
+    submitPropertyReview,
     logoutUser,
     showToast,
   } = useMarketplace();
@@ -68,6 +79,16 @@ export function StudentDashboard() {
   const [confirmChecked, setConfirmChecked] = useState(false);
 
   const todayIso = new Date().toISOString().slice(0, 10);
+
+  // Direct Rent Transfer Proof Modal
+  const [rentTarget, setRentTarget] = useState<BookingRecord | null>(null);
+  const [rentAmountNaira, setRentAmountNaira] = useState('');
+  const [rentRef, setRentRef] = useState('');
+  const [rentDate, setRentDate] = useState(todayIso);
+  const [rentDepositor, setRentDepositor] = useState('');
+  const [rentProofFile, setRentProofFile] = useState('');
+
+  // Optional Physical Inspection Contact Modal
   const [contactTarget, setContactTarget] = useState<BookingRecord | null>(null);
   const [contactName, setContactName] = useState('');
   const [contactPhone, setContactPhone] = useState('');
@@ -77,11 +98,17 @@ export function StudentDashboard() {
   const [contactMeetup, setContactMeetup] = useState('ABSU Main School Gate');
   const [contactNotes, setContactNotes] = useState('');
 
+  // Refund Dispute Modal
   const [refundTarget, setRefundTarget] = useState<BookingRecord | null>(null);
   const [refundReason, setRefundReason] = useState<DisputeReason>(DISPUTE_REASONS[0]);
   const [refundDesc, setRefundDesc] = useState('');
   const [refundDate, setRefundDate] = useState(todayIso);
   const [refundEvidence, setRefundEvidence] = useState('');
+
+  // Verified Review Modal
+  const [reviewTarget, setReviewTarget] = useState<BookingRecord | null>(null);
+  const [reviewRating, setReviewRating] = useState(5);
+  const [reviewComment, setReviewComment] = useState('');
 
   if (!currentUser || currentUser.role !== 'student') {
     return (
@@ -90,7 +117,7 @@ export function StudentDashboard() {
           Student Dashboard Access
         </h1>
         <p className="text-sm text-slate-600">
-          Sign in with an ABSU Student account to view your bookings, inspection schedules, and 48-hour payment protection.
+          Sign in with an ABSU Student account to manage room reservations, unlocked landlord bank details, direct rent transfers, and receipts.
         </p>
         <button
           type="button"
@@ -107,6 +134,15 @@ export function StudentDashboard() {
     () => bookings.filter((b) => b.studentUid === currentUser.uid),
     [bookings, currentUser.uid]
   );
+  const myActiveReservations = useMemo(
+    () =>
+      reservations.filter(
+        (r) =>
+          r.studentUid === currentUser.uid &&
+          (r.status === 'active' || r.status === 'payment_verification')
+      ),
+    [reservations, currentUser.uid]
+  );
   const myDisputes = useMemo(
     () => disputes.filter((d) => d.studentUid === currentUser.uid),
     [disputes, currentUser.uid]
@@ -120,6 +156,20 @@ export function StudentDashboard() {
     [notifications, currentUser.uid]
   );
 
+  const openLandlordConfirmUrl = (token: string) => {
+    window.history.pushState({}, '', `/?confirmToken=${encodeURIComponent(token)}`);
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  };
+
+  const copyText = async (val: string) => {
+    try {
+      await navigator.clipboard.writeText(val);
+      showToast('success', 'Copied to clipboard.');
+    } catch {
+      showToast('info', val);
+    }
+  };
+
   const handleConfirmSubmit = async () => {
     if (!confirmTarget || !confirmChecked) return;
     const res = await confirmLodgeAndReleaseFunds(confirmTarget.bookingId);
@@ -128,6 +178,26 @@ export function StudentDashboard() {
       setConfirmChecked(false);
     } else {
       showToast('error', res.error || 'Confirmation failed.');
+    }
+  };
+
+  const handleDirectRentSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!rentTarget) return;
+    const res = await submitDirectRentPaymentReport({
+      bookingReference: rentTarget.bookingReference,
+      amountTransferredNaira: Number(rentAmountNaira),
+      transferReference: rentRef,
+      transferDate: rentDate,
+      depositorName: rentDepositor,
+      proofUrl: rentProofFile || undefined,
+    });
+    if (res.ok) {
+      setRentTarget(null);
+      setRentRef('');
+      setRentProofFile('');
+    } else {
+      showToast('error', res.error || 'Could not submit direct rent transfer proof.');
     }
   };
 
@@ -166,30 +236,76 @@ export function StudentDashboard() {
     if (res.ok) {
       setContactTarget(null);
     } else {
-      showToast('error', res.error || 'Could not submit inspection contact details.');
+      showToast('error', res.error || 'Could not submit optional inspection request.');
     }
   };
 
-  const downloadReceipt = (bk: BookingRecord) => {
+  const handleReviewSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!reviewTarget || !reviewComment.trim()) return;
+    const res = submitPropertyReview({
+      propertyId: reviewTarget.propertyId,
+      bookingReference: reviewTarget.bookingReference,
+      rating: reviewRating,
+      comment: reviewComment,
+    });
+    if (res.ok) {
+      setReviewTarget(null);
+      setReviewComment('');
+    } else {
+      showToast('error', res.error || 'Could not submit review.');
+    }
+  };
+
+  const downloadPlatformFeeReceipt = (bk: BookingRecord) => {
     const content = [
-      'ABSU LODGE — OFFICIAL BOOKING RECEIPT',
+      'ABSU LODGESAFE — BOOKING CONFIRMATION & PLATFORM FEE RECEIPT',
       '==============================================================',
       `Booking Reference: ${bk.bookingReference}`,
       `Student: ${bk.studentName} (${bk.studentMatric})`,
-      `Lodge: ${bk.propertyTitle}`,
+      `Lodge & Room: ${bk.propertyTitle} — ${bk.roomNumber || bk.propertyRoomType || 'Unit'}`,
       `Location: ${bk.locationArea}, Uturu`,
       `Agent: ${bk.agentName} (${bk.agentPhone || ''})`,
       `Booking Date: ${bk.createdAt.slice(0, 10)}`,
-      `Inspection Date: ${bk.inspectionDate} (${bk.inspectionTimeSlot || ''})`,
       `Booking Status: ${bk.status}`,
-      `Payment Hold Status: ${bk.paymentHoldStatus}`,
       '--------------------------------------------------------------',
-      `Agent Fee Paid Online: ${formatNairaFromKobo(bk.breakdown.agentCommissionKobo)}`,
-      `Inspection Fee Paid Online: ${formatNairaFromKobo(bk.breakdown.inspectionFeeKobo)}`,
-      `Total Booking Fee Paid: ${formatNairaFromKobo(bk.breakdown.totalBookingFeeKobo)}`,
-      `Annual Rent (Pay Direct to Landlord w/ Receipt): ${formatNairaFromKobo(bk.breakdown.yearlyRentKobo)}`,
-      bk.confirmedAt ? `Confirmed Timestamp: ${bk.confirmedAt}` : 'Confirmed Timestamp: Pending Inspection',
-      bk.settlementAuthorizationCode ? `Settlement Reference: ${bk.settlementAuthorizationCode}` : '',
+      `Agent Commission (${settings.agentCommissionPct}%): ${formatNairaFromKobo(bk.breakdown.agentCommissionKobo)}`,
+      `  -> Agent (40%): ${formatNairaFromKobo(bk.breakdown.agentEarningsKobo)}`,
+      `  -> ABSU SUG (35%): ${formatNairaFromKobo(bk.breakdown.sugAllocationKobo)}`,
+      `  -> Tech Team (25%): ${formatNairaFromKobo(bk.breakdown.platformAgentShareKobo)}`,
+      `Platform Infrastructure Fee (100%): ${formatNairaFromKobo(bk.breakdown.infrastructureFeeKobo)}`,
+      `Inspection Fee: ${formatNairaFromKobo(bk.breakdown.inspectionFeeKobo)}`,
+      `TOTAL PLATFORM CHARGES PAID ONLINE: ${formatNairaFromKobo(bk.breakdown.totalPayableKobo)}`,
+      `Paystack Ref: ${bk.paystackReference || bk.bookingReference}`,
+    ].join('\n');
+
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${bk.bookingReference}-platform-fee-receipt.txt`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const downloadDirectRentInvoice = (bk: BookingRecord) => {
+    const bank = bk.landlordBankUnlocked;
+    const content = [
+      'ABSU LODGESAFE — DIRECT LANDLORD RENT INVOICE / TRANSFER RECORD',
+      '==============================================================',
+      `Booking Reference: ${bk.bookingReference}`,
+      `Tenant: ${bk.studentName} (${bk.studentMatric})`,
+      `Lodge & Room: ${bk.propertyTitle} — ${bk.roomNumber || 'Unit'}`,
+      `Verified Landlord: ${bank?.landlordName || 'Verified Landlord'}`,
+      `Bank: ${bank?.bankName || 'On File'}`,
+      `Account Name: ${bank?.accountName || 'On File'}`,
+      `NUBAN Account Number: ${bank?.accountNumber || 'Locked'}`,
+      '--------------------------------------------------------------',
+      `ANNUAL RENT (DIRECT TO LANDLORD): ${formatNairaFromKobo(bk.breakdown.yearlyRentKobo)}`,
+      `Transfer Ref: ${bk.landlordPaymentReport?.transferReference || 'Awaiting Student Transfer'}`,
+      `Transfer Date: ${bk.landlordPaymentReport?.transferDate || 'Pending'}`,
+      `Verification Status: ${bk.landlordPaymentReport?.verificationStatus || bk.status}`,
+      bk.confirmedAt ? `Landlord Confirmed At: ${bk.confirmedAt}` : '',
     ]
       .filter(Boolean)
       .join('\n');
@@ -198,7 +314,7 @@ export function StudentDashboard() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${bk.bookingReference}-receipt.txt`;
+    a.download = `${bk.bookingReference}-landlord-rent-invoice.txt`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -207,7 +323,7 @@ export function StudentDashboard() {
     { id: 'overview', label: 'Overview', icon: <LayoutDashboard className="w-4 h-4" /> },
     { id: 'browse', label: 'Browse Lodges', icon: <Building2 className="w-4 h-4" /> },
     { id: 'bookings', label: 'My Bookings', icon: <CheckCircle2 className="w-4 h-4" /> },
-    { id: 'payments', label: 'Payment History', icon: <CreditCard className="w-4 h-4" /> },
+    { id: 'payments', label: 'Receipts & Invoices', icon: <CreditCard className="w-4 h-4" /> },
     { id: 'refunds', label: 'Refund Requests', icon: <RotateCcw className="w-4 h-4" /> },
     {
       id: 'notifications',
@@ -270,15 +386,15 @@ export function StudentDashboard() {
             <div className="space-y-6">
               <div className="grid sm:grid-cols-3 gap-4">
                 <div className="bg-white border border-slate-200 rounded-2xl p-5">
-                  <p className="text-xs text-slate-500">My Bookings</p>
+                  <p className="text-xs text-slate-500">My Room Bookings</p>
                   <p className="text-2xl font-display font-bold text-[#111827] tabular-nums mt-1">
                     {myBookings.length}
                   </p>
                 </div>
                 <div className="bg-white border border-slate-200 rounded-2xl p-5">
-                  <p className="text-xs text-slate-500">Held (Awaiting Inspection)</p>
+                  <p className="text-xs text-slate-500">Active Room Locks / Holds</p>
                   <p className="text-2xl font-display font-bold text-[#16A34A] tabular-nums mt-1">
-                    {myBookings.filter((b) => b.paymentHoldStatus === 'held').length}
+                    {myActiveReservations.length}
                   </p>
                 </div>
                 <div className="bg-white border border-slate-200 rounded-2xl p-5">
@@ -291,12 +407,10 @@ export function StudentDashboard() {
 
               <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-3">
                 <h2 className="text-lg font-display font-bold text-[#111827]">
-                  Your 48-Hour Inspection Protection
+                  Direct Online Room Booking Protection
                 </h2>
                 <p className="text-sm text-slate-600 leading-relaxed">
-                  Only your Agent Fee + ₦3,000 Inspection Fee are held safely for 48 hours. After your physical inspection starts, click{' '}
-                  <strong>CONFIRM — I am okay with this lodge</strong> to release funds, or click{' '}
-                  <strong>REFUND — Agent tried to scam me</strong> immediately to freeze splits and get a full refund.
+                  Only Platform Charges ({settings.agentCommissionPct}% Commission + {formatNairaFromKobo(settings.infrastructureFeeKobo)} Infrastructure Fee) are collected online under a 48-hour hold. Once paid, Verified Landlord Bank Details unlock immediately so you can transfer Annual Rent directly and submit your reference. Physical inspection is optional.
                 </p>
                 <button
                   type="button"
@@ -336,7 +450,7 @@ export function StudentDashboard() {
                     >
                       <div className="space-y-1">
                         <p className="text-xs text-slate-500">
-                          {p.locationArea} · {p.category}
+                          {p.locationArea} · {p.category} · {p.availableRooms} rooms free
                         </p>
                         <p className="text-sm font-semibold text-[#111827]">{p.title}</p>
                         <p className="text-sm font-mono font-bold text-[#16A34A] tabular-nums">
@@ -348,7 +462,7 @@ export function StudentDashboard() {
                         onClick={() => openPropertyDetails(p.propertyId)}
                         className="px-4 py-2.5 text-xs font-semibold text-white bg-[#16A34A] hover:bg-[#15803D] rounded-xl shrink-0"
                       >
-                        View
+                        Select Room
                       </button>
                     </div>
                   ))}
@@ -358,9 +472,50 @@ export function StudentDashboard() {
 
           {section === 'bookings' && (
             <div className="space-y-4">
+              {myActiveReservations.length > 0 && (
+                <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-4 space-y-2">
+                  <p className="text-xs font-bold text-[#15803D] flex items-center gap-1.5">
+                    <Clock className="w-4 h-4" />
+                    <span>Active 30-Minute Room Locks ({myActiveReservations.length})</span>
+                  </p>
+                  <div className="space-y-2">
+                    {myActiveReservations.map((res) => {
+                      const prop = properties.find((p) => p.propertyId === res.propertyId);
+                      const rm = prop?.rooms.find((r) => r.roomId === res.roomId);
+                      return (
+                        <div
+                          key={res.reservationId}
+                          className="bg-white border border-emerald-200 rounded-xl p-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+                        >
+                          <div>
+                            <p className="font-semibold text-[#111827]">
+                              {prop?.title || res.propertyId} — {rm?.roomNumber || res.roomId}
+                            </p>
+                            <p className="text-slate-500 font-mono">
+                              {res.lockPausedForVerification
+                                ? 'Paused for Landlord Verification'
+                                : `Expires ${res.expiresAt.slice(11, 19)} UTC`}
+                            </p>
+                          </div>
+                          {res.status === 'active' && (
+                            <button
+                              type="button"
+                              onClick={() => releaseRoomReservation(res.reservationId)}
+                              className="px-3 py-1.5 text-rose-700 bg-rose-50 border border-rose-200 font-semibold rounded-lg"
+                            >
+                              Release Hold
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               <div className="flex items-center justify-between">
                 <h2 className="text-xl font-display font-bold text-[#111827]">
-                  My Bookings &amp; Physical Inspection Decisions
+                  My Direct Room Bookings &amp; Landlord Transfers
                 </h2>
               </div>
 
@@ -368,7 +523,7 @@ export function StudentDashboard() {
                 <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center space-y-3">
                   <p className="text-base font-semibold text-[#111827]">No bookings yet</p>
                   <p className="text-sm text-slate-600">
-                    Browse SUG-approved lodges and schedule a physical inspection.
+                    Browse SUG-approved lodges, pick your room unit, and book directly online.
                   </p>
                   <button
                     type="button"
@@ -380,13 +535,17 @@ export function StudentDashboard() {
                 </div>
               ) : (
                 myBookings.map((bk) => {
+                  const awaitingRentSubmit =
+                    bk.status === 'Awaiting Direct Rent Transfer' ||
+                    bk.status === 'Platform Charges Paid';
                   const awaitingDecision =
                     bk.paymentHoldStatus === 'held' &&
-                    (bk.status === 'Awaiting Inspection' || bk.status === 'Inspection Scheduled');
-                  const gate = isInspectionConfirmationEligible(
-                    bk.inspectionDate,
-                    bk.inspectionTimeSlot
-                  );
+                    bk.status !== 'Refunded' &&
+                    bk.status !== 'Settled' &&
+                    bk.status !== 'Under SUG Review';
+                  const gate = bk.inspectionRequested
+                    ? isInspectionConfirmationEligible(bk.inspectionDate, bk.inspectionTimeSlot)
+                    : { eligible: true, unlocksAtLabel: 'Now' };
 
                   return (
                     <article
@@ -406,25 +565,26 @@ export function StudentDashboard() {
                               <span>{bk.bookingReference}</span>
                               <span>·</span>
                               <span>Booked {bk.createdAt.slice(0, 10)}</span>
-                              <span>·</span>
-                              <span>
-                                Inspection {bk.inspectionDate}
-                                {bk.inspectionTimeSlot ? ` (${bk.inspectionTimeSlot})` : ''}
-                              </span>
+                              {bk.roomNumber && (
+                                <>
+                                  <span>·</span>
+                                  <span className="font-bold text-[#111827]">{bk.roomNumber}</span>
+                                </>
+                              )}
                             </div>
                             <h3 className="text-base font-display font-bold text-[#111827]">
                               {bk.propertyTitle}
                             </h3>
                             <p className="text-xs text-slate-600">
-                              Agent: <strong>{bk.agentName}</strong> · {bk.locationArea}, Uturu
+                              Agent: <strong>{bk.agentName}</strong> · {bk.locationArea}, Uturu · Inspection: {bk.inspectionStatus}
                             </p>
                           </div>
                         </div>
 
                         <div className="sm:text-right space-y-1 shrink-0">
-                          <p className="text-xs text-slate-500">Booking Fee Paid</p>
+                          <p className="text-xs text-slate-500">Platform Charges Paid</p>
                           <p className="text-lg font-mono font-bold text-[#111827] tabular-nums">
-                            {formatNairaFromKobo(bk.breakdown.totalBookingFeeKobo)}
+                            {formatNairaFromKobo(bk.breakdown.totalPayableKobo)}
                           </p>
                           <p className="text-xs font-semibold text-[#16A34A]">
                             {bk.status} ({bk.paymentStatus})
@@ -434,53 +594,132 @@ export function StudentDashboard() {
 
                       <div className="grid sm:grid-cols-4 gap-3 pt-3 border-t border-slate-100 text-xs">
                         <div>
-                          <span className="text-slate-500">Payment Hold:</span>{' '}
-                          <strong className="uppercase">{bk.paymentHoldStatus.replace('_', ' ')}</strong>
-                        </div>
-                        <div>
                           <span className="text-slate-500">Annual Rent (Direct):</span>{' '}
                           <strong className="font-mono tabular-nums">
                             {formatNairaFromKobo(bk.breakdown.yearlyRentKobo)}
                           </strong>
                         </div>
                         <div>
-                          <span className="text-slate-500">Agent Fee:</span>{' '}
+                          <span className="text-slate-500">Commission ({settings.agentCommissionPct}%):</span>{' '}
                           <strong className="font-mono tabular-nums">
                             {formatNairaFromKobo(bk.breakdown.agentCommissionKobo)}
                           </strong>
                         </div>
                         <div>
-                          <span className="text-slate-500">Inspection Fee:</span>{' '}
+                          <span className="text-slate-500">Platform Infra Fee:</span>{' '}
                           <strong className="font-mono tabular-nums">
-                            {formatNairaFromKobo(bk.breakdown.inspectionFeeKobo)}
+                            {formatNairaFromKobo(bk.breakdown.infrastructureFeeKobo)}
                           </strong>
+                        </div>
+                        <div>
+                          <span className="text-slate-500">Hold Status:</span>{' '}
+                          <strong className="uppercase">{bk.paymentHoldStatus.replace('_', ' ')}</strong>
                         </div>
                       </div>
 
-                      {bk.splitAt && awaitingDecision && (
-                        <div className="bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 text-xs text-slate-700 flex items-center gap-2">
-                          <Clock className="w-4 h-4 text-[#16A34A] shrink-0" />
-                          <span>
-                            48-Hour Payment Protection: Funds auto-split on{' '}
-                            <strong className="font-mono">
-                              {bk.splitAt.slice(0, 16).replace('T', ' ')} UTC
-                            </strong>{' '}
-                            unless you confirm earlier or request a refund.
-                          </span>
+                      {/* Unlocked Verified Landlord Bank Account */}
+                      {bk.landlordBankUnlocked && (
+                        <div className="bg-slate-50 border border-emerald-200 rounded-xl p-4 text-xs space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <p className="font-bold text-[#15803D] flex items-center gap-1.5">
+                              <Landmark className="w-4 h-4" />
+                              <span>Unlocked Verified Landlord Bank Details</span>
+                            </p>
+                            {awaitingRentSubmit && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setRentTarget(bk);
+                                  setRentAmountNaira(String(Math.round(bk.breakdown.yearlyRentKobo / 100)));
+                                  setRentDepositor(currentUser.fullName);
+                                  setRentDate(todayIso);
+                                  setRentRef('');
+                                  setRentProofFile('');
+                                }}
+                                className="px-3.5 py-2 bg-[#16A34A] hover:bg-[#15803D] text-white font-bold rounded-xl"
+                              >
+                                Submit Direct Rent Transfer Proof
+                              </button>
+                            )}
+                          </div>
+                          <div className="grid sm:grid-cols-3 gap-2">
+                            <div>
+                              <span className="text-slate-500">Bank:</span>{' '}
+                              <strong>{bk.landlordBankUnlocked.bankName}</strong>
+                            </div>
+                            <div>
+                              <span className="text-slate-500">Account Name:</span>{' '}
+                              <strong>{bk.landlordBankUnlocked.accountName}</strong>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-slate-500">NUBAN:</span>{' '}
+                              <strong className="font-mono">{bk.landlordBankUnlocked.accountNumber}</strong>
+                              <button
+                                type="button"
+                                onClick={() => copyText(bk.landlordBankUnlocked!.accountNumber)}
+                                className="text-[#15803D] hover:underline"
+                                aria-label="Copy NUBAN"
+                              >
+                                <Copy className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+
+                          {bk.landlordPaymentReport && (
+                            <div className="bg-white border border-slate-200 rounded-lg p-3 flex flex-wrap items-center justify-between gap-2">
+                              <div>
+                                <p className="font-semibold text-[#111827]">
+                                  Direct Transfer Ref:{' '}
+                                  <span className="font-mono">{bk.landlordPaymentReport.transferReference}</span> ·{' '}
+                                  {formatNairaFromKobo(bk.landlordPaymentReport.amountTransferredKobo)}
+                                </p>
+                                <p className="text-slate-500">
+                                  Verification: <strong className="uppercase">{bk.landlordPaymentReport.verificationStatus.replace(/_/g, ' ')}</strong>
+                                </p>
+                              </div>
+                              {bk.confirmationToken && (
+                                <button
+                                  type="button"
+                                  onClick={() => openLandlordConfirmUrl(bk.confirmationToken!)}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#111827] text-white font-semibold rounded-lg"
+                                >
+                                  <ExternalLink className="w-3.5 h-3.5" />
+                                  <span>Test Single-Use Landlord Link</span>
+                                </button>
+                              )}
+                            </div>
+                          )}
                         </div>
                       )}
 
-                      {/* Agent Call & WhatsApp Direct Actions */}
+                      {/* Agent Call & WhatsApp + Optional Inspection Scheduler */}
                       <div className="flex flex-wrap items-center justify-between gap-3 bg-green-50/60 border border-green-200 rounded-xl p-3.5 text-xs">
                         <div>
                           <p className="font-bold text-[#111827]">
                             Agent: {bk.agentName} ({bk.agentPhone || '+2348067743102'})
                           </p>
                           <p className="text-slate-600">
-                            REMINDER: Get receipt before paying rent directly to landlord/caretaker.
+                            Need keys, move-in coordination, or an optional visit? Contact your agent below.
                           </p>
                         </div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          {!bk.inspectionContact && awaitingDecision && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setContactTarget(bk);
+                                setContactName(currentUser.fullName);
+                                setContactPhone(currentUser.phone);
+                                setContactWhatsapp(currentUser.whatsappNumber || currentUser.phone);
+                                setContactDate(bk.inspectionDate || todayIso);
+                                setContactNotes('');
+                              }}
+                              className="inline-flex items-center gap-1.5 px-3 py-2 bg-white border border-slate-300 text-[#111827] font-semibold rounded-xl hover:border-[#16A34A]"
+                            >
+                              <Send className="w-3.5 h-3.5" />
+                              <span>Schedule Optional Inspection</span>
+                            </button>
+                          )}
                           <a
                             href={`tel:${bk.agentPhone || '+2348067743102'}`}
                             className="inline-flex items-center gap-1.5 px-3 py-2 bg-[#16A34A] hover:bg-[#15803D] text-white font-semibold rounded-xl"
@@ -506,59 +745,21 @@ export function StudentDashboard() {
                         </div>
                       </div>
 
-                      {bk.inspectionContact ? (
-                        <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 text-xs space-y-1">
-                          <p className="font-semibold text-[#15803D] flex items-center gap-1.5">
-                            <PhoneCall className="w-3.5 h-3.5" />
-                            <span>Your Boarding Info Sent to {bk.agentName}</span>
-                          </p>
-                          <p className="text-slate-700">
-                            <strong>{bk.inspectionContact.fullName}</strong> ·{' '}
-                            <span className="font-mono">{bk.inspectionContact.phoneNumber}</span>
-                            {bk.inspectionContact.whatsappOrAltPhone
-                              ? ` (WhatsApp: ${bk.inspectionContact.whatsappOrAltPhone})`
-                              : ''}
-                          </p>
-                          <p className="text-slate-600">
-                            Meetup: <strong>{bk.inspectionContact.campusMeetupPoint}</strong> ·{' '}
-                            {bk.inspectionContact.preferredTimeSlot}
-                          </p>
-                          {bk.inspectionContact.notesForAgent && (
-                            <p className="text-slate-500">Note: {bk.inspectionContact.notesForAgent}</p>
-                          )}
+                      {bk.inspectionContact && (
+                        <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 text-xs text-slate-700">
+                          <strong>Optional Inspection Scheduled:</strong> {bk.inspectionContact.campusMeetupPoint} ·{' '}
+                          {bk.inspectionContact.preferredTimeSlot} ({bk.inspectionDate})
                         </div>
-                      ) : (
-                        awaitingDecision && (
-                          <div className="bg-amber-50 border border-amber-200 rounded-xl p-3.5 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
-                            <span>
-                              Add your contact details so <strong>{bk.agentName}</strong> knows how to reach you for inspection.
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setContactTarget(bk);
-                                setContactName(currentUser.fullName);
-                                setContactPhone(currentUser.phone);
-                                setContactWhatsapp(currentUser.whatsappNumber || currentUser.phone);
-                                setContactDate(bk.inspectionDate || todayIso);
-                                setContactNotes('');
-                              }}
-                              className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#16A34A] text-white font-semibold rounded-xl hover:bg-[#15803D]"
-                            >
-                              <Send className="w-3.5 h-3.5" />
-                              <span>Complete Boarding Form</span>
-                            </button>
-                          </div>
-                        )
                       )}
 
+                      {/* Settlement Finalization & Fraud Dispute Controls */}
                       {awaitingDecision && (
                         <div className="pt-3 border-t border-slate-100 space-y-2">
                           {!gate.eligible && (
                             <p className="text-xs text-slate-600 flex items-center gap-1.5">
                               <Lock className="w-3.5 h-3.5 text-amber-600" />
                               <span>
-                                <strong>CONFIRM</strong> unlocks at your scheduled inspection time ({gate.unlocksAtLabel}). You can request a refund anytime if an issue occurs.
+                                <strong>Finalize Settlement</strong> unlocks at your optional inspection time ({gate.unlocksAtLabel}).
                               </span>
                             </p>
                           )}
@@ -572,7 +773,7 @@ export function StudentDashboard() {
                               }}
                               className="min-h-[48px] px-5 py-3 bg-[#16A34A] hover:bg-[#15803D] text-white text-xs font-bold rounded-xl disabled:opacity-45 disabled:cursor-not-allowed"
                             >
-                              CONFIRM — I am okay with this lodge
+                              CONFIRM — Finalize Move-In &amp; Release Split Hold
                             </button>
                             <button
                               type="button"
@@ -582,28 +783,48 @@ export function StudentDashboard() {
                               }}
                               className="min-h-[48px] px-5 py-3 bg-rose-50 text-rose-800 border border-rose-200 text-xs font-bold rounded-xl hover:bg-rose-100"
                             >
-                              REFUND — Agent tried to scam me
+                              REFUND — Report Fraud / Mismatch
                             </button>
                           </div>
                         </div>
                       )}
 
-                      {bk.confirmedAt && (
-                        <div className="text-xs text-[#15803D] bg-green-50 border border-green-200 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
-                          <span>
-                            Confirmed on {bk.confirmedAt.slice(0, 16).replace('T', ' ')} · Ref:{' '}
-                            <span className="font-mono">{bk.settlementAuthorizationCode}</span>
-                          </span>
+                      {/* Dual Receipts & Verified Review Row */}
+                      <div className="bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex flex-wrap items-center gap-3">
                           <button
                             type="button"
-                            onClick={() => downloadReceipt(bk)}
-                            className="inline-flex items-center gap-1 font-semibold underline"
+                            onClick={() => downloadPlatformFeeReceipt(bk)}
+                            className="inline-flex items-center gap-1.5 font-semibold text-[#15803D] hover:underline"
                           >
                             <Download className="w-3.5 h-3.5" />
-                            <span>Download Receipt</span>
+                            <span>Platform Fee Receipt</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => downloadDirectRentInvoice(bk)}
+                            className="inline-flex items-center gap-1.5 font-semibold text-[#111827] hover:underline"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            <span>Landlord Rent Invoice</span>
                           </button>
                         </div>
-                      )}
+
+                        {(bk.status === 'Confirmed' || bk.status === 'Settled') && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setReviewTarget(bk);
+                              setReviewRating(5);
+                              setReviewComment('');
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white border border-slate-300 rounded-lg font-semibold text-[#111827] hover:border-[#16A34A]"
+                          >
+                            <Star className="w-3.5 h-3.5 text-amber-500" />
+                            <span>Write Verified Review</span>
+                          </button>
+                        )}
+                      </div>
                     </article>
                   );
                 })
@@ -614,36 +835,48 @@ export function StudentDashboard() {
           {section === 'payments' && (
             <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
               <h2 className="text-lg font-display font-bold text-[#111827]">
-                Payment History &amp; Receipts
+                Receipts &amp; Direct Rent Invoices
               </h2>
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
                   <thead>
                     <tr className="border-b border-slate-200 text-slate-500">
                       <th className="py-2 pr-4">Reference</th>
-                      <th className="py-2 pr-4">Lodge</th>
-                      <th className="py-2 pr-4">Booking Fee Paid</th>
-                      <th className="py-2 pr-4">Hold Status</th>
-                      <th className="py-2 text-right">Receipt</th>
+                      <th className="py-2 pr-4">Lodge &amp; Room</th>
+                      <th className="py-2 pr-4">Platform Charges</th>
+                      <th className="py-2 pr-4">Direct Rent</th>
+                      <th className="py-2 text-right">Downloads</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {myBookings.map((bk) => (
                       <tr key={bk.bookingId}>
                         <td className="py-3 pr-4 font-mono">{bk.bookingReference}</td>
-                        <td className="py-3 pr-4 font-medium text-[#111827]">{bk.propertyTitle}</td>
-                        <td className="py-3 pr-4 font-mono tabular-nums">
-                          {formatNairaFromKobo(bk.breakdown.totalBookingFeeKobo)}
+                        <td className="py-3 pr-4 font-medium text-[#111827]">
+                          {bk.propertyTitle} ({bk.roomNumber || 'Unit'})
                         </td>
-                        <td className="py-3 pr-4">{bk.paymentStatus}</td>
-                        <td className="py-3 text-right">
+                        <td className="py-3 pr-4 font-mono tabular-nums">
+                          {formatNairaFromKobo(bk.breakdown.totalPayableKobo)}
+                        </td>
+                        <td className="py-3 pr-4 font-mono tabular-nums">
+                          {formatNairaFromKobo(bk.breakdown.yearlyRentKobo)}
+                        </td>
+                        <td className="py-3 text-right space-x-3">
                           <button
                             type="button"
-                            onClick={() => downloadReceipt(bk)}
+                            onClick={() => downloadPlatformFeeReceipt(bk)}
                             className="inline-flex items-center gap-1 text-[#16A34A] font-semibold hover:underline"
                           >
                             <Download className="w-3.5 h-3.5" />
-                            <span>Receipt</span>
+                            <span>Fee Receipt</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => downloadDirectRentInvoice(bk)}
+                            className="inline-flex items-center gap-1 text-[#111827] font-semibold hover:underline"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            <span>Rent Invoice</span>
                           </button>
                         </td>
                       </tr>
@@ -760,7 +993,7 @@ export function StudentDashboard() {
                 SUG Student Accommodation Support
               </h2>
               <p className="text-sm text-slate-600">
-                Need immediate help during an Uturu inspection? Use the floating WhatsApp Support button, visit the SUG Secretariat Accommodation Desk, or email{' '}
+                Need immediate help with a direct landlord transfer or Uturu lodge move-in? Use the floating WhatsApp Support button, visit the SUG Secretariat Accommodation Desk, or email{' '}
                 <span className="font-mono">support@absulodgesafe.ng</span>.
               </p>
               <button
@@ -775,22 +1008,120 @@ export function StudentDashboard() {
         </main>
       </div>
 
+      {/* Submit Direct Rent Transfer Proof Modal */}
+      {rentTarget && (
+        <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4 overflow-y-auto">
+          <form
+            onSubmit={handleDirectRentSubmit}
+            className="bg-white rounded-2xl max-w-lg w-full p-6 space-y-4 border border-slate-200 my-8"
+          >
+            <div>
+              <h3 className="text-lg font-display font-bold text-[#111827]">
+                Submit Direct Rent Transfer Proof
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5 font-mono">
+                {rentTarget.bookingReference} · {rentTarget.roomNumber} · Expected:{' '}
+                {formatNairaFromKobo(rentTarget.breakdown.yearlyRentKobo)}
+              </p>
+            </div>
+            {rentTarget.landlordBankUnlocked && (
+              <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 text-xs space-y-1">
+                <p className="font-semibold text-[#15803D]">Transfer Destination:</p>
+                <p>
+                  {rentTarget.landlordBankUnlocked.bankName} ·{' '}
+                  <strong className="font-mono">{rentTarget.landlordBankUnlocked.accountNumber}</strong> (
+                  {rentTarget.landlordBankUnlocked.accountName})
+                </p>
+              </div>
+            )}
+            <div className="grid sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Amount Transferred (₦)
+                </label>
+                <input
+                  type="number"
+                  required
+                  min={1000}
+                  value={rentAmountNaira}
+                  onChange={(e) => setRentAmountNaira(e.target.value)}
+                  className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-xl"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Transfer Reference / Session ID
+                </label>
+                <input
+                  required
+                  value={rentRef}
+                  onChange={(e) => setRentRef(e.target.value)}
+                  placeholder="NIP-..."
+                  className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-xl"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Transfer Date</label>
+                <input
+                  type="date"
+                  required
+                  value={rentDate}
+                  onChange={(e) => setRentDate(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Depositor Name</label>
+                <input
+                  required
+                  value={rentDepositor}
+                  onChange={(e) => setRentDepositor(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Receipt Screenshot / PDF (Optional)
+              </label>
+              <input
+                type="file"
+                accept=".jpg,.jpeg,.png,.webp,.pdf"
+                onChange={(e) => setRentProofFile(e.target.files?.[0]?.name || '')}
+                className="w-full text-xs text-slate-600 file:mr-2 file:py-1.5 file:px-2.5 file:rounded-lg file:border-0 file:bg-slate-100"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setRentTarget(null)}
+                className="px-4 py-2.5 text-xs font-medium text-slate-700 border border-slate-200 rounded-xl"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-2.5 text-xs font-bold text-white bg-[#16A34A] hover:bg-[#15803D] rounded-xl"
+              >
+                Submit &amp; Generate Landlord Link
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {/* Explicit Confirmation Dialogue */}
       {confirmTarget && (
         <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl max-w-md w-full p-6 space-y-4 border border-slate-200">
             <h3 className="text-lg font-display font-bold text-[#111827]">
-              CONFIRM — I am okay with this lodge
+              CONFIRM — Finalize Room Settlement
             </h3>
             <p className="text-xs text-slate-500 font-mono">
-              Booking: {confirmTarget.bookingReference} · {confirmTarget.propertyTitle}
+              Booking: {confirmTarget.bookingReference} · {confirmTarget.propertyTitle} ({confirmTarget.roomNumber})
             </p>
             <div className="bg-green-50 border border-green-200 rounded-xl p-3.5 text-sm text-[#111827] leading-relaxed">
-              &quot;I have physically inspected this accommodation, verified the landlord/caretaker authorization, and authorize release of the held booking fee splits (40% Agent / 35% SUG / 25% Platform).&quot;
-            </div>
-            <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-950 flex items-start gap-2">
-              <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-              <span>Remember: Always collect an official lodge receipt when paying annual rent directly to the landlord or caretaker.</span>
+              &quot;I confirm my room allocation is accurate and authorize settlement release of the held Platform Charges (40% Agent / 35% SUG / 25% Tech Team + 100% Platform Infrastructure Fee).&quot;
             </div>
             <label className="flex items-start gap-2.5 text-xs font-semibold text-[#111827] cursor-pointer">
               <input
@@ -799,9 +1130,7 @@ export function StudentDashboard() {
                 onChange={(e) => setConfirmChecked(e.target.checked)}
                 className="mt-0.5 accent-[#16A34A]"
               />
-              <span>
-                I confirm physical inspection and authorize fund release.
-              </span>
+              <span>I confirm and authorize settlement release.</span>
             </label>
             <div className="flex justify-end gap-2 pt-2">
               <button
@@ -817,7 +1146,7 @@ export function StudentDashboard() {
                 onClick={handleConfirmSubmit}
                 className="px-4 py-2.5 text-xs font-bold text-white bg-[#16A34A] hover:bg-[#15803D] rounded-xl disabled:opacity-40"
               >
-                Confirm &amp; Release Funds
+                Confirm &amp; Settle
               </button>
             </div>
           </div>
@@ -834,17 +1163,16 @@ export function StudentDashboard() {
             <div className="flex items-center gap-2 text-rose-800">
               <FileWarning className="w-5 h-5" />
               <h3 className="text-lg font-display font-bold text-[#111827]">
-                REFUND — Agent tried to scam me
+                REFUND — Report Fraud or Mismatch
               </h3>
             </div>
             <p className="text-xs text-slate-500 font-mono">
-              Booking: {refundTarget.bookingReference} · Amount to Refund:{' '}
-              {formatNairaFromKobo(refundTarget.breakdown.totalBookingFeeKobo)}
+              Booking: {refundTarget.bookingReference} · Platform Charges Held:{' '}
+              {formatNairaFromKobo(refundTarget.breakdown.totalPayableKobo)}
             </p>
-
             <div>
               <label htmlFor="refund-reason" className="block text-xs font-medium text-slate-700 mb-1">
-                Select Fraud / Inspection Issue Reason
+                Select Reason
               </label>
               <select
                 id="refund-reason"
@@ -859,11 +1187,10 @@ export function StudentDashboard() {
                 ))}
               </select>
             </div>
-
             <div className="grid sm:grid-cols-2 gap-3">
               <div>
                 <label htmlFor="refund-date" className="block text-xs font-medium text-slate-700 mb-1">
-                  Inspection Date
+                  Incident Date
                 </label>
                 <input
                   id="refund-date"
@@ -887,7 +1214,6 @@ export function StudentDashboard() {
                 />
               </div>
             </div>
-
             <div>
               <label htmlFor="refund-desc" className="block text-xs font-medium text-slate-700 mb-1">
                 Describe What Happened
@@ -898,11 +1224,10 @@ export function StudentDashboard() {
                 rows={3}
                 value={refundDesc}
                 onChange={(e) => setRefundDesc(e.target.value)}
-                placeholder="Explain clearly what occurred during the physical inspection..."
+                placeholder="Explain clearly what occurred..."
                 className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl"
               />
             </div>
-
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
@@ -915,14 +1240,14 @@ export function StudentDashboard() {
                 type="submit"
                 className="px-4 py-2.5 text-xs font-bold text-white bg-rose-700 rounded-xl hover:bg-rose-800"
               >
-                Freeze Splits &amp; Request Full Refund
+                Freeze Splits &amp; Request Refund
               </button>
             </div>
           </form>
         </div>
       )}
 
-      {/* Inspection Contact Modal */}
+      {/* Optional Inspection Contact Modal */}
       {contactTarget && (
         <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4 overflow-y-auto">
           <form
@@ -931,7 +1256,7 @@ export function StudentDashboard() {
           >
             <div>
               <h3 className="text-lg font-display font-bold text-[#111827]">
-                Complete Boarding Form for {contactTarget.agentName}
+                Schedule Optional Inspection with {contactTarget.agentName}
               </h3>
               <p className="text-xs text-slate-500 mt-1">
                 Booking <span className="font-mono">{contactTarget.bookingReference}</span>
@@ -969,7 +1294,7 @@ export function StudentDashboard() {
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Inspection Date
+                  Preferred Date
                 </label>
                 <input
                   type="date"
@@ -1036,6 +1361,63 @@ export function StudentDashboard() {
                 className="px-4 py-2.5 text-xs font-bold text-white bg-[#16A34A] rounded-xl hover:bg-[#15803D]"
               >
                 Send to {contactTarget.agentName}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Verified Student Review Modal */}
+      {reviewTarget && (
+        <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleReviewSubmit}
+            className="bg-white rounded-2xl max-w-md w-full p-6 space-y-4 border border-slate-200"
+          >
+            <h3 className="text-lg font-display font-bold text-[#111827]">
+              Review {reviewTarget.propertyTitle}
+            </h3>
+            <p className="text-xs font-mono text-slate-500">
+              Verified Booking: {reviewTarget.bookingReference}
+            </p>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Rating</label>
+              <select
+                value={reviewRating}
+                onChange={(e) => setReviewRating(Number(e.target.value))}
+                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl bg-white"
+              >
+                {[5, 4, 3, 2, 1].map((r) => (
+                  <option key={r} value={r}>
+                    {r} Stars
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Your Review</label>
+              <textarea
+                required
+                rows={3}
+                value={reviewComment}
+                onChange={(e) => setReviewComment(e.target.value)}
+                placeholder="Share your honest experience about the room, water, power, and landlord verification..."
+                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setReviewTarget(null)}
+                className="px-4 py-2 text-xs border border-slate-200 rounded-xl"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-2 text-xs font-bold text-white bg-[#16A34A] rounded-xl"
+              >
+                Publish Review
               </button>
             </div>
           </form>

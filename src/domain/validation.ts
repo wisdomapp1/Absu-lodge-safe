@@ -1,5 +1,9 @@
 import { ALLOWED_AGENT_FEES_NAIRA } from './types.ts';
-import type { InspectionTimeSlot, PaymentEventLog } from './types.ts';
+import type {
+  InspectionTimeSlot,
+  LandlordConfirmationTokenRecord,
+  PaymentEventLog,
+} from './types.ts';
 
 export const ALLOWED_IMAGE_MIME_TYPES = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
 export const ALLOWED_VIDEO_MIME_TYPES = ['video/mp4', 'video/quicktime', 'video/webm'];
@@ -13,10 +17,10 @@ export const INSPECTION_TIME_SLOTS: InspectionTimeSlot[] = [
 ];
 
 export const MANDATORY_BOOKING_POLICY_TEXT =
-  'Pay ONLY Agent Fee plus Inspection Fee here first. Do NOT pay rent on this website. Do NOT pay any other fee to agent. When you go for inspection: Ask for lodge receipt BEFORE you pay rent. Make sure landlord or caretaker is aware before you pay rent. If agent tries to scam you, click REFUND in your dashboard. You will get your Agent Fee plus Inspection Fee back.';
+  'Step 1: Pay ONLY Platform Charges (10% Commission + Platform Infrastructure Fee + optional Inspection Fee) online to lock your selected room for 30 minutes. Step 2: Verified Landlord Bank Details unlock immediately so you transfer your Annual Rent DIRECTLY to the landlord’s verified bank account and submit your transfer reference. Never pay rent to an agent.';
 
 export const RENT_PROTECTION_BANNER_TEXT =
-  'Rent is paid directly to the landlord or caretaker after inspection, with a receipt. Never pay rent to an agent.';
+  'Direct Online Booking: Pay platform charges online, unlock verified landlord bank details, and pay annual rent directly to the landlord.';
 
 export function validateMediaUpload(file: {
   name: string;
@@ -53,10 +57,30 @@ export function validateAllowedAgentFeeNaira(agentFeeNaira: number): {
   if (!ALLOWED_AGENT_FEES_NAIRA.includes(agentFeeNaira as (typeof ALLOWED_AGENT_FEES_NAIRA)[number])) {
     return {
       valid: false,
-      error: 'Agent fee must be exactly ₦5,000, ₦10,000, ₦15,000, ₦20,000, ₦30,000, or ₦40,000.',
+      error: 'Agent fee must be a valid tier (₦5,000 – ₦40,000) or 10% of annual rent.',
     };
   }
   return { valid: true };
+}
+
+export function validateNubanAccountNumber(accountNumber: string): {
+  valid: boolean;
+  error?: string;
+} {
+  const digits = accountNumber.replace(/\s+/g, '');
+  if (!/^\d{10}$/.test(digits)) {
+    return { valid: false, error: 'Nigerian bank NUBAN account number must be exactly 10 digits.' };
+  }
+  return { valid: true };
+}
+
+export function normalizeNigerianPhone(phone: string): string {
+  const digits = phone.replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('234') && digits.length >= 13) return `+${digits}`;
+  if (digits.startsWith('0') && digits.length >= 11) return `+234${digits.slice(1)}`;
+  if (digits.length === 10) return `+234${digits}`;
+  return `+${digits}`;
 }
 
 export function validateAgentCommissionWithinLimit(
@@ -68,21 +92,18 @@ export function validateAgentCommissionWithinLimit(
   if (agentCommissionKobo < 0) {
     return { valid: false, maxAllowedKobo, error: 'Agent fee cannot be negative.' };
   }
-  const naira = Math.round(agentCommissionKobo / 100);
-  const discreteCheck = validateAllowedAgentFeeNaira(naira);
-  if (!discreteCheck.valid) {
-    return { valid: false, maxAllowedKobo, error: discreteCheck.error };
-  }
   if (agentCommissionKobo > maxAllowedKobo && maxCommissionPctOfRent > 0) {
-    // Allow discrete SUG-approved tiers even if rent is low, unless explicitly blocked
-    return { valid: true, maxAllowedKobo };
+    return {
+      valid: false,
+      maxAllowedKobo,
+      error: `Commission cannot exceed ${maxCommissionPctOfRent}% of annual rent.`,
+    };
   }
   return { valid: true, maxAllowedKobo };
 }
 
 /**
  * Detects suspicious external payment links or rent-collection wording inside lodge descriptions.
- * Runs both client-side and server-side to protect students from off-platform rent scams.
  */
 export function detectSuspiciousListingDescription(description: string): {
   flagged: boolean;
@@ -110,6 +131,22 @@ export function generateBookingReference(sequenceNumber: number, date = new Date
   const d = String(date.getUTCDate()).padStart(2, '0');
   const seq = String(sequenceNumber).padStart(4, '0');
   return `ABSU-LS-${y}${m}${d}-${seq}`;
+}
+
+export function validateSingleUseLandlordToken(
+  tokenRecord: LandlordConfirmationTokenRecord | undefined,
+  now: Date = new Date()
+): { valid: boolean; reason?: string } {
+  if (!tokenRecord) {
+    return { valid: false, reason: 'Confirmation token does not exist.' };
+  }
+  if (tokenRecord.usedAt) {
+    return { valid: false, reason: 'This single-use landlord confirmation link has already been consumed.' };
+  }
+  if (new Date(tokenRecord.expiresAt).getTime() <= now.getTime()) {
+    return { valid: false, reason: 'This landlord confirmation link has expired.' };
+  }
+  return { valid: true };
 }
 
 export function processIdempotentWebhook(
@@ -216,39 +253,31 @@ export function validateInspectionContact(input: {
   return { valid: true };
 }
 
-/**
- * Validates lodge media requirements:
- * - Minimum 3, maximum 6 photographs
- * - Optional maximum 1 video
- */
 export function validateLodgeMediaRequirements(
-  media: { type: 'image' | 'video' }[]
+  media: { type: 'image' | 'video'; category?: string }[]
 ): { valid: boolean; imageCount: number; videoCount: number; error?: string } {
   const imageCount = media.filter((m) => m.type === 'image').length;
   const videoCount = media.filter((m) => m.type === 'video').length;
 
-  if (imageCount < 3 || imageCount > 6) {
+  if (imageCount < 3 || imageCount > 12) {
     return {
       valid: false,
       imageCount,
       videoCount,
-      error: `Please upload between 3 and 6 lodge photos (currently ${imageCount} uploaded).`,
+      error: `Please upload at least 3 lodge/room photos (max 12; currently ${imageCount} uploaded).`,
     };
   }
-  if (videoCount > 1) {
+  if (videoCount > 2) {
     return {
       valid: false,
       imageCount,
       videoCount,
-      error: `Maximum 1 walkthrough video is allowed (currently ${videoCount} uploaded).`,
+      error: `Maximum 2 walkthrough/road videos allowed (currently ${videoCount} uploaded).`,
     };
   }
   return { valid: true, imageCount, videoCount };
 }
 
-/**
- * Student CONFIRM button must only become available after the scheduled inspection date/time starts.
- */
 export function isInspectionConfirmationEligible(
   inspectionDate: string,
   inspectionTimeSlot?: string,
@@ -283,7 +312,7 @@ export function buildAgentWhatsAppLink(params: {
 }): string {
   const cleaned = params.phone.replace(/\D/g, '');
   const intl = cleaned.startsWith('0') ? `234${cleaned.slice(1)}` : cleaned.startsWith('234') ? cleaned : `234${cleaned}`;
-  const text = `Hello ${params.studentName}, this is your verified ABSU LodgeSafe agent regarding your inspection booking (${params.bookingReference}) for ${params.lodgeTitle} on ${params.inspectionDate} (${params.inspectionTime}). Please confirm your arrival at our meetup point.`;
+  const text = `Hello ${params.studentName}, this is your verified ABSU LodgeSafe agent regarding your booking (${params.bookingReference}) for ${params.lodgeTitle} on ${params.inspectionDate} (${params.inspectionTime}).`;
   return `https://wa.me/${intl}?text=${encodeURIComponent(text)}`;
 }
 
@@ -296,6 +325,17 @@ export function buildStudentToAgentWhatsAppLink(params: {
 }): string {
   const cleaned = params.agentPhone.replace(/\D/g, '');
   const intl = cleaned.startsWith('0') ? `234${cleaned.slice(1)}` : cleaned.startsWith('234') ? cleaned : `234${cleaned}`;
-  const text = `Hello ${params.agentName}, I just completed my ABSU LodgeSafe booking (${params.bookingReference}) for ${params.lodgeTitle} scheduled for ${params.inspectionDate}. Confirming our physical inspection.`;
+  const text = `Hello ${params.agentName}, I booked via ABSU LodgeSafe (${params.bookingReference}) for ${params.lodgeTitle} (${params.inspectionDate}).`;
   return `https://wa.me/${intl}?text=${encodeURIComponent(text)}`;
+}
+
+export function buildGoogleMapsDirectionsUrl(params: {
+  originLat: number;
+  originLng: number;
+  destLat: number;
+  destLng: number;
+  travelMode?: 'walking' | 'driving';
+}): string {
+  const mode = params.travelMode === 'walking' ? 'walking' : 'driving';
+  return `https://www.google.com/maps/dir/?api=1&origin=${params.originLat},${params.originLng}&destination=${params.destLat},${params.destLng}&travelmode=${mode}`;
 }

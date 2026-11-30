@@ -8,6 +8,7 @@ import {
   Gavel,
   LayoutDashboard,
   LogOut,
+  MapPin,
   Megaphone,
   ShieldCheck,
   XCircle,
@@ -37,6 +38,7 @@ export function SugAdminDashboard() {
     disputes,
     auditLogs,
     notifications,
+    settings,
     setActivePage,
     openPropertyDetails,
     reviewLodgeAsSug,
@@ -180,7 +182,7 @@ export function SugAdminDashboard() {
                 SUG Lodge Verification &amp; Oversight
               </h1>
               <p className="text-xs text-slate-500 mt-0.5">
-                SUG Admins approve lodges, monitor bookings/35% SUG earnings, and review student complaints. Gateway keys &amp; bank transfers are managed strictly by Super Admin.
+                SUG Admins approve lodges, audit Google Maps pins &amp; room units, monitor 35% SUG commission shares, and review student complaints. Super Admin manages gateway keys, landlord bank edits, and payouts.
               </p>
             </div>
             <div className="flex items-center gap-3 self-start sm:self-auto">
@@ -234,7 +236,9 @@ export function SugAdminDashboard() {
                 </p>
               </div>
               <div className="bg-white border border-green-200 bg-green-50/50 rounded-2xl p-5">
-                <p className="text-xs font-semibold text-[#15803D]">Total SUG Earnings (35%)</p>
+                <p className="text-xs font-semibold text-[#15803D]">
+                  Total SUG Earnings (35% of {settings.agentCommissionPct}%)
+                </p>
                 <p className="text-2xl font-mono font-bold text-[#16A34A] tabular-nums mt-1">
                   {formatNairaFromKobo(summary.totalSugAllocationKobo)}
                 </p>
@@ -279,7 +283,7 @@ export function SugAdminDashboard() {
                 Lodge Approval Queue
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Inspect photos, description, rent, agent fee, landlord &amp; caretaker contacts before approving. Rejection requires a mandatory reason.
+                Verify photos, GPS entrance coordinates, room inventory, rent, and landlord/caretaker contacts before approving.
               </p>
             </div>
             <div className="space-y-4">
@@ -303,12 +307,16 @@ export function SugAdminDashboard() {
                         >
                           {p.lodgeStatus}
                         </span>
+                        <span className="inline-flex items-center gap-1 font-mono text-slate-500">
+                          <MapPin className="w-3.5 h-3.5 text-[#16A34A]" />
+                          {p.mapsVerificationStatus || 'Verified Pin'} ({p.coordinates.lat.toFixed(4)}, {p.coordinates.lng.toFixed(4)})
+                        </span>
                       </div>
                       <p className="text-slate-600">
-                        {p.locationArea} · {p.category} · Agent: <strong>{p.agentName}</strong> · Rooms: {p.availableRooms}
+                        {p.locationArea} · {p.category} · Agent: <strong>{p.agentName}</strong> · Rooms: {p.rooms?.length || p.availableRooms} units
                       </p>
                       <p className="font-mono text-[#111827] tabular-nums">
-                        Annual Rent: {formatNairaFromKobo(p.yearlyRentKobo)} · Agent Fee:{' '}
+                        Annual Rent: {formatNairaFromKobo(p.yearlyRentKobo)} · {settings.agentCommissionPct}% Commission:{' '}
                         {formatNairaFromKobo(p.agentCommissionKobo)}
                       </p>
                       <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 grid sm:grid-cols-2 gap-2">
@@ -378,16 +386,16 @@ export function SugAdminDashboard() {
           </div>
         )}
 
-        {/* REALTIME BOOKINGS TABLE (READ-ONLY) & SUG 35% EARNINGS */}
+        {/* REALTIME BOOKINGS TABLE & SUG 35% EARNINGS */}
         {tab === 'bookings' && (
           <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
                 <h2 className="text-lg font-display font-bold text-[#111827]">
-                  Bookings &amp; SUG 35% Share Ledger
+                  Bookings &amp; SUG 35% Commission Ledger
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Read-only oversight of student bookings and SUG 35% share of Agent Fees. Refunded bookings yield ₦0.
+                  Read-only oversight of room bookings, direct rent verification status, and SUG 35% commission share.
                 </p>
               </div>
               <button
@@ -408,7 +416,7 @@ export function SugAdminDashboard() {
                 </p>
               </div>
               <div className="border border-slate-200 rounded-2xl p-4">
-                <p className="text-slate-500">Held (48h Inspection Window)</p>
+                <p className="text-slate-500">Held (48h Protection Window)</p>
                 <p className="text-xl font-mono font-bold text-[#111827] tabular-nums mt-1">
                   {formatNairaFromKobo(summary.pendingHoldVolumeKobo)}
                 </p>
@@ -427,9 +435,9 @@ export function SugAdminDashboard() {
                   <tr className="border-b border-slate-200 text-slate-500">
                     <th className="py-2 pr-3">Reference</th>
                     <th className="py-2 pr-3">Student</th>
-                    <th className="py-2 pr-3">Lodge</th>
+                    <th className="py-2 pr-3">Lodge &amp; Room</th>
                     <th className="py-2 pr-3">Status</th>
-                    <th className="py-2 pr-3 text-right">Booking Fee</th>
+                    <th className="py-2 pr-3 text-right">Platform Charges</th>
                     <th className="py-2 text-right">SUG 35% Share</th>
                   </tr>
                 </thead>
@@ -438,10 +446,12 @@ export function SugAdminDashboard() {
                     <tr key={bk.bookingId}>
                       <td className="py-2.5 pr-3">{bk.bookingReference}</td>
                       <td className="py-2.5 pr-3 font-sans">{bk.studentName}</td>
-                      <td className="py-2.5 pr-3 font-sans">{bk.propertyTitle}</td>
+                      <td className="py-2.5 pr-3 font-sans">
+                        {bk.propertyTitle} ({bk.roomNumber || 'Unit'})
+                      </td>
                       <td className="py-2.5 pr-3 font-sans">{bk.status}</td>
                       <td className="py-2.5 pr-3 text-right">
-                        {formatNairaFromKobo(bk.breakdown.totalBookingFeeKobo)}
+                        {formatNairaFromKobo(bk.breakdown.totalPayableKobo)}
                       </td>
                       <td className="py-2.5 text-right text-[#15803D] font-bold">
                         {bk.status === 'Refunded'
@@ -456,7 +466,7 @@ export function SugAdminDashboard() {
           </div>
         )}
 
-        {/* COMPLAINTS REVIEW (Recommendation Only — Paystack refund execution restricted to Super Admin) */}
+        {/* COMPLAINTS REVIEW */}
         {tab === 'disputes' && (
           <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
             <div>
@@ -481,7 +491,7 @@ export function SugAdminDashboard() {
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                         <div>
                           <p className="text-xs font-mono text-slate-500">
-                            {d.disputeId} · Booking {d.bookingReference} · Inspection {d.inspectionDate}
+                            {d.disputeId} · Booking {d.bookingReference}
                           </p>
                           <h3 className="text-base font-bold text-[#111827]">{d.propertyTitle}</h3>
                         </div>
@@ -535,7 +545,7 @@ export function SugAdminDashboard() {
                               resolveDisputeAsSug({
                                 disputeId: d.disputeId,
                                 action: 'reject_refund',
-                                note: note || 'Complaint rejected after inspection verification.',
+                                note: note || 'Complaint rejected after verification.',
                               })
                             }
                             className="px-3.5 py-2 text-xs font-bold text-rose-800 bg-rose-50 border border-rose-200 rounded-xl"
@@ -573,7 +583,8 @@ export function SugAdminDashboard() {
               if (target.type === 'property') {
                 openPropertyDetails(target.propertyId);
               } else {
-                setTab(target.section as SugTab);
+                const mapped = target.section === 'complaints' ? 'disputes' : target.section;
+                setTab(mapped as SugTab);
               }
             }}
           />
@@ -644,7 +655,7 @@ export function SugAdminDashboard() {
                 rows={3}
                 value={rejectionReason}
                 onChange={(e) => setRejectionReason(e.target.value)}
-                placeholder="e.g., Caretaker phone number unreachable; photos are blurry."
+                placeholder="e.g., Caretaker phone number unreachable; road photos missing."
                 className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl"
               />
             </div>

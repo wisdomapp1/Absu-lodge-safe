@@ -1,19 +1,24 @@
 import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  Building2,
   CheckCircle2,
+  Clock,
+  Copy,
   CreditCard,
+  Download,
+  ExternalLink,
+  Landmark,
   MessageCircle,
   PhoneCall,
   ShieldCheck,
   X,
 } from 'lucide-react';
 import { useMarketplace } from '../context/MarketplaceContext';
-import { calculateFinancialBreakdown, formatNairaFromKobo } from '../domain/finance';
+import { calculateDirectBookingBreakdown, formatNairaFromKobo } from '../domain/finance';
 import { BookingRecord } from '../domain/types';
 import {
   buildStudentToAgentWhatsAppLink,
-  INSPECTION_TIME_SLOTS,
   MANDATORY_BOOKING_POLICY_TEXT,
 } from '../domain/validation';
 
@@ -25,59 +30,78 @@ declare global {
   }
 }
 
-const MEETUP_POINTS = [
-  'ABSU Main School Gate',
-  'ABSU Gate Junction',
-  'Okigwe Road Junction',
-  'Direct at Lodge Axis (Uturu)',
-];
+type CheckoutStep = 'policy' | 'payment' | 'landlord-transfer' | 'success';
 
-type CheckoutStep = 'policy' | 'payment' | 'boarding' | 'success';
+function formatCountdown(expiresAt?: string): string {
+  if (!expiresAt) return '30:00';
+  const diffMs = Math.max(0, new Date(expiresAt).getTime() - Date.now());
+  const mins = Math.floor(diffMs / 60000);
+  const secs = Math.floor((diffMs % 60000) / 1000);
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
 
 export function CheckoutModal() {
   const {
     checkoutProperty,
     setCheckoutProperty,
+    checkoutRoom,
+    setCheckoutRoom,
+    activeReservation,
+    releaseRoomReservation,
     settings,
     currentUser,
     agents,
     initializeAndVerifyBooking,
-    submitInspectionContactInfo,
+    submitDirectRentPaymentReport,
     setActivePage,
+    showToast,
   } = useMarketplace();
 
   const todayIso = new Date().toISOString().slice(0, 10);
 
   const [step, setStep] = useState<CheckoutStep>('policy');
   const [agreedPolicy, setAgreedPolicy] = useState(false);
+  const [inspectionRequested, setInspectionRequested] = useState(false);
+  const [preferredDate, setPreferredDate] = useState(todayIso);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [countdownLabel, setCountdownLabel] = useState('30:00');
 
-  // Step 3: Mandatory Boarding Form
+  // Step 3: Unlocked Landlord Bank & Transfer Proof State
   const [paidBooking, setPaidBooking] = useState<BookingRecord | null>(null);
-  const [contactName, setContactName] = useState('');
-  const [contactPhone, setContactPhone] = useState('');
-  const [whatsappPhone, setWhatsappPhone] = useState('');
-  const [preferredDate, setPreferredDate] = useState(todayIso);
-  const [timeSlot, setTimeSlot] = useState<string>(INSPECTION_TIME_SLOTS[0]);
-  const [meetupPoint, setMeetupPoint] = useState(MEETUP_POINTS[0]);
-  const [notesForAgent, setNotesForAgent] = useState('');
+  const [amountTransferredNaira, setAmountTransferredNaira] = useState('');
+  const [transferReference, setTransferReference] = useState('');
+  const [transferDate, setTransferDate] = useState(todayIso);
+  const [depositorName, setDepositorName] = useState('');
+  const [proofFileName, setProofFileName] = useState('');
+  const [generatedConfirmToken, setGeneratedConfirmToken] = useState<string | null>(null);
 
   useEffect(() => {
     if (checkoutProperty) {
       setStep('policy');
       setAgreedPolicy(false);
+      setInspectionRequested(false);
+      setPreferredDate(todayIso);
       setPaidBooking(null);
       setErrorMsg(null);
-      setContactName(currentUser?.fullName || '');
-      setContactPhone(currentUser?.phone || '');
-      setWhatsappPhone(currentUser?.whatsappNumber || currentUser?.phone || '');
-      setPreferredDate(todayIso);
-      setTimeSlot(INSPECTION_TIME_SLOTS[0]);
-      setMeetupPoint(MEETUP_POINTS[0]);
-      setNotesForAgent('');
+      setGeneratedConfirmToken(null);
+      const rentKobo = checkoutRoom?.yearlyRentKobo || checkoutProperty.yearlyRentKobo;
+      setAmountTransferredNaira(String(Math.round(rentKobo / 100)));
+      setTransferReference('');
+      setTransferDate(todayIso);
+      setDepositorName(currentUser?.fullName || '');
+      setProofFileName('');
     }
-  }, [checkoutProperty, currentUser, todayIso]);
+  }, [checkoutProperty?.propertyId, checkoutRoom?.roomId]);
+
+  useEffect(() => {
+    if (!activeReservation?.expiresAt) return;
+    setCountdownLabel(formatCountdown(activeReservation.expiresAt));
+    const timer = window.setInterval(() => {
+      setCountdownLabel(formatCountdown(activeReservation.expiresAt));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [activeReservation?.expiresAt]);
 
   const paystackPublicKey =
     typeof import.meta !== 'undefined' && import.meta.env
@@ -100,11 +124,8 @@ export function CheckoutModal() {
 
   if (!checkoutProperty) return null;
 
-  const breakdown = calculateFinancialBreakdown(
-    checkoutProperty.yearlyRentKobo,
-    checkoutProperty.agentCommissionKobo,
-    settings
-  );
+  const effectiveRentKobo = checkoutRoom?.yearlyRentKobo || checkoutProperty.yearlyRentKobo;
+  const breakdown = calculateDirectBookingBreakdown(effectiveRentKobo, settings);
 
   const agentRecord = agents.find(
     (a) => a.agentId === checkoutProperty.agentId || a.ownerUid === checkoutProperty.agentUid
@@ -120,6 +141,9 @@ export function CheckoutModal() {
     setSubmitting(true);
     const res = await initializeAndVerifyBooking({
       property: checkoutProperty,
+      room: checkoutRoom || undefined,
+      reservationId: activeReservation?.reservationId,
+      inspectionRequested,
       inspectionDate: preferredDate || todayIso,
       agreedPolicy,
       outcome,
@@ -133,12 +157,12 @@ export function CheckoutModal() {
     }
 
     setPaidBooking(res.booking);
-    setStep('boarding');
+    setStep('landlord-transfer');
   };
 
   const handlePayWithPaystack = () => {
     if (!agreedPolicy) {
-      setErrorMsg('Please agree to the Mandatory Booking Policy first.');
+      setErrorMsg('Please agree to the Direct Booking Policy first.');
       return;
     }
     if (livePaystackReady && window.PaystackPop) {
@@ -146,13 +170,15 @@ export function CheckoutModal() {
       const handler = window.PaystackPop.setup({
         key: paystackPublicKey,
         email: currentUser?.email || 'student@absu.edu.ng',
-        amount: breakdown.totalBookingFeeKobo, // ONLY Agent Fee + ₦3,000 Inspection Fee
+        amount: breakdown.totalPayableKobo,
         currency: 'NGN',
         ref,
         metadata: {
           property_id: checkoutProperty.propertyId,
+          room_id: checkoutRoom?.roomId,
           student_uid: currentUser?.uid,
-          agent_fee_kobo: breakdown.agentCommissionKobo,
+          agent_commission_kobo: breakdown.agentCommissionKobo,
+          infrastructure_fee_kobo: breakdown.infrastructureFeeKobo,
           inspection_fee_kobo: breakdown.inspectionFeeKobo,
         },
         callback: (response: { reference?: string }) => {
@@ -169,119 +195,261 @@ export function CheckoutModal() {
     executeBookingVerification('success');
   };
 
-  const handleBoardingSubmit = async (e: React.FormEvent) => {
+  const handleSubmitDirectRent = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!paidBooking) return;
     setErrorMsg(null);
     setSubmitting(true);
-    const res = await submitInspectionContactInfo({
-      bookingId: paidBooking.bookingId,
-      fullName: contactName,
-      phoneNumber: contactPhone,
-      whatsappOrAltPhone: whatsappPhone,
-      preferredDate,
-      preferredTimeSlot: timeSlot,
-      campusMeetupPoint: meetupPoint,
-      notesForAgent,
+    const res = await submitDirectRentPaymentReport({
+      bookingReference: paidBooking.bookingReference,
+      amountTransferredNaira: Number(amountTransferredNaira),
+      transferReference,
+      transferDate,
+      depositorName,
+      proofUrl: proofFileName || undefined,
     });
     setSubmitting(false);
 
     if (!res.ok) {
-      setErrorMsg(res.error || 'Please complete all required boarding fields.');
+      setErrorMsg(res.error || 'Please check your transfer details and try again.');
       return;
     }
 
-    setStep('success');
+    setGeneratedConfirmToken(res.confirmationToken || null);
+  };
+
+  const openLandlordConfirmationPage = (token: string) => {
+    setCheckoutProperty(null);
+    setCheckoutRoom(null);
+    window.history.pushState({}, '', `/?confirmToken=${encodeURIComponent(token)}`);
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  };
+
+  const closeAndMaybeRelease = async () => {
+    if (step === 'policy' || step === 'payment') {
+      if (activeReservation?.reservationId && activeReservation.status === 'active') {
+        await releaseRoomReservation(activeReservation.reservationId);
+      }
+    }
+    setPaidBooking(null);
+    setCheckoutRoom(null);
+    setCheckoutProperty(null);
   };
 
   const finishToBookings = () => {
     setPaidBooking(null);
+    setCheckoutRoom(null);
     setCheckoutProperty(null);
     setActivePage('student-dashboard');
   };
 
+  const downloadPlatformFeeReceipt = (bk: BookingRecord) => {
+    const content = [
+      'ABSU LODGESAFE — BOOKING CONFIRMATION & PLATFORM FEE RECEIPT',
+      '==============================================================',
+      `Booking Reference: ${bk.bookingReference}`,
+      `Student: ${bk.studentName} (${bk.studentMatric})`,
+      `Lodge: ${bk.propertyTitle}`,
+      `Selected Room Unit: ${bk.roomNumber || bk.propertyRoomType || 'Standard'}`,
+      `Location: ${bk.locationArea}, Uturu`,
+      `Booking Date: ${bk.createdAt.slice(0, 10)}`,
+      `Status: ${bk.status} (${bk.paymentStatus})`,
+      '--------------------------------------------------------------',
+      `Agent Commission (${settings.agentCommissionPct}%): ${formatNairaFromKobo(bk.breakdown.agentCommissionKobo)}`,
+      `  -> Agent Share (40%): ${formatNairaFromKobo(bk.breakdown.agentEarningsKobo)}`,
+      `  -> ABSU SUG Share (35%): ${formatNairaFromKobo(bk.breakdown.sugAllocationKobo)}`,
+      `  -> Tech Team Share (25%): ${formatNairaFromKobo(bk.breakdown.platformAgentShareKobo)}`,
+      `Platform Infrastructure Fee (100%): ${formatNairaFromKobo(bk.breakdown.infrastructureFeeKobo)}`,
+      `Optional Inspection Fee: ${formatNairaFromKobo(bk.breakdown.inspectionFeeKobo)}`,
+      `TOTAL PLATFORM CHARGES PAID ONLINE: ${formatNairaFromKobo(bk.breakdown.totalPayableKobo)}`,
+      `Paystack Reference: ${bk.paystackReference || bk.bookingReference}`,
+    ].join('\n');
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${bk.bookingReference}-platform-fee-receipt.txt`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const downloadDirectRentInvoice = (bk: BookingRecord) => {
+    const bank = bk.landlordBankUnlocked;
+    const content = [
+      'ABSU LODGESAFE — DIRECT LANDLORD RENT INVOICE / TRANSFER RECORD',
+      '==============================================================',
+      `Booking Reference: ${bk.bookingReference}`,
+      `Tenant: ${bk.studentName} (${bk.studentMatric})`,
+      `Lodge & Room: ${bk.propertyTitle} — ${bk.roomNumber || 'Room Unit'}`,
+      `Verified Landlord: ${bank?.landlordName || 'Verified Landlord'}`,
+      `Landlord Bank: ${bank?.bankName || 'On File'}`,
+      `Account Name: ${bank?.accountName || 'On File'}`,
+      `Account Number (NUBAN): ${bank?.accountNumber || 'Locked'}`,
+      '--------------------------------------------------------------',
+      `ANNUAL RENT PAYABLE DIRECT TO LANDLORD: ${formatNairaFromKobo(bk.breakdown.yearlyRentKobo)}`,
+      `Transfer Reference Submitted: ${transferReference || bk.landlordPaymentReport?.transferReference || 'Pending Submission'}`,
+      `Transfer Date: ${transferDate || bk.landlordPaymentReport?.transferDate || 'Pending'}`,
+      `Verification Status: ${bk.landlordPaymentReport?.verificationStatus || 'Awaiting Direct Rent Transfer'}`,
+    ].join('\n');
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${bk.bookingReference}-landlord-rent-invoice.txt`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const copyNuban = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast('success', 'Copied to clipboard.');
+    } catch {
+      showToast('info', text);
+    }
+  };
+
   const agentPhone =
     paidBooking?.agentPhone || agentRecord?.phone || '+2348067743102';
-  const agentPhoto =
-    paidBooking?.agentPhotoUrl || agentRecord?.profilePhotoUrl;
 
   return (
     <div className="fixed inset-0 z-50 bg-black/65 flex items-center justify-center p-4 overflow-y-auto">
       <div className="bg-white rounded-2xl max-w-xl w-full border border-slate-200 overflow-hidden my-8 text-[#111827] shadow-xl">
         {/* Header */}
-        <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+        <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
           <div>
             <p className="text-xs font-semibold text-[#16A34A]">
-              {step === 'policy' && 'Step 1 of 4 · Mandatory Booking Policy'}
-              {step === 'payment' && 'Step 2 of 4 · Pay Booking Fee (Paystack)'}
-              {step === 'boarding' && 'Step 3 of 4 · Mandatory Boarding Form'}
-              {step === 'success' && 'Step 4 of 4 · Booking Successful'}
+              {step === 'policy' && 'Step 1 of 4 · Room Lock & Direct Booking Policy'}
+              {step === 'payment' && 'Step 2 of 4 · Pay Platform Charges (Paystack)'}
+              {step === 'landlord-transfer' && 'Step 3 of 4 · Pay Annual Rent Direct to Landlord'}
+              {step === 'success' && 'Step 4 of 4 · Booking & Receipts Ready'}
             </p>
             <h2 className="text-lg font-display font-bold text-[#111827]">
-              {checkoutProperty.title}
+              {checkoutProperty.title} {checkoutRoom ? `— ${checkoutRoom.roomNumber}` : ''}
             </h2>
           </div>
-          {step !== 'boarding' && (
-            <button
-              type="button"
-              aria-label="Close checkout"
-              onClick={() => (step === 'success' ? finishToBookings() : setCheckoutProperty(null))}
-              className="p-2 rounded-xl text-slate-500 hover:bg-slate-100"
-            >
-              <X className="w-5 h-5" />
-            </button>
-          )}
+          <button
+            type="button"
+            aria-label="Close checkout"
+            onClick={() => (step === 'success' || step === 'landlord-transfer' ? finishToBookings() : closeAndMaybeRelease())}
+            className="p-2 rounded-xl text-slate-500 hover:bg-slate-100"
+          >
+            <X className="w-5 h-5" />
+          </button>
         </div>
 
-        {/* STEP 1: MANDATORY BOOKING POLICY MODAL */}
+        {/* Live 30-Minute Atomic Room Lock Bar */}
+        {activeReservation && activeReservation.status !== 'confirmed' && (
+          <div className="px-6 py-2.5 bg-emerald-50 border-b border-emerald-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-[#15803D]">
+              <Clock className="w-3.5 h-3.5" />
+              {activeReservation.lockPausedForVerification
+                ? 'Room lock paused while Landlord verifies your transfer'
+                : `Room locked exclusively for you · Time left: ${countdownLabel}`}
+            </span>
+            {step === 'policy' && (
+              <button
+                type="button"
+                onClick={closeAndMaybeRelease}
+                className="text-rose-700 font-semibold underline"
+              >
+                Release Hold
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* STEP 1: POLICY & OPTIONAL INSPECTION */}
         {step === 'policy' && (
-          <div className="p-6 space-y-5">
-            <div className="bg-amber-50 border border-amber-300 rounded-2xl p-4 space-y-3">
+          <div className="p-6 space-y-4">
+            <div className="bg-amber-50 border border-amber-300 rounded-2xl p-4 space-y-2">
               <div className="flex items-center gap-2 text-amber-950 font-bold text-sm">
                 <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0" />
-                <span>Important Student Rent Protection Notice</span>
+                <span>Direct Student Accommodation Booking Rule</span>
               </div>
-              <p className="text-sm text-amber-950 leading-relaxed font-medium">
+              <p className="text-xs sm:text-sm text-amber-950 leading-relaxed font-medium">
                 {MANDATORY_BOOKING_POLICY_TEXT}
               </p>
             </div>
 
             <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 text-xs space-y-2">
               <div className="flex justify-between">
-                <span className="text-slate-600">Agent Fee</span>
+                <span className="text-slate-600">
+                  Selected Room ({checkoutRoom?.roomType || checkoutProperty.category})
+                </span>
+                <span className="font-semibold">{checkoutRoom?.roomNumber || 'Standard Unit'}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-600">Agent Commission ({settings.agentCommissionPct}%)</span>
                 <span className="font-mono font-semibold">
                   {formatNairaFromKobo(breakdown.agentCommissionKobo)}
                 </span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-600">Inspection Fee (Fixed)</span>
+                <span className="text-slate-600">Platform Infrastructure Fee</span>
+                <span className="font-mono font-semibold">
+                  {formatNairaFromKobo(breakdown.infrastructureFeeKobo)}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-600">Inspection Fee (Admin Set)</span>
                 <span className="font-mono font-semibold">
                   {formatNairaFromKobo(breakdown.inspectionFeeKobo)}
                 </span>
               </div>
               <div className="flex justify-between pt-2 border-t border-slate-200 text-sm font-bold">
-                <span>Total Booking Fee Now</span>
+                <span>Total Platform Charges Payable Now</span>
                 <span className="font-mono text-[#16A34A]">
-                  {formatNairaFromKobo(breakdown.totalBookingFeeKobo)}
+                  {formatNairaFromKobo(breakdown.totalPayableKobo)}
                 </span>
               </div>
-              <div className="flex justify-between text-slate-500 pt-1">
-                <span>Annual Rent (Pay Direct to Landlord After Inspection)</span>
-                <span className="font-mono">{formatNairaFromKobo(breakdown.yearlyRentKobo)}</span>
+              <div className="flex justify-between text-slate-600 pt-1">
+                <span>Annual Rent (Pay Direct to Landlord After Unlock)</span>
+                <span className="font-mono font-semibold">{formatNairaFromKobo(breakdown.yearlyRentKobo)}</span>
               </div>
             </div>
 
-            <label className="flex items-start gap-3 p-3.5 rounded-xl border border-slate-200 cursor-pointer hover:border-[#16A34A]">
-              <input
-                type="checkbox"
-                checked={agreedPolicy}
-                onChange={(e) => setAgreedPolicy(e.target.checked)}
-                className="mt-0.5 w-4 h-4 accent-[#16A34A]"
-              />
-              <span className="text-sm font-semibold text-[#111827]">
-                I have read and agree.
-              </span>
-            </label>
+            <div className="space-y-2.5">
+              <label className="flex items-start gap-3 p-3.5 rounded-xl border border-slate-200 cursor-pointer hover:border-[#16A34A]">
+                <input
+                  type="checkbox"
+                  checked={agreedPolicy}
+                  onChange={(e) => setAgreedPolicy(e.target.checked)}
+                  className="mt-0.5 w-4 h-4 accent-[#16A34A]"
+                />
+                <span className="text-xs sm:text-sm font-semibold text-[#111827]">
+                  I understand I am paying ONLY Platform Charges now, and will transfer Annual Rent directly to the unlocked Verified Landlord Bank Account.
+                </span>
+              </label>
+
+              <label className="flex items-start gap-3 p-3.5 rounded-xl border border-slate-200 cursor-pointer hover:border-slate-300 bg-slate-50/70">
+                <input
+                  type="checkbox"
+                  checked={inspectionRequested}
+                  onChange={(e) => setInspectionRequested(e.target.checked)}
+                  className="mt-0.5 w-4 h-4 accent-[#16A34A]"
+                />
+                <span className="text-xs text-slate-700">
+                  <strong>Optional:</strong> Request a physical inspection meetup as well (not compulsory—you can complete booking and move in remotely).
+                </span>
+              </label>
+
+              {inspectionRequested && (
+                <div>
+                  <label htmlFor="opt-insp-date" className="block text-xs font-medium text-slate-700 mb-1">
+                    Preferred Physical Inspection Date
+                  </label>
+                  <input
+                    id="opt-insp-date"
+                    type="date"
+                    min={todayIso}
+                    value={preferredDate}
+                    onChange={(e) => setPreferredDate(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl"
+                  />
+                </div>
+              )}
+            </div>
 
             {errorMsg && (
               <div className="bg-rose-50 border border-rose-200 text-rose-800 text-xs rounded-xl p-3">
@@ -298,30 +466,36 @@ export function CheckoutModal() {
               }}
               className="w-full py-3.5 px-5 min-h-[48px] bg-[#16A34A] hover:bg-[#15803D] text-white text-sm font-bold rounded-xl disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
             >
-              I Agree, Continue to Payment
+              Continue to Platform Charges Payment
             </button>
           </div>
         )}
 
-        {/* STEP 2: PAYSTACK PAYMENT */}
+        {/* STEP 2: PAYSTACK PAYMENT (PLATFORM CHARGES ONLY) */}
         {step === 'payment' && (
           <div className="p-6 space-y-5">
             {!livePaystackReady && (
               <div className="bg-amber-50 border border-amber-200 rounded-xl p-3.5 text-xs text-amber-950 space-y-1">
                 <p className="font-semibold">
-                  Paystack Test Mode Active (Awaiting Live Paystack Keys)
+                  Paystack Test Simulation Active (Configure VITE_PAYSTACK_PUBLIC_KEY for Live Checkout)
                 </p>
                 <p>
-                  Only the Booking Fee ({formatNairaFromKobo(breakdown.totalBookingFeeKobo)}) is charged here and held for 48 hours pending physical inspection.
+                  Only Platform Charges ({formatNairaFromKobo(breakdown.totalPayableKobo)}) are collected here. Verified Landlord Bank Details unlock immediately after payment verification.
                 </p>
               </div>
             )}
 
             <div className="border border-slate-200 rounded-2xl p-4 space-y-2.5 text-sm bg-slate-50">
               <div className="flex justify-between">
-                <span className="text-slate-600">Agent Fee</span>
+                <span className="text-slate-600">Agent Commission ({settings.agentCommissionPct}%)</span>
                 <span className="font-mono font-semibold tabular-nums">
                   {formatNairaFromKobo(breakdown.agentCommissionKobo)}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-600">Platform Infrastructure Fee</span>
+                <span className="font-mono font-semibold tabular-nums">
+                  {formatNairaFromKobo(breakdown.infrastructureFeeKobo)}
                 </span>
               </div>
               <div className="flex justify-between">
@@ -331,13 +505,13 @@ export function CheckoutModal() {
                 </span>
               </div>
               <div className="flex justify-between pt-2.5 border-t border-slate-200 text-base font-bold">
-                <span>Total Booking Fee Payable Now</span>
+                <span>Total Payable Online Now</span>
                 <span className="font-mono text-[#16A34A] tabular-nums">
-                  {formatNairaFromKobo(breakdown.totalBookingFeeKobo)}
+                  {formatNairaFromKobo(breakdown.totalPayableKobo)}
                 </span>
               </div>
               <p className="text-xs text-slate-600 pt-1">
-                Annual rent ({formatNairaFromKobo(breakdown.yearlyRentKobo)}) is NOT collected here — pay direct to landlord or caretaker after inspection with a receipt.
+                Annual rent ({formatNairaFromKobo(breakdown.yearlyRentKobo)}) stays outside Paystack — transfer direct to the unlocked landlord bank account in Step 3.
               </p>
             </div>
 
@@ -359,8 +533,8 @@ export function CheckoutModal() {
                   {submitting
                     ? 'Verifying Payment...'
                     : livePaystackReady
-                    ? `Pay ${formatNairaFromKobo(breakdown.totalBookingFeeKobo)} with Paystack`
-                    : `Pay Booking Fee Now (${formatNairaFromKobo(breakdown.totalBookingFeeKobo)})`}
+                    ? `Pay ${formatNairaFromKobo(breakdown.totalPayableKobo)} with Paystack`
+                    : `Pay Platform Charges (${formatNairaFromKobo(breakdown.totalPayableKobo)})`}
                 </span>
               </button>
               {!livePaystackReady && (
@@ -377,150 +551,212 @@ export function CheckoutModal() {
           </div>
         )}
 
-        {/* STEP 3: MANDATORY BOARDING FORM (CANNOT SKIP) */}
-        {step === 'boarding' && paidBooking && (
-          <form onSubmit={handleBoardingSubmit} className="p-6 space-y-4">
-            <div className="bg-green-50 border border-green-200 rounded-xl p-3.5 text-xs text-[#111827] space-y-1">
+        {/* STEP 3: UNLOCKED LANDLORD BANK DETAILS & DIRECT RENT TRANSFER PROOF */}
+        {step === 'landlord-transfer' && paidBooking && (
+          <div className="p-6 space-y-4">
+            <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3.5 text-xs text-[#111827] space-y-1">
               <p className="font-bold text-[#15803D] flex items-center gap-1.5">
                 <ShieldCheck className="w-4 h-4 shrink-0" />
                 <span>
-                  Payment Verified &amp; Held (48h) · Ref:{' '}
+                  Platform Charges Verified · Ref:{' '}
                   <span className="font-mono">{paidBooking.bookingReference}</span>
                 </span>
               </p>
               <p>
-                Complete this mandatory boarding form so <strong>{paidBooking.agentName}</strong> receives your inspection schedule immediately.
+                Verified Landlord Bank Details are now unlocked for{' '}
+                <strong>{paidBooking.roomNumber || 'your room'}</strong>. Transfer Annual Rent directly below and submit your bank transfer reference.
               </p>
             </div>
 
-            <div className="grid sm:grid-cols-2 gap-3">
-              <div>
-                <label htmlFor="board-name" className="block text-xs font-medium text-slate-700 mb-1">
-                  Full Name
-                </label>
-                <input
-                  id="board-name"
-                  required
-                  value={contactName}
-                  onChange={(e) => setContactName(e.target.value)}
-                  className="w-full px-3 py-2.5 text-sm border border-slate-200 rounded-xl"
-                />
-              </div>
-              <div>
-                <label htmlFor="board-phone" className="block text-xs font-medium text-slate-700 mb-1">
-                  Phone Number
-                </label>
-                <input
-                  id="board-phone"
-                  required
-                  value={contactPhone}
-                  onChange={(e) => setContactPhone(e.target.value)}
-                  placeholder="+234 80..."
-                  className="w-full px-3 py-2.5 text-sm font-mono border border-slate-200 rounded-xl"
-                />
-              </div>
-              <div>
-                <label htmlFor="board-whatsapp" className="block text-xs font-medium text-slate-700 mb-1">
-                  WhatsApp Number
-                </label>
-                <input
-                  id="board-whatsapp"
-                  required
-                  value={whatsappPhone}
-                  onChange={(e) => setWhatsappPhone(e.target.value)}
-                  placeholder="+234 80..."
-                  className="w-full px-3 py-2.5 text-sm font-mono border border-slate-200 rounded-xl"
-                />
-              </div>
-              <div>
-                <label htmlFor="board-date" className="block text-xs font-medium text-slate-700 mb-1">
-                  Preferred Inspection Date
-                </label>
-                <input
-                  id="board-date"
-                  type="date"
-                  min={todayIso}
-                  required
-                  value={preferredDate}
-                  onChange={(e) => setPreferredDate(e.target.value)}
-                  className="w-full px-3 py-2.5 text-sm border border-slate-200 rounded-xl"
-                />
-              </div>
-              <div>
-                <label htmlFor="board-slot" className="block text-xs font-medium text-slate-700 mb-1">
-                  Preferred Inspection Time
-                </label>
-                <select
-                  id="board-slot"
-                  value={timeSlot}
-                  onChange={(e) => setTimeSlot(e.target.value)}
-                  className="w-full px-3 py-2.5 text-sm border border-slate-200 rounded-xl bg-white"
-                >
-                  {INSPECTION_TIME_SLOTS.map((slot) => (
-                    <option key={slot} value={slot}>
-                      {slot}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label htmlFor="board-meetup" className="block text-xs font-medium text-slate-700 mb-1">
-                  Campus Meetup Point
-                </label>
-                <select
-                  id="board-meetup"
-                  value={meetupPoint}
-                  onChange={(e) => setMeetupPoint(e.target.value)}
-                  className="w-full px-3 py-2.5 text-sm border border-slate-200 rounded-xl bg-white"
-                >
-                  {MEETUP_POINTS.map((pt) => (
-                    <option key={pt} value={pt}>
-                      {pt}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            <div>
-              <label htmlFor="board-notes" className="block text-xs font-medium text-slate-700 mb-1">
-                Optional Note for {paidBooking.agentName}
-              </label>
-              <textarea
-                id="board-notes"
-                rows={2}
-                value={notesForAgent}
-                onChange={(e) => setNotesForAgent(e.target.value)}
-                placeholder="e.g., Call me 20 minutes before we meet at ABSU Gate."
-                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl"
-              />
-            </div>
-
-            {errorMsg && (
-              <div className="bg-rose-50 border border-rose-200 text-rose-800 text-xs rounded-xl p-3">
-                {errorMsg}
+            {paidBooking.landlordBankUnlocked && (
+              <div className="border-2 border-[#16A34A]/40 bg-slate-50 rounded-2xl p-4 space-y-2 text-xs">
+                <p className="font-bold text-[#15803D] flex items-center gap-1.5 uppercase tracking-wide">
+                  <Landmark className="w-4 h-4" />
+                  <span>Verified Landlord Bank Account (Transfer Rent Direct)</span>
+                </p>
+                <div className="grid sm:grid-cols-2 gap-2.5 pt-1">
+                  <div>
+                    <p className="text-slate-500">Bank Name</p>
+                    <p className="font-semibold text-[#111827] text-sm">
+                      {paidBooking.landlordBankUnlocked.bankName}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-slate-500">Account Name</p>
+                    <p className="font-semibold text-[#111827] text-sm">
+                      {paidBooking.landlordBankUnlocked.accountName}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-slate-500">Account Number (NUBAN)</p>
+                    <div className="flex items-center gap-2 mt-0.5">
+                      <span className="font-mono font-bold text-base text-[#111827]">
+                        {paidBooking.landlordBankUnlocked.accountNumber}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => copyNuban(paidBooking.landlordBankUnlocked!.accountNumber)}
+                        className="p-1 text-[#15803D] hover:bg-emerald-100 rounded"
+                        aria-label="Copy account number"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                  <div>
+                    <p className="text-slate-500">Expected Annual Rent</p>
+                    <p className="font-mono font-bold text-base text-[#15803D]">
+                      {formatNairaFromKobo(paidBooking.landlordBankUnlocked.expectedRentKobo)}
+                    </p>
+                  </div>
+                </div>
               </div>
             )}
 
-            <button
-              type="submit"
-              disabled={submitting}
-              className="w-full min-h-[48px] py-3.5 px-5 bg-[#16A34A] hover:bg-[#15803D] text-white text-sm font-bold rounded-xl disabled:opacity-50"
-            >
-              {submitting ? 'Confirming Schedule...' : 'Complete Boarding & Notify Agent'}
-            </button>
-          </form>
+            {!generatedConfirmToken ? (
+              <form onSubmit={handleSubmitDirectRent} className="space-y-3">
+                <div className="grid sm:grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="rent-amt" className="block text-xs font-medium text-slate-700 mb-1">
+                      Amount Transferred (₦)
+                    </label>
+                    <input
+                      id="rent-amt"
+                      type="number"
+                      required
+                      min={1000}
+                      value={amountTransferredNaira}
+                      onChange={(e) => setAmountTransferredNaira(e.target.value)}
+                      className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-xl"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="rent-ref" className="block text-xs font-medium text-slate-700 mb-1">
+                      Bank Transfer Reference / Session ID
+                    </label>
+                    <input
+                      id="rent-ref"
+                      required
+                      value={transferReference}
+                      onChange={(e) => setTransferReference(e.target.value)}
+                      placeholder="e.g. NIP-9928374610"
+                      className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-xl"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="rent-date" className="block text-xs font-medium text-slate-700 mb-1">
+                      Transfer Date
+                    </label>
+                    <input
+                      id="rent-date"
+                      type="date"
+                      required
+                      value={transferDate}
+                      onChange={(e) => setTransferDate(e.target.value)}
+                      className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="rent-depositor" className="block text-xs font-medium text-slate-700 mb-1">
+                      Sender / Depositor Name
+                    </label>
+                    <input
+                      id="rent-depositor"
+                      required
+                      value={depositorName}
+                      onChange={(e) => setDepositorName(e.target.value)}
+                      className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label htmlFor="rent-proof" className="block text-xs font-medium text-slate-700 mb-1">
+                    Transfer Receipt Screenshot / PDF (Optional)
+                  </label>
+                  <input
+                    id="rent-proof"
+                    type="file"
+                    accept=".jpg,.jpeg,.png,.webp,.pdf"
+                    onChange={(e) => setProofFileName(e.target.files?.[0]?.name || '')}
+                    className="w-full text-xs text-slate-600 file:mr-2 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-slate-100 file:text-slate-700"
+                  />
+                </div>
+
+                {errorMsg && (
+                  <div className="bg-rose-50 border border-rose-200 text-rose-800 text-xs rounded-xl p-3">
+                    {errorMsg}
+                  </div>
+                )}
+
+                <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+                  <button
+                    type="submit"
+                    disabled={submitting}
+                    className="flex-1 min-h-[48px] py-3 px-4 bg-[#16A34A] hover:bg-[#15803D] text-white text-xs sm:text-sm font-bold rounded-xl disabled:opacity-50"
+                  >
+                    {submitting ? 'Submitting Proof...' : 'Submit Direct Rent Transfer Proof'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setStep('success')}
+                    className="min-h-[48px] py-3 px-4 border border-slate-200 text-slate-700 text-xs font-semibold rounded-xl hover:bg-slate-50"
+                  >
+                    Transfer Later (Keep Lock)
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-4 space-y-3 text-xs">
+                <p className="font-bold text-[#15803D] flex items-center gap-1.5">
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>Transfer Proof Submitted · Room Lock Paused for Verification</span>
+                </p>
+                <p className="text-slate-700">
+                  A single-use verification link was generated for <strong>{paidBooking.landlordBankUnlocked?.landlordName}</strong> (zero landlord login required):
+                </p>
+                <div className="bg-white border border-emerald-200 rounded-xl p-2.5 font-mono text-[11px] break-all flex items-center justify-between gap-2">
+                  <span>{`${window.location.origin}/?confirmToken=${generatedConfirmToken}`}</span>
+                  <button
+                    type="button"
+                    onClick={() => copyNuban(`${window.location.origin}/?confirmToken=${generatedConfirmToken}`)}
+                    className="p-1.5 text-[#15803D] hover:bg-emerald-50 rounded shrink-0"
+                    aria-label="Copy verification link"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <div className="flex flex-col sm:flex-row gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => openLandlordConfirmationPage(generatedConfirmToken)}
+                    className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 py-2.5 bg-[#111827] hover:bg-slate-800 text-white font-bold rounded-xl"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Open Landlord Verification Link</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setStep('success')}
+                    className="flex-1 min-h-[44px] px-4 py-2.5 bg-[#16A34A] hover:bg-[#15803D] text-white font-bold rounded-xl"
+                  >
+                    Continue to Receipts
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
         )}
 
-        {/* STEP 4: BOOKING SUCCESS PAGE */}
+        {/* STEP 4: BOOKING CONFIRMATION & DUAL RECEIPTS */}
         {step === 'success' && paidBooking && (
           <div className="p-6 space-y-5">
             <div className="text-center space-y-2">
-              <div className="w-16 h-16 rounded-full bg-green-100 text-[#16A34A] flex items-center justify-center mx-auto">
-                <CheckCircle2 className="w-10 h-10" />
+              <div className="w-14 h-14 rounded-full bg-green-100 text-[#16A34A] flex items-center justify-center mx-auto">
+                <CheckCircle2 className="w-8 h-8" />
               </div>
               <h3 className="text-2xl font-display font-bold text-[#111827]">
-                Booking Successful
+                {generatedConfirmToken ? 'Transfer Submitted for Confirmation' : 'Room Reserved & Bank Unlocked'}
               </h3>
               <p className="text-xs font-mono text-slate-600">
                 Reference: <strong className="text-[#111827]">{paidBooking.bookingReference}</strong>
@@ -528,45 +764,57 @@ export function CheckoutModal() {
             </div>
 
             <div className="border border-slate-200 rounded-2xl p-4 bg-slate-50 text-xs space-y-1.5">
-              <p className="font-bold text-sm text-[#111827]">{paidBooking.propertyTitle}</p>
-              <p className="text-slate-600">
-                {paidBooking.propertyRoomType || checkoutProperty.category} · {paidBooking.locationArea}, Uturu
+              <p className="font-bold text-sm text-[#111827] flex items-center gap-1.5">
+                <Building2 className="w-4 h-4 text-[#16A34A]" />
+                <span>
+                  {paidBooking.propertyTitle} ({paidBooking.roomNumber || checkoutProperty.category})
+                </span>
               </p>
-              <p className="text-[#111827] font-semibold">
-                Inspection Scheduled: {preferredDate} ({timeSlot})
+              <p className="text-slate-600">{paidBooking.locationArea}, Uturu</p>
+              <p className="text-[#15803D] font-semibold">
+                Platform Charges Paid: {formatNairaFromKobo(paidBooking.breakdown.totalPayableKobo)} · Direct Rent: {formatNairaFromKobo(paidBooking.breakdown.yearlyRentKobo)}
               </p>
             </div>
 
-            <div className="bg-amber-50 border border-amber-300 rounded-xl p-3.5 text-xs text-amber-950 font-bold flex items-start gap-2">
-              <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-              <span>REMINDER: Get receipt before paying rent. Do NOT pay rent to an agent.</span>
+            {/* Dual Separated Invoices & Receipts */}
+            <div className="grid sm:grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => downloadPlatformFeeReceipt(paidBooking)}
+                className="min-h-[48px] inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-white border border-slate-300 hover:border-[#16A34A] text-[#111827] text-xs font-bold rounded-xl"
+              >
+                <Download className="w-4 h-4 text-[#16A34A]" />
+                <span>Platform Fee Receipt</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => downloadDirectRentInvoice(paidBooking)}
+                className="min-h-[48px] inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-white border border-slate-300 hover:border-[#16A34A] text-[#111827] text-xs font-bold rounded-xl"
+              >
+                <Download className="w-4 h-4 text-[#16A34A]" />
+                <span>Landlord Rent Invoice</span>
+              </button>
             </div>
 
-            {/* Agent Contact Card */}
-            <div className="border border-green-200 bg-green-50/60 rounded-2xl p-4 space-y-3">
-              <div className="flex items-center gap-3">
-                {agentPhoto && (
-                  <img
-                    src={agentPhoto}
-                    alt={paidBooking.agentName}
-                    className="w-12 h-12 rounded-full object-cover border border-green-300"
-                  />
-                )}
-                <div>
-                  <p className="text-xs font-semibold text-[#15803D]">Your Assigned Agent</p>
-                  <p className="text-sm font-bold text-[#111827]">{paidBooking.agentName}</p>
-                  <p className="text-xs font-mono text-slate-700">{agentPhone}</p>
-                </div>
-              </div>
+            {generatedConfirmToken && (
+              <button
+                type="button"
+                onClick={() => openLandlordConfirmationPage(generatedConfirmToken)}
+                className="w-full min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 py-2.5 bg-emerald-50 border border-emerald-200 text-[#15803D] text-xs font-bold rounded-xl hover:bg-emerald-100"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>Preview Single-Use Landlord Confirmation Link</span>
+              </button>
+            )}
 
-              <p className="text-xs font-medium text-[#111827]">
-                Call the agent now to confirm your inspection time.
+            <div className="border border-slate-200 rounded-2xl p-4 space-y-2.5 text-xs">
+              <p className="font-semibold text-[#111827]">
+                Assigned Agent: {paidBooking.agentName} ({agentPhone})
               </p>
-
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-2 gap-2">
                 <a
                   href={`tel:${agentPhone}`}
-                  className="min-h-[48px] inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-[#16A34A] hover:bg-[#15803D] text-white text-xs font-bold rounded-xl"
+                  className="min-h-[44px] inline-flex items-center justify-center gap-2 px-3 py-2 bg-[#16A34A] hover:bg-[#15803D] text-white font-bold rounded-xl"
                 >
                   <PhoneCall className="w-4 h-4" />
                   <span>Call Agent</span>
@@ -577,11 +825,11 @@ export function CheckoutModal() {
                     agentName: paidBooking.agentName,
                     lodgeTitle: paidBooking.propertyTitle,
                     bookingReference: paidBooking.bookingReference,
-                    inspectionDate: preferredDate,
+                    inspectionDate: paidBooking.inspectionDate,
                   })}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="min-h-[48px] inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-white border border-green-300 text-[#15803D] hover:bg-green-50 text-xs font-bold rounded-xl"
+                  className="min-h-[44px] inline-flex items-center justify-center gap-2 px-3 py-2 bg-white border border-green-300 text-[#15803D] font-bold rounded-xl hover:bg-green-50"
                 >
                   <MessageCircle className="w-4 h-4" />
                   <span>WhatsApp Agent</span>

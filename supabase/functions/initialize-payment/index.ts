@@ -1,9 +1,8 @@
 import {
-  computeSplitAmounts,
+  computeDirectPlatformCharges,
   corsHeaders,
   getAuthenticatedUser,
   getServiceClient,
-  INSPECTION_FEE_KOBO,
   jsonResponse,
 } from '../_shared/utils.ts';
 
@@ -23,18 +22,20 @@ Deno.serve(async (req) => {
     }
 
     const body = await req.json();
-    const { lodge_id, agreed_policy } = body || {};
+    const { lodge_id, room_id, reservation_id, inspection_requested, agreed_policy } = body || {};
     if (!agreed_policy) {
-      return jsonResponse({ error: 'You must agree to the mandatory booking policy before payment.' }, 400);
+      return jsonResponse({ error: 'You must agree to the booking policy before paying platform charges.' }, 400);
     }
-    if (!lodge_id) {
-      return jsonResponse({ error: 'lodge_id is required.' }, 400);
+    if (!lodge_id || !room_id) {
+      return jsonResponse({ error: 'lodge_id and room_id are required.' }, 400);
     }
 
     const supabase = getServiceClient();
+    await supabase.rpc('release_expired_reservations');
+
     const { data: lodge, error: lodgeErr } = await supabase
       .from('properties')
-      .select('id, title, agent_id, agent_fee_kobo, verification_status, availability_status, available_rooms')
+      .select('id, title, agent_id, verification_status, availability_status')
       .eq('id', lodge_id)
       .single();
 
@@ -42,24 +43,63 @@ Deno.serve(async (req) => {
     if (lodge.verification_status !== 'approved' && lodge.verification_status !== 'SUG Verified') {
       return jsonResponse({ error: 'Only approved lodges can be booked.' }, 400);
     }
-    if (Number(lodge.available_rooms ?? 1) <= 0 || lodge.availability_status === 'Unavailable') {
-      return jsonResponse({ error: 'Lodge has no available units.' }, 409);
+
+    const { data: room, error: roomErr } = await supabase
+      .from('rooms')
+      .select('id, room_number, yearly_rent_kobo, status')
+      .eq('id', room_id)
+      .eq('property_id', lodge_id)
+      .single();
+
+    if (roomErr || !room) return jsonResponse({ error: 'Selected room not found.' }, 404);
+    if (room.status === 'Occupied' || room.status === 'Maintenance') {
+      return jsonResponse({ error: 'Selected room is no longer available.' }, 409);
     }
 
-    const split = computeSplitAmounts(Number(lodge.agent_fee_kobo));
-    const reference = `ABSU-PAY-${Date.now()}-${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
+    const { data: reservation } = await supabase
+      .from('room_reservations')
+      .select('*')
+      .eq('room_id', room_id)
+      .in('status', ['active', 'payment_verification'])
+      .single();
+
+    if (reservation && reservation.student_id !== user.id) {
+      return jsonResponse({ error: 'Selected room is reserved by another student.' }, 409);
+    }
+
+    const { data: settingsRows } = await supabase
+      .from('platform_settings')
+      .select('agent_commission_pct, inspection_fee_kobo, infrastructure_fee_kobo, agent_share_pct, sug_share_pct, tech_share_pct')
+      .limit(1);
+    const s = settingsRows?.[0];
+
+    const split = computeDirectPlatformCharges(Number(room.yearly_rent_kobo), {
+      commissionPct: s?.agent_commission_pct ? Number(s.agent_commission_pct) : 10,
+      inspectionFeeKobo: s?.inspection_fee_kobo !== undefined ? Number(s.inspection_fee_kobo) : 0,
+      infrastructureFeeKobo: s?.infrastructure_fee_kobo !== undefined ? Number(s.infrastructure_fee_kobo) : 300000,
+      agentSharePct: s?.agent_share_pct ? Number(s.agent_share_pct) : 40,
+      sugSharePct: s?.sug_share_pct ? Number(s.sug_share_pct) : 35,
+      techSharePct: s?.tech_share_pct ? Number(s.tech_share_pct) : 25,
+    });
+
+    const reference = `ABSU-LS-${Date.now().toString().slice(-8)}-${crypto.randomUUID().slice(0, 4).toUpperCase()}`;
     const bookingId = crypto.randomUUID();
 
-    // Create pending booking BEFORE Paystack initialization (prevents orphaned charges)
     const { error: insertErr } = await supabase.from('bookings').insert({
       id: bookingId,
       booking_reference: reference,
       property_id: lodge.id,
+      room_id: room.id,
+      room_number: room.room_number,
+      reservation_id: reservation_id || reservation?.id || null,
+      reservation_expires_at: reservation?.expires_at || null,
       student_id: user.id,
       agent_id: lodge.agent_id,
-      agent_fee_kobo: split.agentFeeKobo,
-      inspection_fee_kobo: INSPECTION_FEE_KOBO,
+      agent_fee_kobo: split.agentCommissionKobo,
+      inspection_fee_kobo: split.inspectionFeeKobo,
+      infrastructure_fee_kobo: split.infrastructureFeeKobo,
       total_booking_fee_kobo: split.totalBookingFeeKobo,
+      inspection_requested: Boolean(inspection_requested),
       status: 'pending_payment',
       payment_status: 'unpaid',
     });
@@ -77,10 +117,13 @@ Deno.serve(async (req) => {
         reference,
         metadata: {
           lodge_id: lodge.id,
+          room_id: room.id,
+          room_number: room.room_number,
           student_id: user.id,
           agent_id: lodge.agent_id,
-          agent_fee: split.agentFeeKobo,
-          inspection_fee: INSPECTION_FEE_KOBO,
+          agent_commission_kobo: split.agentCommissionKobo,
+          inspection_fee_kobo: split.inspectionFeeKobo,
+          infrastructure_fee_kobo: split.infrastructureFeeKobo,
           booking_id: bookingId,
         },
       }),
@@ -94,17 +137,12 @@ Deno.serve(async (req) => {
     return jsonResponse({
       booking_id: bookingId,
       reference,
+      room_id: room.id,
+      room_number: room.room_number,
       amount_kobo: split.totalBookingFeeKobo,
+      breakdown: split,
       authorization_url: psData.data.authorization_url,
       access_code: psData.data.access_code,
-      metadata: {
-        lodge_id: lodge.id,
-        student_id: user.id,
-        agent_id: lodge.agent_id,
-        agent_fee: split.agentFeeKobo,
-        inspection_fee: INSPECTION_FEE_KOBO,
-        booking_id: bookingId,
-      },
     });
   } catch (err: any) {
     return jsonResponse({ error: err?.message || 'Unexpected error initializing payment.' }, 500);

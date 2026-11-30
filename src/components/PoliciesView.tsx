@@ -74,10 +74,10 @@ export function PoliciesView() {
               <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 space-y-1.5">
                 <p className="font-semibold text-slate-900 flex items-center gap-1.5">
                   <ShieldCheck className="w-4 h-4 text-emerald-800" />
-                  <span>Why is ₦3,000 Inspection Fee Fixed?</span>
+                  <span>Why is ₦3,000 Platform Infrastructure Fee Charged?</span>
                 </p>
                 <p className="text-slate-600 leading-relaxed">
-                  To prevent arbitrary inspection charges around Uturu, the platform generates a fixed ₦3,000 fee tracked separately from landlord rent and agent commission.
+                  Online checkout collects only the 10% agency commission and ₦3,000 Platform Infrastructure Fee (₦0 compulsory inspection fee). Annual rent is transferred directly to the verified landlord&apos;s bank account once unlocked.
                 </p>
               </div>
               <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 space-y-1.5">

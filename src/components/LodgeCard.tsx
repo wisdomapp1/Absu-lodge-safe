@@ -1,11 +1,16 @@
 import React, { useState } from 'react';
-import { Building2, ShieldCheck, Star } from 'lucide-react';
-import { formatNairaFromKobo } from '../domain/finance';
-import { PropertyListing } from '../domain/types';
+import { Building2, MapPin, ShieldCheck, Star } from 'lucide-react';
+import {
+  calculateDirectBookingBreakdown,
+  DEFAULT_PLATFORM_SETTINGS,
+  formatNairaFromKobo,
+} from '../domain/finance';
+import { PlatformSettings, PropertyListing } from '../domain/types';
 import { getOptimizedImageUrl } from '../lib/cloudinary';
 
 interface LodgeCardProps {
   property: PropertyListing;
+  settings?: PlatformSettings;
   agentRating?: number;
   agentVerified?: boolean;
   onViewDetails: (propertyId: string) => void;
@@ -13,13 +18,30 @@ interface LodgeCardProps {
 
 export function LodgeCard({
   property,
+  settings = DEFAULT_PLATFORM_SETTINGS,
   agentRating,
   agentVerified,
   onViewDetails,
 }: LodgeCardProps) {
   const [imgError, setImgError] = useState(false);
-  const totalBookingFeeKobo = property.agentCommissionKobo + property.inspectionFeeKobo;
-  const isApproved = property.lodgeStatus === 'Approved' || property.verificationStatus === 'SUG Verified';
+
+  const availableRoomsList = (property.rooms || []).filter((r) => r.status === 'Available');
+  const availableCount =
+    property.rooms && property.rooms.length > 0
+      ? availableRoomsList.length
+      : property.availableRooms;
+
+  const displayRentKobo =
+    availableRoomsList.length > 0
+      ? Math.min(...availableRoomsList.map((r) => r.yearlyRentKobo))
+      : property.rooms && property.rooms.length > 0
+      ? Math.min(...property.rooms.map((r) => r.yearlyRentKobo))
+      : property.yearlyRentKobo;
+
+  const breakdown = calculateDirectBookingBreakdown(displayRentKobo, settings);
+  const isApproved =
+    property.lodgeStatus === 'Approved' || property.verificationStatus === 'SUG Verified';
+  const isAvailable = availableCount > 0 && property.availabilityStatus === 'Available';
 
   return (
     <article className="bg-white border border-slate-200 rounded-2xl overflow-hidden flex flex-col transition-transform duration-200 hover:-translate-y-0.5 hover:border-[#16A34A]/50">
@@ -48,15 +70,8 @@ export function LodgeCard({
             <span aria-hidden="true">·</span>
             <span>{property.category}</span>
             <span aria-hidden="true">·</span>
-            <span
-              className={
-                property.availabilityStatus === 'Available'
-                  ? 'text-[#15803D] font-medium'
-                  : 'text-rose-700 font-medium'
-              }
-            >
-              {property.availabilityStatus}
-              {property.availabilityStatus === 'Available' ? ` (${property.availableRooms})` : ''}
+            <span className={isAvailable ? 'text-[#15803D] font-medium' : 'text-rose-700 font-medium'}>
+              {isAvailable ? `${availableCount} Room${availableCount === 1 ? '' : 's'} Free` : 'Fully Taken'}
             </span>
           </div>
 
@@ -78,6 +93,12 @@ export function LodgeCard({
                 <span>SUG Approved</span>
               </span>
             )}
+            {property.estimatedWalkMins ? (
+              <span className="inline-flex items-center gap-1 text-slate-500 font-mono">
+                <MapPin className="w-3.5 h-3.5 text-[#16A34A]" />
+                {property.estimatedWalkMins}m walk
+              </span>
+            ) : null}
           </div>
         </div>
 
@@ -86,16 +107,17 @@ export function LodgeCard({
             <div>
               <p className="text-slate-500">Annual Rent (Direct to Landlord)</p>
               <p className="text-base font-mono font-bold text-[#111827] tabular-nums mt-0.5">
-                {formatNairaFromKobo(property.yearlyRentKobo)}
+                {formatNairaFromKobo(breakdown.yearlyRentKobo)}
               </p>
             </div>
             <div className="text-right">
-              <p className="text-slate-500">Booking Fee Now</p>
+              <p className="text-slate-500">Platform Charges Now</p>
               <p className="text-base font-mono font-bold text-[#15803D] tabular-nums mt-0.5">
-                {formatNairaFromKobo(totalBookingFeeKobo)}
+                {formatNairaFromKobo(breakdown.totalPayableKobo)}
               </p>
               <p className="text-[11px] font-mono text-slate-500 tabular-nums">
-                {formatNairaFromKobo(property.agentCommissionKobo)} + ₦3,000
+                {settings.agentCommissionPct}% ({formatNairaFromKobo(breakdown.agentCommissionKobo)}) +{' '}
+                {formatNairaFromKobo(breakdown.infrastructureFeeKobo)}
               </p>
             </div>
           </div>
@@ -105,7 +127,7 @@ export function LodgeCard({
             onClick={() => onViewDetails(property.propertyId)}
             className="w-full min-h-[48px] px-4 py-2.5 text-sm font-semibold text-white bg-[#16A34A] rounded-xl hover:bg-[#15803D] transition-colors whitespace-nowrap"
           >
-            View Lodge &amp; Book
+            Select Room &amp; Book
           </button>
         </div>
       </div>

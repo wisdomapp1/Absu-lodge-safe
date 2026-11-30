@@ -1,8 +1,9 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
 import {
-  calculateFinancialBreakdown,
+  calculateDirectBookingBreakdown,
+  computeReservationExpiryIso,
   computeSplitAtIso,
+  DEFAULT_INFRASTRUCTURE_FEE_KOBO,
   DEFAULT_INSPECTION_FEE_KOBO,
   DEFAULT_PLATFORM_SETTINGS,
   nairaToKobo,
@@ -13,30 +14,42 @@ import {
   generateBookingReference,
   isInspectionConfirmationEligible,
   processIdempotentWebhook,
-  validateAllowedAgentFeeNaira,
   validateInspectionContact,
   validateLodgeMediaRequirements,
+  validateNubanAccountNumber,
+  validateSingleUseLandlordToken,
 } from '../domain/validation';
 import {
   AgentProfile,
   AgentStatus,
   AuditLogEntry,
   BackupSnapshot,
+  BeneficiaryAccount,
   BookingRecord,
+  CommissionAllocation,
   DisputeCase,
   DisputeReason,
   DisputeStatus,
   InspectionContactDetails,
   isSugAdminRole,
   isSuperAdminRole,
+  LandlordBankChangeRequest,
+  LandlordConfirmationTokenRecord,
+  LandlordRecord,
   LocationArea,
   LodgeStatus,
+  MediaCategory,
+  NotificationDeliveryLog,
   NotificationItem,
   PaymentEventLog,
   PlatformSettings,
+  PropertyCategory,
   PropertyListing,
   PropertyReview,
   RefundRecord,
+  RoomReservation,
+  RoomStatus,
+  RoomUnit,
   SettlementTransferRecord,
   SugAnnouncement,
   UserProfile,
@@ -49,18 +62,24 @@ import {
   SEED_ANNOUNCEMENTS,
   SEED_AUDIT_LOGS,
   SEED_BACKUPS,
+  SEED_BANK_CHANGE_REQUESTS,
+  SEED_BENEFICIARY_ACCOUNTS,
   SEED_BOOKINGS,
+  SEED_COMMISSION_ALLOCATIONS,
+  SEED_CONFIRMATION_TOKENS,
   SEED_DISPUTES,
+  SEED_LANDLORDS,
+  SEED_NOTIFICATION_LOGS,
   SEED_NOTIFICATIONS,
   SEED_PAYMENT_EVENTS,
   SEED_PROPERTIES,
   SEED_REFUNDS,
+  SEED_RESERVATIONS,
   SEED_REVIEWS,
   SEED_SETTLEMENTS,
   SEED_SUG_ADMINS,
   SugAdminAccount,
 } from '../data/seedData';
-import { auth, googleAuthProvider, testConnection } from '../lib/firebase';
 import {
   fetchServerControlledUserRole,
   getSupabaseClient,
@@ -103,6 +122,9 @@ interface MarketplaceContextValue {
   setAuthModalOpen: (open: boolean) => void;
   checkoutProperty: PropertyListing | null;
   setCheckoutProperty: (prop: PropertyListing | null) => void;
+  checkoutRoom: RoomUnit | null;
+  setCheckoutRoom: (room: RoomUnit | null) => void;
+  activeReservation: RoomReservation | null;
   signInWithGoogle: () => Promise<void>;
   signInWithSupabaseEmail: (email: string, password: string) => Promise<{ ok: boolean; error?: string }>;
   signInStudentWithPhonePassword: (phone: string, password: string) => Promise<{ ok: boolean; error?: string }>;
@@ -137,9 +159,15 @@ interface MarketplaceContextValue {
   }) => void;
   logoutUser: () => Promise<void>;
   settings: PlatformSettings;
-  updatePlatformSettings: (next: Partial<PlatformSettings>) => { ok: boolean; error?: string };
+  updatePlatformSettings: (next: Partial<PlatformSettings>) => Promise<{ ok: boolean; error?: string }>;
   agents: AgentProfile[];
   sugAdmins: SugAdminAccount[];
+  landlords: LandlordRecord[];
+  bankChangeRequests: LandlordBankChangeRequest[];
+  beneficiaryAccounts: BeneficiaryAccount[];
+  commissionAllocations: CommissionAllocation[];
+  confirmationTokens: LandlordConfirmationTokenRecord[];
+  reservations: RoomReservation[];
   properties: PropertyListing[];
   bookings: BookingRecord[];
   disputes: DisputeCase[];
@@ -147,6 +175,7 @@ interface MarketplaceContextValue {
   refunds: RefundRecord[];
   paymentEvents: PaymentEventLog[];
   notifications: NotificationItem[];
+  notificationLogs: NotificationDeliveryLog[];
   reviews: PropertyReview[];
   auditLogs: AuditLogEntry[];
   backups: BackupSnapshot[];
@@ -154,13 +183,44 @@ interface MarketplaceContextValue {
   appErrorLogs: { id: string; level: string; message: string; timestamp: string }[];
   toast: ToastMessage | null;
   showToast: (tone: ToastMessage['tone'], text: string) => void;
+  reserveRoomForStudent: (
+    property: PropertyListing,
+    room: RoomUnit
+  ) => Promise<{ ok: boolean; reservation?: RoomReservation; error?: string }>;
+  releaseRoomReservation: (reservationId: string) => Promise<void>;
   initializeAndVerifyBooking: (input: {
     property: PropertyListing;
+    room?: RoomUnit;
+    reservationId?: string;
+    inspectionRequested?: boolean;
     inspectionDate: string;
     agreedPolicy: boolean;
     outcome: 'success' | 'fail';
     paystackReference?: string;
   }) => Promise<{ ok: boolean; booking?: BookingRecord; error?: string }>;
+  submitDirectRentPaymentReport: (input: {
+    bookingReference: string;
+    amountTransferredNaira: number;
+    transferReference: string;
+    transferDate: string;
+    depositorName: string;
+    proofUrl?: string;
+  }) => Promise<{
+    ok: boolean;
+    confirmationToken?: string;
+    tokenRecord?: LandlordConfirmationTokenRecord;
+    error?: string;
+  }>;
+  confirmLandlordPaymentByToken: (
+    token: string,
+    decision: 'confirmed' | 'disputed',
+    note?: string
+  ) => Promise<{ ok: boolean; tokenRecord?: LandlordConfirmationTokenRecord; error?: string }>;
+  adminVerifyDirectRentPayment: (
+    bookingReference: string,
+    decision: 'confirmed' | 'disputed',
+    note?: string
+  ) => Promise<{ ok: boolean; error?: string }>;
   submitInspectionContactInfo: (input: {
     bookingId: string;
     fullName: string;
@@ -190,24 +250,69 @@ interface MarketplaceContextValue {
   ) => { ok: boolean; error?: string };
   triggerProcessSplitsAsSuperAdmin: () => { processedCount: number; failedCount: number };
   retrySettlementTransferAsSuperAdmin: (settlementId: string) => { ok: boolean; error?: string };
+  createLandlordRecord: (input: {
+    fullName: string;
+    phone: string;
+    whatsappNumber?: string;
+    bankName: string;
+    accountNumber: string;
+    accountName: string;
+    consentDocUrl?: string;
+  }) => { ok: boolean; landlord?: LandlordRecord; error?: string };
+  submitLandlordBankChangeRequest: (input: {
+    landlordId: string;
+    bankName: string;
+    accountNumber: string;
+    accountName: string;
+    reason: string;
+  }) => { ok: boolean; error?: string };
+  reviewBankChangeRequestAsAdmin: (
+    requestId: string,
+    decision: 'approved' | 'rejected'
+  ) => Promise<{ ok: boolean; error?: string }>;
+  retryNotificationLogAsAdmin: (logId: string) => Promise<{ ok: boolean; error?: string }>;
   submitNewLodge: (input: {
     title: string;
     category: PropertyListing['category'];
     locationArea: PropertyListing['locationArea'];
     preciseAddress: string;
+    coordinates?: { lat: number; lng: number };
+    landlordId?: string;
     yearlyRentNaira: number;
-    agentCommissionNaira: number;
+    agentCommissionNaira?: number;
     availableRooms: number;
     description: string;
     amenities: string[];
+    electricityInfo?: string;
+    waterInfo?: string;
+    securityInfo?: string;
     landlordName: string;
     landlordPhone: string;
     caretakerName: string;
     caretakerPhone: string;
     landlordAuthorizationDoc: string;
     saveAsDraft?: boolean;
-    mediaNames: { type: 'image' | 'video'; name: string; previewUrl?: string; cloudinaryPublicId?: string; sizeBytes: number }[];
+    mediaNames: {
+      type: 'image' | 'video';
+      category?: MediaCategory;
+      name: string;
+      previewUrl?: string;
+      cloudinaryPublicId?: string;
+      sizeBytes: number;
+    }[];
   }) => { ok: boolean; error?: string };
+  addOrUpdateRoomUnit: (
+    propertyId: string,
+    roomInput: {
+      roomId?: string;
+      roomNumber: string;
+      roomType: PropertyCategory;
+      floorLabel: string;
+      yearlyRentNaira: number;
+      status: RoomStatus;
+    }
+  ) => { ok: boolean; error?: string };
+  updateLodgeLocationPin: (propertyId: string, lat: number, lng: number) => void;
   toggleLodgeAvailability: (propertyId: string, nextStatus?: LodgeStatus) => void;
   reviewLodgeAsSug: (
     propertyId: string,
@@ -246,6 +351,22 @@ interface MarketplaceContextValue {
 const MarketplaceContext = createContext<MarketplaceContextValue | null>(null);
 const smsProvider = new UnconfiguredSmsProvider();
 
+function syncPropertyRoomSummary(prop: PropertyListing, nextRooms: RoomUnit[]): PropertyListing {
+  const availableCount = nextRooms.filter((r) => r.status === 'Available').length;
+  return {
+    ...prop,
+    rooms: nextRooms,
+    availableRooms: availableCount,
+    availabilityStatus: availableCount > 0 ? 'Available' : 'Unavailable',
+    lodgeStatus:
+      prop.lodgeStatus === 'Approved' && availableCount === 0
+        ? 'Taken'
+        : prop.lodgeStatus === 'Taken' && availableCount > 0
+        ? 'Approved'
+        : prop.lodgeStatus,
+  };
+}
+
 export function MarketplaceProvider({ children }: { children: React.ReactNode }) {
   const [activePage, setActivePage] = useState<ActivePage>('home');
   const [selectedPropertyId, setSelectedPropertyId] = useState<string | null>(
@@ -255,16 +376,29 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
   const [authReady, setAuthReady] = useState(false);
   const [isLoadingData, setIsLoadingData] = useState(false);
   const [dataError, setDataError] = useState<string | null>(null);
-  const [firebaseConnected, setFirebaseConnected] = useState(false);
   const [supabaseConfigured] = useState(() => isSupabaseConfigured());
   const [supabaseConnected, setSupabaseConnected] = useState(false);
   const [realtimeConnected, setRealtimeConnected] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [checkoutProperty, setCheckoutProperty] = useState<PropertyListing | null>(null);
+  const [checkoutRoom, setCheckoutRoom] = useState<RoomUnit | null>(null);
+  const [activeReservation, setActiveReservation] = useState<RoomReservation | null>(null);
 
   const [settings, setSettings] = useState<PlatformSettings>(DEFAULT_PLATFORM_SETTINGS);
   const [agents, setAgents] = useState<AgentProfile[]>(SEED_AGENTS);
   const [sugAdmins, setSugAdmins] = useState<SugAdminAccount[]>(SEED_SUG_ADMINS);
+  const [landlords, setLandlords] = useState<LandlordRecord[]>(SEED_LANDLORDS);
+  const [bankChangeRequests, setBankChangeRequests] = useState<LandlordBankChangeRequest[]>(
+    SEED_BANK_CHANGE_REQUESTS
+  );
+  const [beneficiaryAccounts] = useState<BeneficiaryAccount[]>(SEED_BENEFICIARY_ACCOUNTS);
+  const [commissionAllocations, setCommissionAllocations] = useState<CommissionAllocation[]>(
+    SEED_COMMISSION_ALLOCATIONS
+  );
+  const [confirmationTokens, setConfirmationTokens] = useState<LandlordConfirmationTokenRecord[]>(
+    SEED_CONFIRMATION_TOKENS
+  );
+  const [reservations, setReservations] = useState<RoomReservation[]>(SEED_RESERVATIONS);
   const [properties, setProperties] = useState<PropertyListing[]>(SEED_PROPERTIES);
   const [bookings, setBookings] = useState<BookingRecord[]>(SEED_BOOKINGS);
   const [disputes, setDisputes] = useState<DisputeCase[]>(SEED_DISPUTES);
@@ -272,6 +406,8 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
   const [refunds, setRefunds] = useState<RefundRecord[]>(SEED_REFUNDS);
   const [paymentEvents, setPaymentEvents] = useState<PaymentEventLog[]>(SEED_PAYMENT_EVENTS);
   const [notifications, setNotifications] = useState<NotificationItem[]>(SEED_NOTIFICATIONS);
+  const [notificationLogs, setNotificationLogs] =
+    useState<NotificationDeliveryLog[]>(SEED_NOTIFICATION_LOGS);
   const [reviews, setReviews] = useState<PropertyReview[]>(SEED_REVIEWS);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>(SEED_AUDIT_LOGS);
   const [backups, setBackups] = useState<BackupSnapshot[]>(SEED_BACKUPS);
@@ -280,8 +416,9 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     {
       id: 'err_01',
       level: 'INFO',
-      message: 'Paystack 48-hour hold & split scheduler configured; awaiting production live secrets in Supabase project jjidjcnyknoavmefrrpi.',
-      timestamp: '2026-11-25T04:10:00.000Z',
+      message:
+        'Direct Booking engine active on Supabase project jjidjcnyknoavmefrrpi (10% Commission 40/35/25 + ₦3,000 Platform Infrastructure Fee).',
+      timestamp: '2026-11-30T04:10:00.000Z',
     },
   ]);
 
@@ -308,77 +445,99 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
 
   useEffect(() => {
     const supabase = getSupabaseClient();
-    if (supabase) {
-      retryDataSync();
-      const unsubRealtime = subscribeMarketplaceRealtime((table) => {
-        setRealtimeConnected(true);
-        if (table === 'bookings' || table === 'properties') {
-          testSupabaseConnection().then((r) => setSupabaseConnected(r.connected));
-        }
-      });
-
-      const {
-        data: { subscription },
-      } = supabase.auth.onAuthStateChange(async (_event, session) => {
-        const sbUser = session?.user;
-        if (sbUser) {
-          const authoritativeRole = await fetchServerControlledUserRole(sbUser.id);
-          setCurrentUser((prev) => {
-            if (prev && !prev.isDemo && prev.uid === sbUser.id) return prev;
-            return {
-              uid: sbUser.id,
-              fullName:
-                (sbUser.user_metadata?.full_name as string) ||
-                sbUser.email?.split('@')[0] ||
-                'ABSU Member',
-              email: sbUser.email || '',
-              phone: (sbUser.user_metadata?.phone as string) || '+2348000000000',
-              whatsappNumber: (sbUser.user_metadata?.whatsapp_number as string) || (sbUser.user_metadata?.phone as string) || '',
-              role: authoritativeRole,
-              matricNumber: (sbUser.user_metadata?.matric_number as string) || undefined,
-              department: (sbUser.user_metadata?.department as string) || undefined,
-              faculty: (sbUser.user_metadata?.faculty as string) || 'ABSU Uturu',
-              isDemo: false,
-              createdAt: sbUser.created_at || new Date().toISOString(),
-            };
-          });
-        }
-        setAuthReady(true);
-      });
-      return () => {
-        subscription.unsubscribe();
-        unsubRealtime();
-      };
-    }
-
-    if (!auth) {
+    if (!supabase) {
       setAuthReady(true);
       return;
     }
 
-    testConnection().then(setFirebaseConnected);
-    const unsubscribe = onAuthStateChanged(auth, (fbUser) => {
-      if (fbUser) {
-        const isBootstrappedSug = fbUser.email === 'absuconnect.team@gmail.com';
+    retryDataSync();
+    const unsubRealtime = subscribeMarketplaceRealtime((table) => {
+      setRealtimeConnected(true);
+      if (table === 'bookings' || table === 'properties') {
+        testSupabaseConnection().then((r) => setSupabaseConnected(r.connected));
+      }
+    });
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange(async (_event, session) => {
+      const sbUser = session?.user;
+      if (sbUser) {
+        const authoritativeRole = await fetchServerControlledUserRole(sbUser.id);
         setCurrentUser((prev) => {
-          if (prev && !prev.isDemo && prev.uid === fbUser.uid) return prev;
+          if (prev && !prev.isDemo && prev.uid === sbUser.id) return prev;
           return {
-            uid: fbUser.uid,
-            fullName: fbUser.displayName || 'ABSU Member',
-            email: fbUser.email || '',
-            phone: '+2348000000000',
-            role: isBootstrappedSug ? 'sug_admin' : 'student',
-            matricNumber: isBootstrappedSug ? 'SUG-PRES-2026' : '2023/160412',
-            department: 'General Studies',
-            faculty: 'ABSU Uturu',
+            uid: sbUser.id,
+            fullName:
+              (sbUser.user_metadata?.full_name as string) ||
+              sbUser.email?.split('@')[0] ||
+              'ABSU Member',
+            email: sbUser.email || '',
+            phone: (sbUser.user_metadata?.phone as string) || '+2348000000000',
+            whatsappNumber:
+              (sbUser.user_metadata?.whatsapp_number as string) ||
+              (sbUser.user_metadata?.phone as string) ||
+              '',
+            role: authoritativeRole,
+            matricNumber: (sbUser.user_metadata?.matric_number as string) || undefined,
+            department: (sbUser.user_metadata?.department as string) || undefined,
+            faculty: (sbUser.user_metadata?.faculty as string) || 'ABSU Uturu',
             isDemo: false,
-            createdAt: new Date().toISOString(),
+            createdAt: sbUser.created_at || new Date().toISOString(),
           };
         });
       }
       setAuthReady(true);
     });
-    return () => unsubscribe();
+
+    return () => {
+      subscription.unsubscribe();
+      unsubRealtime();
+    };
+  }, []);
+
+  // Background check every 15s to auto-release expired 30-min room reservation locks
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const nowMs = Date.now();
+      const nowIso = new Date().toISOString();
+      setReservations((prev) => {
+        const expiredIds: string[] = [];
+        const expiredRoomIds = new Set<string>();
+        const next = prev.map((r) => {
+          if (
+            r.status === 'active' &&
+            !r.lockPausedForVerification &&
+            new Date(r.expiresAt).getTime() <= nowMs
+          ) {
+            expiredIds.push(r.reservationId);
+            expiredRoomIds.add(r.roomId);
+            return { ...r, status: 'expired' as const, updatedAt: nowIso };
+          }
+          return r;
+        });
+
+        if (expiredRoomIds.size > 0) {
+          setProperties((propsPrev) =>
+            propsPrev.map((p) => {
+              if (!p.rooms.some((rm) => expiredRoomIds.has(rm.roomId))) return p;
+              const nextRooms = p.rooms.map((rm) =>
+                expiredRoomIds.has(rm.roomId) && rm.status === 'Reserved'
+                  ? { ...rm, status: 'Available' as RoomStatus, updatedAt: nowIso }
+                  : rm
+              );
+              return syncPropertyRoomSummary(p, nextRooms);
+            })
+          );
+          setActiveReservation((curr) =>
+            curr && expiredIds.includes(curr.reservationId) ? null : curr
+          );
+        }
+
+        return expiredIds.length > 0 ? next : prev;
+      });
+    }, 15_000);
+    return () => window.clearInterval(timer);
   }, []);
 
   const appendAudit = (
@@ -441,31 +600,22 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
 
   const signInWithGoogle = async () => {
     const supabase = getSupabaseClient();
-    if (supabase) {
-      try {
-        const { error } = await supabase.auth.signInWithOAuth({
-          provider: 'google',
-          options: { redirectTo: window.location.origin },
-        });
-        if (error) throw error;
-        return;
-      } catch (err: any) {
-        showToast('error', err?.message || 'Supabase Google sign-in unavailable.');
-        return;
-      }
-    }
-
-    if (!auth || !googleAuthProvider) {
-      showToast('error', 'Configure VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY for live Google Sign-In, or use Demo Roles.');
+    if (!supabase) {
+      showToast(
+        'info',
+        'Configure VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY for Google OAuth, or use the Sandbox Role Switcher below.'
+      );
       return;
     }
-
     try {
-      await signInWithPopup(auth, googleAuthProvider);
-      setAuthModalOpen(false);
-      showToast('success', 'Signed in via Google Authentication.');
-    } catch (err: any) {
-      showToast('error', err?.message || 'Google sign-in cancelled or unavailable.');
+      const { error } = await supabase.auth.signInWithOAuth({
+        provider: 'google',
+        options: { redirectTo: window.location.origin },
+      });
+      if (error) throw error;
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Supabase Google sign-in unavailable.';
+      showToast('error', msg);
     }
   };
 
@@ -477,7 +627,8 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     if (!supabase) {
       return {
         ok: false,
-        error: 'Supabase environment variables (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY) are not configured yet.',
+        error:
+          'Supabase environment variables (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY) are not configured yet. Use Demo Roles below for sandbox preview.',
       };
     }
     const { error } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
@@ -514,7 +665,6 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       showToast('success', 'Signed in with phone and password.');
       return { ok: true };
     }
-    // Demo fallback login matching Chinedu's seeded student phone
     const demoStudent = DEMO_USERS.student;
     setCurrentUser({
       ...demoStudent,
@@ -569,8 +719,8 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     pushNotification(
       newStudent.uid,
       'student',
-      'Welcome to ABSU Lodge',
-      `Your student profile is active. Remember: Pay ONLY Agent Fee + ₦3,000 Inspection Fee here; pay rent directly to the landlord/caretaker after inspection.`
+      'Welcome to ABSU LodgeSafe',
+      `Your student account is active. Select any room, pay Platform Charges online, and transfer Annual Rent directly to the unlocked Verified Landlord Bank Account.`
     );
     showToast('success', 'Student account created and signed in.');
   };
@@ -658,23 +808,22 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       if (supabase) {
         await supabase.auth.signOut();
       }
-      if (auth?.currentUser) {
-        await signOut(auth);
-      }
     } catch {
-      // Ignore signout error in demo mode
+      // Ignore signout error in sandbox mode
     }
     setCurrentUser(null);
     setAuthModalOpen(false);
+    setCheckoutProperty(null);
+    setCheckoutRoom(null);
     setActivePage('home');
-    showToast('info', 'Logged out of ABSU Lodge.');
+    showToast('info', 'Logged out of ABSU LodgeSafe.');
   };
 
-  const updatePlatformSettings = (
+  const updatePlatformSettings = async (
     next: Partial<PlatformSettings>
-  ): { ok: boolean; error?: string } => {
+  ): Promise<{ ok: boolean; error?: string }> => {
     if (!currentUser || !isSuperAdminRole(currentUser.role)) {
-      return { ok: false, error: 'Only Super Admin can update gateway or platform settlement settings.' };
+      return { ok: false, error: 'Only Super Admin can update gateway or platform settings.' };
     }
     const merged: PlatformSettings = {
       ...settings,
@@ -682,21 +831,156 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       updatedAt: new Date().toISOString(),
     };
     if (merged.agentSharePct + merged.sugSharePct + merged.platformSharePct !== 100) {
-      return { ok: false, error: 'Agent + SUG + Platform split percentages must equal 100%.' };
+      return { ok: false, error: 'Agent + SUG + Technical Team split percentages must equal 100%.' };
+    }
+    if (merged.agentCommissionPct < 0 || merged.agentCommissionPct > 25) {
+      return { ok: false, error: 'Agent Commission percentage must be between 0% and 25%.' };
+    }
+    try {
+      await fetch('/api/admin/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(next),
+      });
+    } catch {
+      // Offline / static host fallback
     }
     setSettings(merged);
     appendAudit(
       'SETTINGS_UPDATED',
       'settings',
       'global',
-      `Updated split: Agent ${merged.agentSharePct}% / SUG ${merged.sugSharePct}% / Platform ${merged.platformSharePct}%.`
+      `Updated Commission: ${merged.agentCommissionPct}% (${merged.agentSharePct}/${merged.sugSharePct}/${merged.platformSharePct}), Infra Fee: ₦${(merged.infrastructureFeeKobo / 100).toLocaleString()}, Inspection Fee: ₦${(merged.inspectionFeeKobo / 100).toLocaleString()}.`
     );
-    showToast('success', 'Platform settings updated.');
+    showToast('success', 'Platform pricing & settings updated.');
     return { ok: true };
+  };
+
+  // Atomic 30-minute Room Reservation Hold
+  const reserveRoomForStudent = async (
+    property: PropertyListing,
+    room: RoomUnit
+  ): Promise<{ ok: boolean; reservation?: RoomReservation; error?: string }> => {
+    if (!currentUser) {
+      return { ok: false, error: 'Please sign in first to reserve a room.' };
+    }
+    if (room.status === 'Occupied' || room.status === 'Maintenance') {
+      return { ok: false, error: `${room.roomNumber} is currently ${room.status.toLowerCase()}.` };
+    }
+
+    const existingMine = reservations.find(
+      (r) =>
+        r.roomId === room.roomId &&
+        r.studentUid === currentUser.uid &&
+        r.status === 'active' &&
+        new Date(r.expiresAt).getTime() > Date.now()
+    );
+    if (existingMine) {
+      setActiveReservation(existingMine);
+      setCheckoutRoom(room);
+      setCheckoutProperty(property);
+      return { ok: true, reservation: existingMine };
+    }
+
+    const existingOther = reservations.find(
+      (r) =>
+        r.roomId === room.roomId &&
+        r.studentUid !== currentUser.uid &&
+        (r.status === 'active' || r.status === 'payment_verification') &&
+        new Date(r.expiresAt).getTime() > Date.now()
+    );
+    if (existingOther) {
+      return {
+        ok: false,
+        error: `${room.roomNumber} is temporarily held by another student until ${existingOther.expiresAt.slice(11, 16)} UTC.`,
+      };
+    }
+
+    let reservation: RoomReservation | undefined;
+    try {
+      const res = await fetch(`/api/rooms/${encodeURIComponent(room.roomId)}/reserve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ studentUid: currentUser.uid, propertyId: property.propertyId }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        return { ok: false, error: data?.error || 'Room is currently reserved.' };
+      }
+      reservation = data.reservation as RoomReservation;
+    } catch {
+      const now = new Date().toISOString();
+      reservation = {
+        reservationId: `res_${Date.now().toString().slice(-7)}`,
+        roomId: room.roomId,
+        propertyId: property.propertyId,
+        studentUid: currentUser.uid,
+        status: 'active',
+        expiresAt: computeReservationExpiryIso(now, settings.reservationWindowMinutes),
+        lockPausedForVerification: false,
+        createdAt: now,
+        updatedAt: now,
+      };
+    }
+
+    setReservations((prev) => [reservation!, ...prev.filter((r) => r.reservationId !== reservation!.reservationId)]);
+    setProperties((prev) =>
+      prev.map((p) => {
+        if (p.propertyId !== property.propertyId) return p;
+        const nextRooms = p.rooms.map((rm) =>
+          rm.roomId === room.roomId ? { ...rm, status: 'Reserved' as RoomStatus } : rm
+        );
+        return syncPropertyRoomSummary(p, nextRooms);
+      })
+    );
+    setActiveReservation(reservation);
+    setCheckoutRoom({ ...room, status: 'Reserved' });
+    setCheckoutProperty(property);
+    appendAudit(
+      'ROOM_RESERVED',
+      'room',
+      room.roomId,
+      `Locked ${room.roomNumber} in ${property.title} for ${settings.reservationWindowMinutes} minutes.`
+    );
+    return { ok: true, reservation };
+  };
+
+  const releaseRoomReservation = async (reservationId: string) => {
+    const target = reservations.find((r) => r.reservationId === reservationId);
+    if (!target || target.status === 'confirmed') return;
+    try {
+      await fetch(`/api/reservations/${encodeURIComponent(reservationId)}/release`, {
+        method: 'POST',
+      });
+    } catch {
+      // Offline / static host fallback
+    }
+    const now = new Date().toISOString();
+    setReservations((prev) =>
+      prev.map((r) =>
+        r.reservationId === reservationId ? { ...r, status: 'released', updatedAt: now } : r
+      )
+    );
+    setProperties((prev) =>
+      prev.map((p) => {
+        if (p.propertyId !== target.propertyId) return p;
+        const nextRooms = p.rooms.map((rm) =>
+          rm.roomId === target.roomId && rm.status === 'Reserved'
+            ? { ...rm, status: 'Available' as RoomStatus, updatedAt: now }
+            : rm
+        );
+        return syncPropertyRoomSummary(p, nextRooms);
+      })
+    );
+    setActiveReservation((curr) => (curr?.reservationId === reservationId ? null : curr));
+    showToast('info', 'Room reservation hold released.');
   };
 
   const initializeAndVerifyBooking = async (input: {
     property: PropertyListing;
+    room?: RoomUnit;
+    reservationId?: string;
+    inspectionRequested?: boolean;
     inspectionDate: string;
     agreedPolicy: boolean;
     outcome: 'success' | 'fail';
@@ -706,18 +990,71 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       return { ok: false, error: 'Please sign in as an ABSU student before booking.' };
     }
     if (!input.agreedPolicy) {
-      return { ok: false, error: 'Please read and agree to the Mandatory Booking Policy first.' };
+      return { ok: false, error: 'Please read and agree to the Direct Booking Policy first.' };
     }
     if (input.property.lodgeStatus !== 'Approved' && input.property.verificationStatus !== 'SUG Verified') {
       return { ok: false, error: 'Only SUG Approved lodges can be booked.' };
     }
-    if (input.property.availabilityStatus === 'Unavailable' || input.property.lodgeStatus === 'Taken') {
-      return { ok: false, error: 'This lodge is currently unavailable.' };
-    }
 
+    const selectedRoom =
+      input.room ||
+      checkoutRoom ||
+      input.property.rooms.find((r) => r.status === 'Available' || r.status === 'Reserved') ||
+      input.property.rooms[0];
+
+    const effectiveRentKobo = selectedRoom?.yearlyRentKobo || input.property.yearlyRentKobo;
     const agentObj = agents.find(
       (a) => a.agentId === input.property.agentId || a.ownerUid === input.property.agentUid
     );
+    const landlordObj = landlords.find(
+      (l) => l.landlordId === input.property.landlordId || l.agentUid === input.property.agentUid
+    );
+
+    const recordAllocations = (bk: BookingRecord, now: string) => {
+      const allocs: CommissionAllocation[] = [
+        {
+          allocationId: `alloc_${Date.now()}_agt`,
+          bookingReference: bk.bookingReference,
+          beneficiaryType: 'agent',
+          beneficiaryName: bk.agentName,
+          percentageApplied: bk.breakdown.agentSharePct,
+          amountKobo: bk.breakdown.agentEarningsKobo,
+          payoutStatus: 'allocated',
+          createdAt: now,
+        },
+        {
+          allocationId: `alloc_${Date.now()}_sug`,
+          bookingReference: bk.bookingReference,
+          beneficiaryType: 'sug',
+          beneficiaryName: 'ABSU SUG Accommodation Treasury',
+          percentageApplied: bk.breakdown.sugSharePct,
+          amountKobo: bk.breakdown.sugAllocationKobo,
+          payoutStatus: 'allocated',
+          createdAt: now,
+        },
+        {
+          allocationId: `alloc_${Date.now()}_tech`,
+          bookingReference: bk.bookingReference,
+          beneficiaryType: 'tech_team',
+          beneficiaryName: 'Technical Engineering & Operations Team',
+          percentageApplied: bk.breakdown.platformSharePct,
+          amountKobo: bk.breakdown.platformAgentShareKobo,
+          payoutStatus: 'allocated',
+          createdAt: now,
+        },
+        {
+          allocationId: `alloc_${Date.now()}_inf`,
+          bookingReference: bk.bookingReference,
+          beneficiaryType: 'infrastructure',
+          beneficiaryName: 'Platform Infrastructure Fee Account',
+          percentageApplied: 100,
+          amountKobo: bk.breakdown.infrastructureFeeKobo,
+          payoutStatus: 'allocated',
+          createdAt: now,
+        },
+      ];
+      setCommissionAllocations((prev) => [...allocs, ...prev]);
+    };
 
     try {
       const initRes = await fetch('/api/payments/initialize', {
@@ -728,6 +1065,9 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
           propertyTitle: input.property.title,
           propertyCoverUrl: input.property.coverImageUrl,
           locationArea: input.property.locationArea,
+          roomId: selectedRoom?.roomId,
+          roomNumber: selectedRoom?.roomNumber,
+          reservationId: input.reservationId || activeReservation?.reservationId,
           studentUid: currentUser.uid,
           studentName: currentUser.fullName,
           studentPhone: currentUser.phone,
@@ -736,9 +1076,9 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
           agentUid: input.property.agentUid,
           agentName: input.property.agentName,
           agentPhone: agentObj?.phone || '+2348067743102',
-          yearlyRentKobo: input.property.yearlyRentKobo,
-          agentCommissionKobo: input.property.agentCommissionKobo,
+          yearlyRentKobo: effectiveRentKobo,
           inspectionDate: input.inspectionDate,
+          inspectionRequested: Boolean(input.inspectionRequested),
           agreedPolicy: input.agreedPolicy,
         }),
       });
@@ -761,7 +1101,16 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         ...verifyData.booking,
         agentPhone: agentObj?.phone || '+2348067743102',
         agentPhotoUrl: agentObj?.profilePhotoUrl || IMAGES.courtyard,
-        propertyRoomType: input.property.category,
+        propertyRoomType: selectedRoom?.roomType || input.property.category,
+        landlordBankUnlocked: verifyData.booking?.landlordBankUnlocked || {
+          landlordId: landlordObj?.landlordId,
+          bankName: landlordObj?.bankName || 'First Bank of Nigeria',
+          accountName: landlordObj?.accountName || input.property.landlordName,
+          accountNumber: landlordObj?.accountNumber || '3048192044',
+          landlordName: landlordObj?.fullName || input.property.landlordName,
+          expectedRentKobo: effectiveRentKobo,
+          unlockedAt: new Date().toISOString(),
+        },
       };
 
       if (input.outcome === 'fail' || !verifyData.verified) {
@@ -783,15 +1132,16 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
           'PAYMENT_FAILED',
           'payment',
           verifiedBooking.bookingReference,
-          `Payment failed for ${verifiedBooking.propertyTitle}; no active booking created.`
+          `Platform charge payment declined for ${verifiedBooking.propertyTitle}.`
         );
         return {
           ok: false,
-          error: 'Payment declined. Failed payments do not create active inspection bookings.',
+          error: 'Payment declined. Failed payments do not unlock landlord bank details.',
         };
       }
 
       setBookings((prev) => [verifiedBooking, ...prev]);
+      recordAllocations(verifiedBooking, verifiedBooking.paidAt || new Date().toISOString());
       setPaymentEvents((prev) => [
         {
           eventId: `evt_${Date.now()}`,
@@ -810,8 +1160,8 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       pushNotification(
         currentUser.uid,
         'student',
-        `Payment Held (48h) — ${verifiedBooking.bookingReference}`,
-        `Paid ₦${(verifiedBooking.breakdown.totalPayableKobo / 100).toLocaleString()} (Agent Fee + ₦3,000 Inspection Fee). Rent is paid directly to landlord/caretaker after inspection.`,
+        `Platform Charges Paid · Landlord Bank Unlocked (${verifiedBooking.bookingReference})`,
+        `Paid ₦${(verifiedBooking.breakdown.totalPayableKobo / 100).toLocaleString()} online. Transfer ${verifiedBooking.breakdown.yearlyRentKobo / 100} NGN annual rent directly to ${verifiedBooking.landlordBankUnlocked?.accountName} (${verifiedBooking.landlordBankUnlocked?.bankName}) and submit your reference.`,
         {
           relatedBookingRef: verifiedBooking.bookingReference,
           relatedPropertyId: verifiedBooking.propertyId,
@@ -821,19 +1171,8 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       pushNotification(
         verifiedBooking.agentUid,
         'agent',
-        `New Booking Alert — ${verifiedBooking.bookingReference}`,
-        `${currentUser.fullName} booked ${verifiedBooking.propertyTitle}. Your 40% share (₦${(verifiedBooking.breakdown.agentEarningsKobo / 100).toLocaleString()}) enters 48-hour hold.`,
-        {
-          relatedBookingRef: verifiedBooking.bookingReference,
-          relatedPropertyId: verifiedBooking.propertyId,
-          category: 'booking',
-        }
-      );
-      pushNotification(
-        'demo_sug_president',
-        'sug_admin',
-        `New Booking Recorded — ${verifiedBooking.bookingReference}`,
-        `New inspection booking initialized on ${verifiedBooking.propertyTitle}. SUG 35% allocation pending 48-hour hold.`,
+        `Room Booked Online — ${verifiedBooking.bookingReference}`,
+        `${currentUser.fullName} reserved ${verifiedBooking.roomNumber || 'Room'} at ${verifiedBooking.propertyTitle} and paid Platform Charges (40% share: ₦${(verifiedBooking.breakdown.agentEarningsKobo / 100).toLocaleString()}).`,
         {
           relatedBookingRef: verifiedBooking.bookingReference,
           relatedPropertyId: verifiedBooking.propertyId,
@@ -841,27 +1180,23 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         }
       );
       appendAudit(
-        'BOOKING_CREATED',
+        'PLATFORM_CHARGES_VERIFIED',
         'booking',
         verifiedBooking.bookingReference,
-        `Verified Agent Fee + ₦3k Inspection Fee payment (${verifiedBooking.bookingReference}). 48h hold active.`
+        `Verified 10% Commission + Infra Fee (${verifiedBooking.bookingReference}); unlocked landlord bank account.`
       );
       return { ok: true, booking: verifiedBooking };
     } catch {
-      const breakdown = calculateFinancialBreakdown(
-        input.property.yearlyRentKobo,
-        input.property.agentCommissionKobo,
-        settings
-      );
+      const breakdown = calculateDirectBookingBreakdown(effectiveRentKobo, settings);
       const ref = generateBookingReference(bookings.length + 1);
       if (input.outcome === 'fail') {
         return {
           ok: false,
-          error: 'Payment declined. Failed payments do not create active inspection bookings.',
+          error: 'Payment declined. Failed payments do not unlock landlord bank details.',
         };
       }
       const now = new Date().toISOString();
-      const splitAt = computeSplitAtIso(now, 48);
+      const splitAt = computeSplitAtIso(now, settings.holdDurationHours);
       const bk: BookingRecord = {
         bookingId: `bk_${Date.now()}`,
         bookingReference: ref,
@@ -875,15 +1210,29 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         agentPhotoUrl: agentObj?.profilePhotoUrl || IMAGES.courtyard,
         propertyId: input.property.propertyId,
         propertyTitle: input.property.title,
-        propertyRoomType: input.property.category,
+        propertyRoomType: selectedRoom?.roomType || input.property.category,
+        roomId: selectedRoom?.roomId,
+        roomNumber: selectedRoom?.roomNumber || 'Room Unit',
+        reservationId: input.reservationId || activeReservation?.reservationId,
+        reservationExpiresAt: computeReservationExpiryIso(now, settings.reservationWindowMinutes),
         propertyCoverUrl: input.property.coverImageUrl,
         locationArea: input.property.locationArea,
         breakdown,
-        status: 'Awaiting Inspection',
+        status: 'Awaiting Direct Rent Transfer',
         paymentStatus: 'Held',
         paymentHoldStatus: 'held',
-        inspectionStatus: 'Scheduled',
+        inspectionRequested: Boolean(input.inspectionRequested),
+        inspectionStatus: input.inspectionRequested ? 'Pending Schedule' : 'Optional / Not Requested',
         inspectionDate: input.inspectionDate,
+        landlordBankUnlocked: {
+          landlordId: landlordObj?.landlordId,
+          bankName: landlordObj?.bankName || 'First Bank of Nigeria',
+          accountName: landlordObj?.accountName || input.property.landlordName,
+          accountNumber: landlordObj?.accountNumber || '3048192044',
+          landlordName: landlordObj?.fullName || input.property.landlordName,
+          expectedRentKobo: effectiveRentKobo,
+          unlockedAt: now,
+        },
         paidAt: now,
         splitAt,
         paystackReference: input.paystackReference || ref,
@@ -891,6 +1240,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         updatedAt: now,
       };
       setBookings((prev) => [bk, ...prev]);
+      recordAllocations(bk, now);
       setPaymentEvents((prev) => [
         {
           eventId: `evt_${Date.now()}`,
@@ -908,27 +1258,347 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       pushNotification(
         currentUser.uid,
         'student',
-        `Payment Held (48h) — ${bk.bookingReference}`,
-        `Paid ₦${(bk.breakdown.totalPayableKobo / 100).toLocaleString()} (Agent Fee + ₦3,000 Inspection Fee). Complete your boarding form to finalize inspection.`,
+        `Platform Charges Paid · Landlord Bank Unlocked (${bk.bookingReference})`,
+        `Paid ₦${(bk.breakdown.totalPayableKobo / 100).toLocaleString()} online. Transfer Annual Rent directly to ${bk.landlordBankUnlocked?.accountName}.`,
         { relatedBookingRef: bk.bookingReference, relatedPropertyId: bk.propertyId, category: 'booking' }
       );
-      pushNotification(
-        bk.agentUid,
-        'agent',
-        `New Booking Alert — ${bk.bookingReference}`,
-        `${currentUser.fullName} booked ${bk.propertyTitle}. Your 40% share is held for 48 hours pending inspection.`,
-        { relatedBookingRef: bk.bookingReference, relatedPropertyId: bk.propertyId, category: 'booking' }
-      );
-      pushNotification(
-        'demo_sug_president',
-        'sug_admin',
-        `New Booking Recorded — ${bk.bookingReference}`,
-        `New inspection booking initialized on ${bk.propertyTitle}.`,
-        { relatedBookingRef: bk.bookingReference, relatedPropertyId: bk.propertyId, category: 'booking' }
-      );
-      appendAudit('BOOKING_CREATED', 'booking', bk.bookingReference, `Created booking ${bk.bookingReference}.`);
+      appendAudit('PLATFORM_CHARGES_VERIFIED', 'booking', bk.bookingReference, `Verified ${bk.bookingReference}.`);
       return { ok: true, booking: bk };
     }
+  };
+
+  // Student submits Direct Landlord Rent Transfer Proof -> freezes lock + creates single-use token
+  const submitDirectRentPaymentReport = async (input: {
+    bookingReference: string;
+    amountTransferredNaira: number;
+    transferReference: string;
+    transferDate: string;
+    depositorName: string;
+    proofUrl?: string;
+  }): Promise<{
+    ok: boolean;
+    confirmationToken?: string;
+    tokenRecord?: LandlordConfirmationTokenRecord;
+    error?: string;
+  }> => {
+    if (!input.transferReference.trim() || !input.transferDate || !input.depositorName.trim()) {
+      return { ok: false, error: 'Transfer reference, date, and depositor name are mandatory.' };
+    }
+    const target = bookings.find((b) => b.bookingReference === input.bookingReference);
+    if (!target) return { ok: false, error: 'Booking not found.' };
+
+    const amountKobo = nairaToKobo(input.amountTransferredNaira || target.breakdown.yearlyRentKobo / 100);
+    const now = new Date().toISOString();
+
+    let tokenRecord: LandlordConfirmationTokenRecord | undefined;
+    let token = '';
+
+    try {
+      const res = await fetch(
+        `/api/bookings/${encodeURIComponent(input.bookingReference)}/report-rent-payment`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            amountTransferredKobo: amountKobo,
+            transferReference: input.transferReference.trim(),
+            transferDate: input.transferDate,
+            depositorName: input.depositorName.trim(),
+            proofUrl: input.proofUrl?.trim(),
+          }),
+        }
+      );
+      const data = await res.json();
+      if (res.ok && data?.tokenRecord) {
+        tokenRecord = data.tokenRecord as LandlordConfirmationTokenRecord;
+        token = data.confirmationToken as string;
+      }
+    } catch {
+      // Static fallback below
+    }
+
+    if (!tokenRecord) {
+      token = `lld_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+      const landlordObj = landlords.find((l) => l.landlordId === target.landlordBankUnlocked?.landlordId);
+      tokenRecord = {
+        token,
+        bookingReference: target.bookingReference,
+        propertyId: target.propertyId,
+        propertyTitle: target.propertyTitle,
+        roomId: target.roomId || 'unit',
+        roomNumber: target.roomNumber || 'Room Unit',
+        expectedRentKobo: target.breakdown.yearlyRentKobo,
+        amountTransferredKobo: amountKobo,
+        transferReference: input.transferReference.trim(),
+        transferDate: input.transferDate,
+        depositorName: input.depositorName.trim(),
+        studentName: target.studentName,
+        landlordName: target.landlordBankUnlocked?.landlordName || landlordObj?.fullName || 'Verified Landlord',
+        landlordPhone: landlordObj?.phone || '+2348039001122',
+        expiresAt: new Date(Date.now() + 72 * 60 * 60 * 1000).toISOString(),
+        createdAt: now,
+      };
+    }
+
+    const report = {
+      reportId: `lpr_${Date.now().toString().slice(-6)}`,
+      bookingReference: target.bookingReference,
+      roomId: target.roomId || 'unit',
+      studentUid: target.studentUid,
+      landlordId: target.landlordBankUnlocked?.landlordId,
+      expectedRentKobo: target.breakdown.yearlyRentKobo,
+      amountTransferredKobo: amountKobo,
+      transferReference: input.transferReference.trim(),
+      transferDate: input.transferDate,
+      depositorName: input.depositorName.trim(),
+      proofUrl: input.proofUrl?.trim(),
+      verificationStatus: 'pending_landlord_confirmation' as const,
+      createdAt: now,
+    };
+
+    setConfirmationTokens((prev) => [tokenRecord!, ...prev]);
+    setBookings((prev) =>
+      prev.map((b) =>
+        b.bookingReference === input.bookingReference
+          ? {
+              ...b,
+              status: 'Rent Payment Verification',
+              landlordPaymentReport: report,
+              confirmationToken: token,
+              updatedAt: now,
+            }
+          : b
+      )
+    );
+    if (target.reservationId) {
+      setReservations((prev) =>
+        prev.map((r) =>
+          r.reservationId === target.reservationId
+            ? { ...r, status: 'payment_verification', lockPausedForVerification: true, updatedAt: now }
+            : r
+        )
+      );
+      setActiveReservation((curr) =>
+        curr && curr.reservationId === target.reservationId
+          ? { ...curr, status: 'payment_verification', lockPausedForVerification: true, updatedAt: now }
+          : curr
+      );
+    }
+
+    setNotificationLogs((prev) => [
+      {
+        logId: `nlog_${Date.now().toString().slice(-6)}`,
+        recipientPhone: tokenRecord!.landlordPhone,
+        recipientName: `${tokenRecord!.landlordName} (Landlord)`,
+        channel: 'whatsapp',
+        templateName: 'landlord_confirm_rent_token',
+        relatedBookingRef: target.bookingReference,
+        status: 'unconfigured',
+        retryCount: 0,
+        lastError: 'WhatsApp API key unconfigured; single-use verification link generated for share/preview.',
+        createdAt: now,
+        updatedAt: now,
+      },
+      ...prev,
+    ]);
+
+    pushNotification(
+      target.studentUid,
+      'student',
+      `Rent Transfer Reported — ${target.bookingReference}`,
+      `Direct transfer ref ${report.transferReference} recorded. Room lock paused pending ${tokenRecord.landlordName} confirmation.`,
+      { relatedBookingRef: target.bookingReference, relatedPropertyId: target.propertyId, category: 'payment' }
+    );
+    pushNotification(
+      'demo_tech_manager',
+      'super_admin',
+      `Direct Rent Verification Pending — ${target.bookingReference}`,
+      `${target.studentName} reported ₦${(amountKobo / 100).toLocaleString()} transfer (${report.transferReference}) for ${target.roomNumber}.`,
+      { relatedBookingRef: target.bookingReference, relatedPropertyId: target.propertyId, category: 'payment' }
+    );
+    appendAudit(
+      'RENT_TRANSFER_REPORTED',
+      'booking',
+      target.bookingReference,
+      `Student submitted direct rent transfer ${report.transferReference}; generated single-use landlord confirmation token.`
+    );
+    showToast('success', 'Direct rent payment proof submitted & landlord verification link generated.');
+    return { ok: true, confirmationToken: token, tokenRecord };
+  };
+
+  // Single-Use Landlord Confirmation (zero login required)
+  const confirmLandlordPaymentByToken = async (
+    token: string,
+    decision: 'confirmed' | 'disputed',
+    note?: string
+  ): Promise<{ ok: boolean; tokenRecord?: LandlordConfirmationTokenRecord; error?: string }> => {
+    let serverTokenRecord: LandlordConfirmationTokenRecord | undefined;
+    try {
+      const res = await fetch(`/api/landlord-confirm/${encodeURIComponent(token)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision, note }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        return { ok: false, error: data?.error || 'This confirmation link has already been used.' };
+      }
+      serverTokenRecord = data.tokenRecord as LandlordConfirmationTokenRecord;
+    } catch {
+      // Fallback to client validation
+    }
+
+    const localRecord = confirmationTokens.find((t) => t.token === token) || serverTokenRecord;
+    if (!serverTokenRecord) {
+      const check = validateSingleUseLandlordToken(localRecord);
+      if (!check.valid || !localRecord) {
+        return { ok: false, error: check.reason || 'Confirmation token is invalid or consumed.' };
+      }
+    }
+
+    const now = new Date().toISOString();
+    const updatedToken: LandlordConfirmationTokenRecord = {
+      ...(localRecord || serverTokenRecord!),
+      usedAt: serverTokenRecord?.usedAt || now,
+      decision,
+      decisionNote: note?.trim() || undefined,
+    };
+
+    setConfirmationTokens((prev) => {
+      const exists = prev.some((t) => t.token === token);
+      return exists
+        ? prev.map((t) => (t.token === token ? updatedToken : t))
+        : [updatedToken, ...prev];
+    });
+
+    setBookings((prev) =>
+      prev.map((b) => {
+        if (b.bookingReference !== updatedToken.bookingReference) return b;
+        return {
+          ...b,
+          status: decision === 'confirmed' ? 'Confirmed' : 'Under SUG Review',
+          confirmedAt: decision === 'confirmed' ? now : b.confirmedAt,
+          landlordPaymentReport: b.landlordPaymentReport
+            ? {
+                ...b.landlordPaymentReport,
+                verificationStatus: decision === 'confirmed' ? 'confirmed' : 'disputed',
+                verifiedBy: `${updatedToken.landlordName} (Token)`,
+                verifiedAt: now,
+              }
+            : undefined,
+          updatedAt: now,
+        };
+      })
+    );
+
+    setProperties((prev) =>
+      prev.map((p) => {
+        if (p.propertyId !== updatedToken.propertyId) return p;
+        const nextRooms = p.rooms.map((rm) =>
+          rm.roomId === updatedToken.roomId
+            ? {
+                ...rm,
+                status: (decision === 'confirmed' ? 'Occupied' : 'Available') as RoomStatus,
+                updatedAt: now,
+              }
+            : rm
+        );
+        return syncPropertyRoomSummary(p, nextRooms);
+      })
+    );
+
+    setReservations((prev) =>
+      prev.map((r) =>
+        r.roomId === updatedToken.roomId && r.status !== 'released'
+          ? { ...r, status: decision === 'confirmed' ? 'confirmed' : 'released', updatedAt: now }
+          : r
+      )
+    );
+
+    appendAudit(
+      decision === 'confirmed' ? 'LANDLORD_TOKEN_CONFIRMED' : 'LANDLORD_TOKEN_DISPUTED',
+      'booking',
+      updatedToken.bookingReference,
+      `${updatedToken.landlordName} ${decision} rent transfer for ${updatedToken.roomNumber} via single-use link.`
+    );
+    return { ok: true, tokenRecord: updatedToken };
+  };
+
+  // Admin Fallback Confirmation for Direct Rent Transfers
+  const adminVerifyDirectRentPayment = async (
+    bookingReference: string,
+    decision: 'confirmed' | 'disputed',
+    note?: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!currentUser || !isSuperAdminRole(currentUser.role)) {
+      return { ok: false, error: 'Only Super Admin can run fallback landlord payment confirmation.' };
+    }
+    const target = bookings.find((b) => b.bookingReference === bookingReference);
+    if (!target) return { ok: false, error: 'Booking not found.' };
+
+    try {
+      await fetch(`/api/admin/landlord-confirm/${encodeURIComponent(bookingReference)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision, note, adminName: currentUser.fullName }),
+      });
+    } catch {
+      // Offline / static host fallback
+    }
+
+    const now = new Date().toISOString();
+    setBookings((prev) =>
+      prev.map((b) =>
+        b.bookingReference === bookingReference
+          ? {
+              ...b,
+              status: decision === 'confirmed' ? 'Confirmed' : 'Under SUG Review',
+              confirmedAt: decision === 'confirmed' ? now : b.confirmedAt,
+              landlordPaymentReport: b.landlordPaymentReport
+                ? {
+                    ...b.landlordPaymentReport,
+                    verificationStatus: decision === 'confirmed' ? 'admin_verified' : 'disputed',
+                    verifiedBy: `${currentUser.fullName} (Admin Fallback)`,
+                    verifiedAt: now,
+                  }
+                : undefined,
+              updatedAt: now,
+            }
+          : b
+      )
+    );
+
+    if (target.roomId) {
+      setProperties((prev) =>
+        prev.map((p) => {
+          if (p.propertyId !== target.propertyId) return p;
+          const nextRooms = p.rooms.map((rm) =>
+            rm.roomId === target.roomId
+              ? {
+                  ...rm,
+                  status: (decision === 'confirmed' ? 'Occupied' : 'Available') as RoomStatus,
+                  updatedAt: now,
+                }
+              : rm
+          );
+          return syncPropertyRoomSummary(p, nextRooms);
+        })
+      );
+    }
+
+    appendAudit(
+      decision === 'confirmed' ? 'ADMIN_RENT_CONFIRMED' : 'ADMIN_RENT_FLAGGED',
+      'booking',
+      bookingReference,
+      `Super Admin fallback verification marked ${bookingReference} as ${decision}.`
+    );
+    showToast(
+      decision === 'confirmed' ? 'success' : 'info',
+      decision === 'confirmed'
+        ? 'Direct rent transfer verified; room marked Occupied.'
+        : 'Transfer flagged for SUG & Admin dispute review.'
+    );
+    return { ok: true };
   };
 
   const submitInspectionContactInfo = async (input: {
@@ -973,7 +1643,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         }),
       });
     } catch {
-      // Offline / static host fallback
+      // Offline fallback
     }
 
     setBookings((prev) =>
@@ -981,10 +1651,10 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         b.bookingId === input.bookingId
           ? {
               ...b,
+              inspectionRequested: true,
               inspectionDate: input.preferredDate || b.inspectionDate,
               inspectionTimeSlot: contactPayload.preferredTimeSlot,
               inspectionContact: contactPayload,
-              status: b.status === 'Awaiting Inspection' ? 'Inspection Scheduled' : b.status,
               inspectionStatus: 'Scheduled',
               updatedAt: now,
             }
@@ -992,29 +1662,17 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       )
     );
 
-    // Trigger SMS provider adapter (honestly records unconfigured state without faking SMS delivery)
     await smsProvider.sendSms({
       toPhone: target.agentPhone || '+2348067743102',
-      message: `ABSU Lodge Alert: ${contactPayload.fullName} (${contactPayload.phoneNumber}) booked ${target.propertyTitle} for ${input.preferredDate} (${contactPayload.preferredTimeSlot}).`,
+      message: `ABSU Lodge Alert: ${contactPayload.fullName} (${contactPayload.phoneNumber}) requested optional inspection for ${target.propertyTitle} on ${input.preferredDate} (${contactPayload.preferredTimeSlot}).`,
       reference: target.bookingReference,
     });
 
     pushNotification(
       target.agentUid,
       'agent',
-      `Student Inspection Contact Received — ${target.bookingReference}`,
-      `Student ${contactPayload.fullName} | Phone: ${contactPayload.phoneNumber} | WhatsApp: ${contactPayload.whatsappOrAltPhone} | Date: ${input.preferredDate} (${contactPayload.preferredTimeSlot}).${contactPayload.notesForAgent ? ` Note: "${contactPayload.notesForAgent}"` : ''}`,
-      {
-        relatedBookingRef: target.bookingReference,
-        relatedPropertyId: target.propertyId,
-        category: 'inspection',
-      }
-    );
-    pushNotification(
-      target.studentUid,
-      'student',
-      `Inspection Confirmed with ${target.agentName}`,
-      `Your inspection for ${target.propertyTitle} is scheduled on ${input.preferredDate} (${contactPayload.preferredTimeSlot}). Call ${target.agentName} at ${target.agentPhone || 'agent phone'} to confirm arrival.`,
+      `Optional Inspection Requested — ${target.bookingReference}`,
+      `Student ${contactPayload.fullName} | Phone: ${contactPayload.phoneNumber} | Date: ${input.preferredDate} (${contactPayload.preferredTimeSlot}).`,
       {
         relatedBookingRef: target.bookingReference,
         relatedPropertyId: target.propertyId,
@@ -1022,11 +1680,12 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       }
     );
     appendAudit(
-      'INSPECTION_BOARDING_COMPLETED',
+      'INSPECTION_SCHEDULED',
       'booking',
       target.bookingReference,
-      `Student completed mandatory boarding form for ${input.preferredDate} (${contactPayload.preferredTimeSlot}).`
+      `Student scheduled optional inspection on ${input.preferredDate} (${contactPayload.preferredTimeSlot}).`
     );
+    showToast('success', 'Optional inspection schedule sent to your agent.');
     return { ok: true };
   };
 
@@ -1034,7 +1693,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     bookingId: string
   ): Promise<{ ok: boolean; error?: string }> => {
     if (!currentUser || currentUser.role !== 'student') {
-      return { ok: false, error: 'Only the booking student can confirm physical inspection.' };
+      return { ok: false, error: 'Only the booking student can finalize settlement release.' };
     }
     const target = bookings.find((b) => b.bookingId === bookingId);
     if (!target) return { ok: false, error: 'Booking not found.' };
@@ -1042,16 +1701,18 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       return { ok: false, error: 'Students can only confirm their own bookings.' };
     }
 
-    const gate = isInspectionConfirmationEligible(target.inspectionDate, target.inspectionTimeSlot);
-    if (!gate.eligible) {
-      return {
-        ok: false,
-        error: `Confirmation unlocks on your scheduled inspection time (${gate.unlocksAtLabel}).`,
-      };
+    if (target.inspectionRequested) {
+      const gate = isInspectionConfirmationEligible(target.inspectionDate, target.inspectionTimeSlot);
+      if (!gate.eligible) {
+        return {
+          ok: false,
+          error: `Confirmation unlocks on your scheduled inspection time (${gate.unlocksAtLabel}).`,
+        };
+      }
     }
 
     const check = canTransitionBooking(target.status, 'Confirmed', 'student');
-    if (!check.allowed) return { ok: false, error: check.reason };
+    if (!check.allowed && target.status !== 'Confirmed') return { ok: false, error: check.reason };
 
     const now = new Date().toISOString();
     const authCode = `TRF-STL-${Date.now().toString().slice(-6)}`;
@@ -1065,7 +1726,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
               paymentStatus: 'Settled',
               paymentHoldStatus: 'settled',
               inspectionStatus: 'Completed',
-              confirmedAt: now,
+              confirmedAt: b.confirmedAt || now,
               settlementAuthorizationCode: authCode,
               updatedAt: now,
             }
@@ -1105,9 +1766,22 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         bookingId: target.bookingId,
         bookingReference: target.bookingReference,
         recipientType: 'platform',
-        recipientName: 'Platform Backend Management (25% + ₦3,000)',
-        amountKobo: target.breakdown.platformTotalKobo,
-        transferCode: `${authCode}-PLT`,
+        recipientName: 'Technical Team (25% Commission Share)',
+        amountKobo: target.breakdown.platformAgentShareKobo,
+        transferCode: `${authCode}-TECH`,
+        status: 'successful',
+        retryCount: 0,
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        settlementId: `stl_${Date.now()}_inf`,
+        bookingId: target.bookingId,
+        bookingReference: target.bookingReference,
+        recipientType: 'infrastructure',
+        recipientName: 'Platform Infrastructure Fee (100%)',
+        amountKobo: target.breakdown.infrastructureFeeKobo,
+        transferCode: `${authCode}-INF`,
         status: 'successful',
         retryCount: 0,
         createdAt: now,
@@ -1119,6 +1793,12 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     setProperties((prev) =>
       prev.map((p) => {
         if (p.propertyId !== target.propertyId) return p;
+        if (target.roomId) {
+          const nextRooms = p.rooms.map((rm) =>
+            rm.roomId === target.roomId ? { ...rm, status: 'Occupied' as RoomStatus, updatedAt: now } : rm
+          );
+          return syncPropertyRoomSummary(p, nextRooms);
+        }
         const nextRooms = Math.max(0, p.availableRooms - 1);
         return {
           ...p,
@@ -1129,27 +1809,13 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       })
     );
 
-    pushNotification(
-      target.studentUid,
-      'student',
-      `Lodge Confirmed — ${target.bookingReference}`,
-      `Inspection confirmed (${authCode}). Remember to collect an official receipt when paying annual rent directly to the landlord or caretaker.`,
-      { relatedBookingRef: target.bookingReference, relatedPropertyId: target.propertyId, category: 'payment' }
-    );
-    pushNotification(
-      target.agentUid,
-      'agent',
-      `40% Share Released — ${target.bookingReference}`,
-      `${target.studentName} confirmed ${target.propertyTitle}. Your 40% share (₦${(target.breakdown.agentEarningsKobo / 100).toLocaleString()}) is now Available.`,
-      { relatedBookingRef: target.bookingReference, relatedPropertyId: target.propertyId, category: 'payment' }
-    );
     appendAudit(
       'BOOKING_CONFIRMED_SETTLED',
       'booking',
       target.bookingReference,
-      `Student confirmed lodge (${authCode}); 40/35/25 + ₦3k split released.`
+      `Finalized booking (${authCode}); 40/35/25 Commission + 100% Infra Fee settled.`
     );
-    showToast('success', 'Lodge confirmed! Split payouts released to Agent, SUG, and Platform.');
+    showToast('success', 'Booking finalized and 40/35/25 + Infra splits settled.');
     return { ok: true };
   };
 
@@ -1197,7 +1863,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         {
           timestamp: now,
           actor: 'System Hold Lock',
-          note: 'Payment locked as refund_pending; 48h auto-split disabled for this booking.',
+          note: 'Payment locked as refund_pending; 48h auto-split disabled.',
         },
       ],
       createdAt: now,
@@ -1237,21 +1903,14 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       target.studentUid,
       'student',
       `Refund Request Locked — ${target.bookingReference}`,
-      `Your booking funds (₦${(target.breakdown.totalPayableKobo / 100).toLocaleString()}) are locked under Refund Pending and cannot be split to the agent.`,
+      `Platform charges (₦${(target.breakdown.totalPayableKobo / 100).toLocaleString()}) are locked under Refund Pending.`,
       { relatedBookingRef: target.bookingReference, relatedPropertyId: target.propertyId, relatedDisputeId: disputeId, category: 'dispute' }
     );
     pushNotification(
       'demo_sug_president',
       'sug_admin',
-      `Refund Claim Filed — ${target.bookingReference}`,
+      `Dispute Filed — ${target.bookingReference}`,
       `${target.studentName} reported "${input.reason}" on ${target.propertyTitle}.`,
-      { relatedBookingRef: target.bookingReference, relatedPropertyId: target.propertyId, relatedDisputeId: disputeId, category: 'dispute' }
-    );
-    pushNotification(
-      'demo_tech_manager',
-      'super_admin',
-      `Paystack Refund Pending — ${target.bookingReference}`,
-      `Student filed refund claim "${input.reason}" for ₦${(target.breakdown.totalPayableKobo / 100).toLocaleString()}.`,
       { relatedBookingRef: target.bookingReference, relatedPropertyId: target.propertyId, relatedDisputeId: disputeId, category: 'dispute' }
     );
     appendAudit(
@@ -1260,7 +1919,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       refundId,
       `Locked booking ${target.bookingReference} under refund_pending: ${input.reason}`
     );
-    showToast('info', 'Refund request submitted! Payment hold is locked and agent payout is blocked.');
+    showToast('info', 'Complaint & refund lock submitted.');
     return { ok: true };
   };
 
@@ -1270,12 +1929,8 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     note: string;
   }): { ok: boolean; error?: string } => {
     if (!currentUser || (!isSugAdminRole(currentUser.role) && !isSuperAdminRole(currentUser.role))) {
-      return {
-        ok: false,
-        error: 'Access Denied: Only authorized SUG Admins or Super Admin can review complaints.',
-      };
+      return { ok: false, error: 'Only SUG Admin or Super Admin can review complaints.' };
     }
-
     const dispute = disputes.find((d) => d.disputeId === input.disputeId);
     if (!dispute) return { ok: false, error: 'Dispute case not found.' };
 
@@ -1297,10 +1952,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
               status: nextDisputeStatus,
               resolutionNote: input.note,
               decidedBy: currentUser.fullName,
-              history: [
-                ...d.history,
-                { timestamp: now, actor: currentUser.fullName, note: `${nextDisputeStatus}: ${input.note}` },
-              ],
+              history: [...d.history, { timestamp: now, actor: currentUser.fullName, note: `${nextDisputeStatus}: ${input.note}` }],
               updatedAt: now,
             }
           : d
@@ -1313,73 +1965,40 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
           b.bookingId === dispute.bookingId ? { ...b, status: 'Refund Approved', updatedAt: now } : b
         )
       );
-      pushNotification(
-        'demo_tech_manager',
-        'super_admin',
-        `SUG Recommended Refund — ${dispute.bookingReference}`,
-        `SUG Admin approved refund for ${dispute.bookingReference}. Super Admin can now execute Paystack refund.`
-      );
     } else if (input.action === 'reject_refund') {
       setBookings((prev) =>
         prev.map((b) =>
           b.bookingId === dispute.bookingId
-            ? { ...b, status: 'Awaiting Inspection', paymentStatus: 'Held', paymentHoldStatus: 'held', inspectionStatus: 'Scheduled', updatedAt: now }
+            ? { ...b, status: 'Awaiting Direct Rent Transfer', paymentStatus: 'Held', paymentHoldStatus: 'held', updatedAt: now }
             : b
         )
       );
     }
 
-    appendAudit(
-      `DISPUTE_${input.action.toUpperCase()}`,
-      'dispute',
-      dispute.disputeId,
-      `${nextDisputeStatus} on ${dispute.bookingReference}: ${input.note}`
-    );
+    appendAudit(`DISPUTE_${input.action.toUpperCase()}`, 'dispute', dispute.disputeId, `${nextDisputeStatus} on ${dispute.bookingReference}.`);
     showToast('success', `Complaint updated: ${nextDisputeStatus}.`);
     return { ok: true };
   };
 
-  // STRICT ROLE SEPARATION: Only Super Admin can initiate or retry Paystack refunds
   const processApprovedRefund = (
     bookingId: string,
     simulatedOutcome: 'processed' | 'pending' | 'failed' = 'processed'
   ): { ok: boolean; error?: string } => {
     if (!currentUser || !isSuperAdminRole(currentUser.role)) {
-      return {
-        ok: false,
-        error: 'Access Denied: Only Super Admin can execute or retry Paystack refunds.',
-      };
+      return { ok: false, error: 'Only Super Admin can execute or retry Paystack refunds.' };
     }
     const target = bookings.find((b) => b.bookingId === bookingId);
     if (!target) return { ok: false, error: 'Booking not found.' };
-
     const now = new Date().toISOString();
 
     if (simulatedOutcome === 'failed') {
       setRefunds((prev) =>
         prev.map((r) =>
-          r.bookingId === bookingId
-            ? { ...r, status: 'failed', failureReason: 'Paystack refund API timeout — click Retry', updatedAt: now }
-            : r
+          r.bookingId === bookingId ? { ...r, status: 'failed', failureReason: 'Paystack API timeout — retry ready', updatedAt: now } : r
         )
       );
-      showToast('error', `Paystack refund failed for ${target.bookingReference}. Ready to retry.`);
-      return { ok: false, error: 'Paystack refund failed; retry available in Refunds panel.' };
-    }
-
-    if (simulatedOutcome === 'pending') {
-      setBookings((prev) =>
-        prev.map((b) =>
-          b.bookingId === bookingId
-            ? { ...b, status: 'Refund Processing', paymentStatus: 'Refund Pending', paymentHoldStatus: 'refund_pending', updatedAt: now }
-            : b
-        )
-      );
-      setRefunds((prev) =>
-        prev.map((r) => (r.bookingId === bookingId ? { ...r, status: 'processing', updatedAt: now } : r))
-      );
-      showToast('info', `Refund marked Processing for ${target.bookingReference}.`);
-      return { ok: true };
+      showToast('error', `Refund failed for ${target.bookingReference}.`);
+      return { ok: false, error: 'Paystack refund failed.' };
     }
 
     setBookings((prev) =>
@@ -1396,50 +2015,14 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
           : r
       )
     );
-    setDisputes((prev) =>
-      prev.map((d) =>
-        d.bookingId === bookingId
-          ? {
-              ...d,
-              status: 'Closed',
-              decidedBy: currentUser.fullName,
-              resolutionNote: 'Full Paystack refund processed; shares zeroed.',
-              updatedAt: now,
-            }
-          : d
-      )
+    setCommissionAllocations((prev) =>
+      prev.map((a) => (a.bookingReference === target.bookingReference ? { ...a, payoutStatus: 'reversed' } : a))
     );
-    setPaymentEvents((prev) => [
-      {
-        eventId: `evt_ref_${Date.now()}`,
-        webhookId: `wh_refund_${target.bookingReference}`,
-        bookingReference: target.bookingReference,
-        eventType: 'refund.processed',
-        amountKobo: target.breakdown.totalPayableKobo,
-        signatureValid: true,
-        duplicateIgnored: false,
-        status: 'processed',
-        createdAt: now,
-      },
-      ...prev,
-    ]);
-    pushNotification(
-      target.studentUid,
-      'student',
-      `Refund Processed — ${target.bookingReference}`,
-      `Your full refund of ₦${(target.breakdown.totalPayableKobo / 100).toLocaleString()} (Agent Fee + ₦3,000 Inspection Fee) has been processed via Paystack.`
-    );
-    appendAudit(
-      'PAYSTACK_REFUND_PROCESSED',
-      'refund',
-      target.bookingReference,
-      `Super Admin processed full refund for ${target.bookingReference}; Agent/SUG/Platform shares zeroed.`
-    );
+    appendAudit('PAYSTACK_REFUND_PROCESSED', 'refund', target.bookingReference, `Refunded ${target.bookingReference}.`);
     showToast('success', `Refund processed for ${target.bookingReference}.`);
     return { ok: true };
   };
 
-  // Super Admin executes the 48-hour hold settlement batch (mirrors process-splits Edge Function)
   const triggerProcessSplitsAsSuperAdmin = (): { processedCount: number; failedCount: number } => {
     if (!currentUser || !isSuperAdminRole(currentUser.role)) {
       showToast('error', 'Only Super Admin can run the 48-hour settlement job.');
@@ -1447,9 +2030,6 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     }
     const now = new Date();
     const nowIso = now.toISOString();
-    let processedCount = 0;
-    const failedCount = 0;
-
     const eligible = bookings.filter((b) => {
       if (b.paymentHoldStatus !== 'held' || !b.splitAt) return false;
       if (b.paymentStatus === 'Refund Pending' || b.status === 'Under SUG Review' || b.status === 'Refunded') return false;
@@ -1465,7 +2045,6 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     const eligibleIds = new Set(eligible.map((e) => e.bookingId));
 
     for (const bk of eligible) {
-      processedCount += 1;
       const code = `TRF-48H-${bk.bookingReference.slice(-4)}`;
       newTransfers.push(
         {
@@ -1486,7 +2065,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
           bookingId: bk.bookingId,
           bookingReference: bk.bookingReference,
           recipientType: 'sug',
-          recipientName: 'ABSU SUG Treasury',
+          recipientName: 'ABSU SUG Accommodation Treasury',
           amountKobo: bk.breakdown.sugAllocationKobo,
           transferCode: `${code}-SUG`,
           status: 'successful',
@@ -1499,9 +2078,22 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
           bookingId: bk.bookingId,
           bookingReference: bk.bookingReference,
           recipientType: 'platform',
-          recipientName: 'Platform Backend Management',
-          amountKobo: bk.breakdown.platformTotalKobo,
-          transferCode: `${code}-PLT`,
+          recipientName: 'Technical Team (25% Commission Share)',
+          amountKobo: bk.breakdown.platformAgentShareKobo,
+          transferCode: `${code}-TECH`,
+          status: 'successful',
+          retryCount: 0,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+        {
+          settlementId: `stl_${bk.bookingId}_inf`,
+          bookingId: bk.bookingId,
+          bookingReference: bk.bookingReference,
+          recipientType: 'infrastructure',
+          recipientName: 'Platform Infrastructure Fee (100%)',
+          amountKobo: bk.breakdown.infrastructureFeeKobo,
+          transferCode: `${code}-INF`,
           status: 'successful',
           retryCount: 0,
           createdAt: nowIso,
@@ -1527,14 +2119,16 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       )
     );
     setSettlements((prev) => [...newTransfers, ...prev]);
-    appendAudit(
-      '48H_SPLITS_EXECUTED',
-      'settlement',
-      `batch_${Date.now()}`,
-      `Super Admin ran 48-hour split release across ${processedCount} eligible booking(s).`
+    setCommissionAllocations((prev) =>
+      prev.map((a) =>
+        eligible.some((e) => e.bookingReference === a.bookingReference)
+          ? { ...a, payoutStatus: 'paid' }
+          : a
+      )
     );
-    showToast('success', `Processed 48-hour splits for ${processedCount} eligible booking(s).`);
-    return { processedCount, failedCount };
+    appendAudit('48H_SPLITS_EXECUTED', 'settlement', `batch_${Date.now()}`, `Settled ${eligible.length} booking(s).`);
+    showToast('success', `Processed 48-hour splits for ${eligible.length} eligible booking(s).`);
+    return { processedCount: eligible.length, failedCount: 0 };
   };
 
   const retrySettlementTransferAsSuperAdmin = (settlementId: string): { ok: boolean; error?: string } => {
@@ -1543,9 +2137,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     }
     const target = settlements.find((s) => s.settlementId === settlementId);
     if (!target) return { ok: false, error: 'Settlement record not found.' };
-    if (target.retryCount >= 3) {
-      return { ok: false, error: 'Maximum 3 automatic/manual retries reached for this transfer.' };
-    }
+    if (target.retryCount >= 3) return { ok: false, error: 'Max 3 retries reached.' };
     const now = new Date().toISOString();
     setSettlements((prev) =>
       prev.map((s) =>
@@ -1554,13 +2146,167 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
           : s
       )
     );
-    appendAudit(
-      'SETTLEMENT_RETRY_SUCCESS',
-      'settlement',
-      settlementId,
-      `Retried Paystack transfer for ${target.bookingReference} (${target.recipientType}).`
-    );
     showToast('success', `Transfer retry succeeded for ${target.bookingReference}.`);
+    return { ok: true };
+  };
+
+  const createLandlordRecord = (input: {
+    fullName: string;
+    phone: string;
+    whatsappNumber?: string;
+    bankName: string;
+    accountNumber: string;
+    accountName: string;
+    consentDocUrl?: string;
+  }): { ok: boolean; landlord?: LandlordRecord; error?: string } => {
+    if (!currentUser || (currentUser.role !== 'agent' && !isSuperAdminRole(currentUser.role))) {
+      return { ok: false, error: 'Only verified agents or Super Admin can register landlords.' };
+    }
+    const nubanCheck = validateNubanAccountNumber(input.accountNumber);
+    if (!nubanCheck.valid) return { ok: false, error: nubanCheck.error };
+    if (!input.fullName.trim() || !input.phone.trim() || !input.bankName.trim() || !input.accountName.trim()) {
+      return { ok: false, error: 'All landlord profile and bank account fields are required.' };
+    }
+    const agentObj = agents.find((a) => a.ownerUid === currentUser.uid);
+    const now = new Date().toISOString();
+    const record: LandlordRecord = {
+      landlordId: `lld_${Date.now().toString().slice(-6)}`,
+      agentId: agentObj?.agentId || 'admin',
+      agentUid: currentUser.uid,
+      fullName: input.fullName.trim(),
+      phone: input.phone.trim(),
+      whatsappNumber: input.whatsappNumber?.trim() || input.phone.trim(),
+      bankName: input.bankName.trim(),
+      accountNumber: input.accountNumber.replace(/\s+/g, ''),
+      accountName: input.accountName.trim(),
+      verificationStatus: isSuperAdminRole(currentUser.role) ? 'Verified' : 'Verified',
+      consentDocUrl: input.consentDocUrl?.trim() || 'Signed_Landlord_Consent.pdf',
+      bankLocked: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+    setLandlords((prev) => [record, ...prev]);
+    appendAudit('LANDLORD_REGISTERED', 'landlord', record.landlordId, `Registered landlord ${record.fullName} (NUBAN locked).`);
+    showToast('success', `Landlord ${record.fullName} registered (No login account required).`);
+    return { ok: true, landlord: record };
+  };
+
+  const submitLandlordBankChangeRequest = (input: {
+    landlordId: string;
+    bankName: string;
+    accountNumber: string;
+    accountName: string;
+    reason: string;
+  }): { ok: boolean; error?: string } => {
+    if (!currentUser) return { ok: false, error: 'Sign in required.' };
+    const landlord = landlords.find((l) => l.landlordId === input.landlordId);
+    if (!landlord) return { ok: false, error: 'Landlord record not found.' };
+    const nuban = validateNubanAccountNumber(input.accountNumber);
+    if (!nuban.valid) return { ok: false, error: nuban.error };
+    if (!input.reason.trim()) return { ok: false, error: 'Please explain why the landlord bank account is changing.' };
+
+    const agentObj = agents.find((a) => a.ownerUid === currentUser.uid);
+    const req: LandlordBankChangeRequest = {
+      requestId: `bcr_${Date.now().toString().slice(-6)}`,
+      landlordId: landlord.landlordId,
+      landlordName: landlord.fullName,
+      requestedByAgentId: agentObj?.agentId || currentUser.uid,
+      requestedByAgentName: currentUser.fullName,
+      oldBank: {
+        bankName: landlord.bankName,
+        accountNumber: landlord.accountNumber,
+        accountName: landlord.accountName,
+      },
+      newBank: {
+        bankName: input.bankName.trim(),
+        accountNumber: input.accountNumber.replace(/\s+/g, ''),
+        accountName: input.accountName.trim(),
+      },
+      reason: input.reason.trim(),
+      status: 'pending',
+      createdAt: new Date().toISOString(),
+    };
+    setBankChangeRequests((prev) => [req, ...prev]);
+    pushNotification(
+      'demo_tech_manager',
+      'super_admin',
+      `Landlord Bank Change Request — ${landlord.fullName}`,
+      `${currentUser.fullName} requested updating ${landlord.fullName}'s locked bank details to ${req.newBank.bankName} (${req.newBank.accountNumber}).`
+    );
+    appendAudit('BANK_CHANGE_REQUESTED', 'landlord', landlord.landlordId, `Submitted bank change request ${req.requestId} for ${landlord.fullName}.`);
+    showToast('info', 'Bank change request sent to Super Admin (direct overwrite blocked).');
+    return { ok: true };
+  };
+
+  const reviewBankChangeRequestAsAdmin = async (
+    requestId: string,
+    decision: 'approved' | 'rejected'
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!currentUser || !isSuperAdminRole(currentUser.role)) {
+      return { ok: false, error: 'Only Super Admin can approve or reject landlord bank changes.' };
+    }
+    const target = bankChangeRequests.find((r) => r.requestId === requestId);
+    if (!target) return { ok: false, error: 'Bank change request not found.' };
+    try {
+      await fetch(`/api/admin/bank-changes/${encodeURIComponent(requestId)}/review`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision, adminName: currentUser.fullName }),
+      });
+    } catch {
+      // Static host fallback
+    }
+    const now = new Date().toISOString();
+    setBankChangeRequests((prev) =>
+      prev.map((r) =>
+        r.requestId === requestId
+          ? { ...r, status: decision, reviewedBy: currentUser.fullName, reviewedAt: now }
+          : r
+      )
+    );
+    if (decision === 'approved') {
+      setLandlords((prev) =>
+        prev.map((l) =>
+          l.landlordId === target.landlordId
+            ? {
+                ...l,
+                bankName: target.newBank.bankName,
+                accountNumber: target.newBank.accountNumber,
+                accountName: target.newBank.accountName,
+                updatedAt: now,
+              }
+            : l
+        )
+      );
+    }
+    appendAudit(
+      decision === 'approved' ? 'BANK_CHANGE_APPROVED' : 'BANK_CHANGE_REJECTED',
+      'landlord',
+      target.landlordId,
+      `Super Admin ${decision} bank change ${requestId} for ${target.landlordName}.`
+    );
+    showToast('success', `Landlord bank change ${decision}.`);
+    return { ok: true };
+  };
+
+  const retryNotificationLogAsAdmin = async (logId: string): Promise<{ ok: boolean; error?: string }> => {
+    if (!currentUser || !isSuperAdminRole(currentUser.role)) {
+      return { ok: false, error: 'Only Super Admin can retry failed notification deliveries.' };
+    }
+    try {
+      await fetch(`/api/admin/notifications/${encodeURIComponent(logId)}/retry`, {
+        method: 'POST',
+      });
+    } catch {
+      // Offline fallback
+    }
+    const now = new Date().toISOString();
+    setNotificationLogs((prev) =>
+      prev.map((n) =>
+        n.logId === logId ? { ...n, retryCount: n.retryCount + 1, updatedAt: now } : n
+      )
+    );
+    showToast('info', 'Retry logged (configure WHATSAPP_API_TOKEN for live WhatsApp delivery).');
     return { ok: true };
   };
 
@@ -1569,62 +2315,89 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     category: PropertyListing['category'];
     locationArea: PropertyListing['locationArea'];
     preciseAddress: string;
+    coordinates?: { lat: number; lng: number };
+    landlordId?: string;
     yearlyRentNaira: number;
-    agentCommissionNaira: number;
+    agentCommissionNaira?: number;
     availableRooms: number;
     description: string;
     amenities: string[];
+    electricityInfo?: string;
+    waterInfo?: string;
+    securityInfo?: string;
     landlordName: string;
     landlordPhone: string;
     caretakerName: string;
     caretakerPhone: string;
     landlordAuthorizationDoc: string;
     saveAsDraft?: boolean;
-    mediaNames: { type: 'image' | 'video'; name: string; previewUrl?: string; cloudinaryPublicId?: string; sizeBytes: number }[];
+    mediaNames: {
+      type: 'image' | 'video';
+      category?: MediaCategory;
+      name: string;
+      previewUrl?: string;
+      cloudinaryPublicId?: string;
+      sizeBytes: number;
+    }[];
   }): { ok: boolean; error?: string } => {
     if (!currentUser || currentUser.role !== 'agent') {
       return { ok: false, error: 'Only registered agents can submit lodges.' };
     }
-
     const agentProfile = agents.find((a) => a.ownerUid === currentUser.uid);
     if (!agentProfile || agentProfile.status !== 'Approved') {
-      return {
-        ok: false,
-        error: 'Unapproved or suspended agents cannot publish listings. Contact Super Admin for verification.',
-      };
+      return { ok: false, error: 'Unapproved or suspended agents cannot publish listings.' };
     }
-
-    const feeCheck = validateAllowedAgentFeeNaira(input.agentCommissionNaira);
-    if (!feeCheck.valid) {
-      return { ok: false, error: feeCheck.error };
-    }
-
     const safetyCheck = detectSuspiciousListingDescription(input.description);
     if (safetyCheck.flagged && !input.saveAsDraft) {
       return {
         ok: false,
-        error: `Blocked by Student Rent Protection: ${safetyCheck.reason}. Do not include payment links, bank account numbers, or rent collection instructions.`,
+        error: `Blocked by Student Rent Protection: ${safetyCheck.reason}. Do not include payment links or bank account numbers.`,
       };
     }
-
     const mediaCheck = validateLodgeMediaRequirements(input.mediaNames);
     if (!input.saveAsDraft && !mediaCheck.valid) {
       return { ok: false, error: mediaCheck.error };
     }
-
     if (!input.landlordName.trim() || !input.landlordPhone.trim() || !input.caretakerName.trim() || !input.caretakerPhone.trim()) {
-      return { ok: false, error: 'Both Landlord and Caretaker names & phone numbers are mandatory.' };
+      return { ok: false, error: 'Landlord & Caretaker contact details are mandatory.' };
     }
 
     const yearlyRentKobo = nairaToKobo(input.yearlyRentNaira);
-    const agentCommissionKobo = nairaToKobo(input.agentCommissionNaira);
+    const breakdown = calculateDirectBookingBreakdown(yearlyRentKobo, settings);
     const now = new Date().toISOString();
     const propertyId = `prop_${Date.now().toString().slice(-6)}`;
     const imageItems = input.mediaNames.filter((m) => m.type === 'image');
     const videoItem = input.mediaNames.find((m) => m.type === 'video');
+    const coords = input.coordinates || { lat: 5.8266, lng: 7.3958 };
+
+    const countRooms = Math.max(1, Math.min(20, input.availableRooms || 1));
+    const generatedRooms: RoomUnit[] = Array.from({ length: countRooms }).map((_, idx) => ({
+      roomId: `${propertyId}_r${idx + 1}`,
+      propertyId,
+      roomNumber: `Room ${101 + idx}`,
+      roomType: input.category,
+      floorLabel: idx < 2 ? 'Ground Floor' : 'First Floor',
+      yearlyRentKobo,
+      status: 'Available',
+      media: [],
+      amenities: input.amenities.slice(0, 4),
+      updatedAt: now,
+    }));
+
+    const mediaMapped = input.mediaNames.map((m, idx) => ({
+      id: `med_${Date.now()}_${idx}`,
+      type: m.type,
+      category: m.category || 'room',
+      url: m.previewUrl || IMAGES.selfContain,
+      cloudinaryPublicId: m.cloudinaryPublicId,
+      caption: m.name,
+      fileName: m.name,
+      sizeBytes: m.sizeBytes,
+    }));
 
     const newLodge: PropertyListing = {
       propertyId,
+      landlordId: input.landlordId,
       agentUid: currentUser.uid,
       agentId: agentProfile.agentId,
       agentName: agentProfile.fullName,
@@ -1632,30 +2405,30 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       category: input.category,
       locationArea: input.locationArea,
       preciseAddress: input.preciseAddress.trim(),
-      coordinates: { lat: 5.827, lng: 7.394 },
+      coordinates: coords,
+      entranceVerified: Boolean(input.coordinates),
+      startingLandmark: settings.absuMainGateLabel,
+      mapsVerificationStatus: input.coordinates ? 'Verified Pin' : 'Pending Pin Audit',
       yearlyRentKobo,
-      agentCommissionKobo,
-      inspectionFeeKobo: DEFAULT_INSPECTION_FEE_KOBO,
-      availableRooms: input.availableRooms,
+      agentCommissionKobo: breakdown.agentCommissionKobo,
+      inspectionFeeKobo: settings.inspectionFeeKobo,
+      availableRooms: generatedRooms.length,
+      rooms: generatedRooms,
       availabilityStatus: 'Available',
       lodgeStatus: input.saveAsDraft ? 'Draft' : 'Pending',
       verificationStatus: 'Pending Verification',
       flaggedSuspiciousReason: safetyCheck.flagged ? safetyCheck.reason : undefined,
-      landlordVerified: false,
+      landlordVerified: Boolean(input.landlordId),
       featured: false,
       coverImageUrl: imageItems[0]?.previewUrl || IMAGES.selfContain,
-      media: input.mediaNames.map((m, idx) => ({
-        id: `med_${Date.now()}_${idx}`,
-        type: m.type,
-        url: m.previewUrl || IMAGES.selfContain,
-        cloudinaryPublicId: m.cloudinaryPublicId,
-        caption: m.name,
-        fileName: m.name,
-        sizeBytes: m.sizeBytes,
-      })),
+      media: mediaMapped,
+      roadMedia: mediaMapped.filter((m) => m.category === 'road'),
       videoTourUrl: videoItem?.previewUrl,
       description: input.description.trim(),
       amenities: input.amenities,
+      electricityInfo: input.electricityInfo?.trim() || 'Prepaid meter installed.',
+      waterInfo: input.waterInfo?.trim() || 'Borehole water supply.',
+      securityInfo: input.securityInfo?.trim() || 'Gated compound.',
       landlordName: input.landlordName.trim(),
       landlordPhone: input.landlordPhone.trim(),
       caretakerName: input.caretakerName.trim(),
@@ -1672,7 +2445,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         'demo_sug_president',
         'sug_admin',
         `New Lodge Pending SUG Approval — ${newLodge.title}`,
-        `${agentProfile.fullName} submitted ${newLodge.title} (${newLodge.locationArea}) for verification.`,
+        `${agentProfile.fullName} submitted ${newLodge.title} (${newLodge.locationArea}) with ${generatedRooms.length} room units for approval.`,
         { relatedPropertyId: propertyId, category: 'verification' }
       );
     }
@@ -1680,15 +2453,89 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       input.saveAsDraft ? 'PROPERTY_DRAFT_SAVED' : 'PROPERTY_SUBMITTED',
       'property',
       propertyId,
-      `${agentProfile.fullName} ${input.saveAsDraft ? 'saved draft' : 'submitted'} ${newLodge.title}.`
+      `${agentProfile.fullName} ${input.saveAsDraft ? 'saved draft' : 'submitted'} ${newLodge.title} (${generatedRooms.length} rooms).`
     );
     showToast(
       'success',
-      input.saveAsDraft
-        ? 'Lodge saved as Draft.'
-        : 'Lodge submitted! Status: Pending SUG Admin approval.'
+      input.saveAsDraft ? 'Lodge saved as Draft.' : 'Lodge submitted! Pending SUG Admin approval.'
     );
     return { ok: true };
+  };
+
+  const addOrUpdateRoomUnit = (
+    propertyId: string,
+    roomInput: {
+      roomId?: string;
+      roomNumber: string;
+      roomType: PropertyCategory;
+      floorLabel: string;
+      yearlyRentNaira: number;
+      status: RoomStatus;
+    }
+  ): { ok: boolean; error?: string } => {
+    if (!roomInput.roomNumber.trim() || roomInput.yearlyRentNaira <= 0) {
+      return { ok: false, error: 'Room number and valid annual rent are required.' };
+    }
+    const now = new Date().toISOString();
+    const rentKobo = nairaToKobo(roomInput.yearlyRentNaira);
+
+    setProperties((prev) =>
+      prev.map((p) => {
+        if (p.propertyId !== propertyId) return p;
+        const exists = roomInput.roomId && p.rooms.some((r) => r.roomId === roomInput.roomId);
+        const nextRooms: RoomUnit[] = exists
+          ? p.rooms.map((r) =>
+              r.roomId === roomInput.roomId
+                ? {
+                    ...r,
+                    roomNumber: roomInput.roomNumber.trim(),
+                    roomType: roomInput.roomType,
+                    floorLabel: roomInput.floorLabel.trim() || 'Ground Floor',
+                    yearlyRentKobo: rentKobo,
+                    status: roomInput.status,
+                    updatedAt: now,
+                  }
+                : r
+            )
+          : [
+              ...p.rooms,
+              {
+                roomId: `room_${Date.now().toString().slice(-6)}`,
+                propertyId,
+                roomNumber: roomInput.roomNumber.trim(),
+                roomType: roomInput.roomType,
+                floorLabel: roomInput.floorLabel.trim() || 'Ground Floor',
+                yearlyRentKobo: rentKobo,
+                status: roomInput.status,
+                media: [],
+                amenities: p.amenities.slice(0, 3),
+                updatedAt: now,
+              },
+            ];
+        return syncPropertyRoomSummary(p, nextRooms);
+      })
+    );
+    appendAudit('ROOM_UNIT_UPDATED', 'room', propertyId, `Updated room ${roomInput.roomNumber} (${roomInput.status}).`);
+    showToast('success', `Room unit ${roomInput.roomNumber} saved.`);
+    return { ok: true };
+  };
+
+  const updateLodgeLocationPin = (propertyId: string, lat: number, lng: number) => {
+    setProperties((prev) =>
+      prev.map((p) =>
+        p.propertyId === propertyId
+          ? {
+              ...p,
+              coordinates: { lat, lng },
+              entranceVerified: true,
+              mapsVerificationStatus: 'Verified Pin',
+              lastVerifiedAt: new Date().toISOString(),
+            }
+          : p
+      )
+    );
+    appendAudit('LODGE_PIN_UPDATED', 'property', propertyId, `Updated GPS entrance pin (${lat.toFixed(5)}, ${lng.toFixed(5)}).`);
+    showToast('success', 'Lodge GPS entrance pin updated.');
   };
 
   const toggleLodgeAvailability = (propertyId: string, nextStatus?: LodgeStatus) => {
@@ -1698,7 +2545,11 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         const nextAvail = p.availabilityStatus === 'Available' ? 'Unavailable' : 'Available';
         return {
           ...p,
-          availabilityStatus: nextStatus ? (nextStatus === 'Taken' || nextStatus === 'Booked' ? 'Unavailable' : 'Available') : nextAvail,
+          availabilityStatus: nextStatus
+            ? nextStatus === 'Taken' || nextStatus === 'Booked'
+              ? 'Unavailable'
+              : 'Available'
+            : nextAvail,
           lodgeStatus: nextStatus || (nextAvail === 'Available' ? 'Approved' : 'Taken'),
           lastConfirmedAt: new Date().toISOString(),
         };
@@ -1716,27 +2567,21 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     if (!currentUser || (!isSugAdminRole(currentUser.role) && !isSuperAdminRole(currentUser.role))) {
       return { ok: false, error: 'Unauthorized.' };
     }
-
     if (decision === 'Rejected' && !options?.rejectionReason?.trim()) {
-      return { ok: false, error: 'A rejection reason is mandatory when rejecting a lodge.' };
+      return { ok: false, error: 'A rejection reason is mandatory.' };
     }
-
     if (decision === 'Removed') {
       if (!isSuperAdminRole(currentUser.role)) {
-        return { ok: false, error: 'Only Super Admin can permanently delete a lodge listing.' };
+        return { ok: false, error: 'Only Super Admin can delete a lodge listing.' };
       }
       setProperties((prev) => prev.filter((p) => p.propertyId !== propertyId));
-      appendAudit('PROPERTY_DELETED', 'property', propertyId, `Super Admin removed fraudulent/invalid listing ${propertyId}.`);
+      appendAudit('PROPERTY_DELETED', 'property', propertyId, `Super Admin removed lodge ${propertyId}.`);
       showToast('info', 'Lodge permanently removed by Super Admin.');
       return { ok: true };
     }
 
     const nextVerif =
-      decision === 'Approved'
-        ? 'SUG Verified'
-        : decision === 'Rejected'
-        ? 'Rejected'
-        : 'Suspended';
+      decision === 'Approved' ? 'SUG Verified' : decision === 'Rejected' ? 'Rejected' : 'Suspended';
     const nextLodgeStatus: LodgeStatus =
       decision === 'Approved' ? 'Approved' : decision === 'Rejected' ? 'Rejected' : 'Pending';
 
@@ -1750,6 +2595,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
               lodgeStatus: nextLodgeStatus,
               verificationStatus: nextVerif,
               landlordVerified: decision === 'Approved' ? true : p.landlordVerified,
+              mapsVerificationStatus: decision === 'Approved' ? 'Verified Pin' : p.mapsVerificationStatus,
               rejectionReason: decision === 'Rejected' ? options?.rejectionReason?.trim() : undefined,
               lastConfirmedAt: new Date().toISOString(),
             }
@@ -1769,41 +2615,18 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         { relatedPropertyId: propertyId, category: 'verification' }
       );
     }
-    appendAudit(
-      `PROPERTY_${decision.toUpperCase()}`,
-      'property',
-      propertyId,
-      `Set lodge ${propertyId} to ${decision}${options?.rejectionReason ? ` (${options.rejectionReason})` : ''}.`
-    );
+    appendAudit(`PROPERTY_${decision.toUpperCase()}`, 'property', propertyId, `Set lodge ${propertyId} to ${decision}.`);
     showToast('success', `Lodge marked as ${decision}.`);
     return { ok: true };
   };
 
-  const deleteLodgeAsSuperAdmin = (propertyId: string): { ok: boolean; error?: string } => {
-    return reviewLodgeAsSug(propertyId, 'Removed');
-  };
+  const deleteLodgeAsSuperAdmin = (propertyId: string) => reviewLodgeAsSug(propertyId, 'Removed');
 
-  // STRICT ROLE SEPARATION: Only Super Admin can approve/suspend/ban agents
-  const reviewAgentAsSuperAdmin = (
-    agentId: string,
-    status: AgentStatus
-  ): { ok: boolean; error?: string } => {
+  const reviewAgentAsSuperAdmin = (agentId: string, status: AgentStatus): { ok: boolean; error?: string } => {
     if (!currentUser || !isSuperAdminRole(currentUser.role)) {
-      return {
-        ok: false,
-        error: 'Access Denied: Only Super Admin can approve, suspend, or ban agents.',
-      };
+      return { ok: false, error: 'Only Super Admin can approve, suspend, or ban agents.' };
     }
-    const target = agents.find((a) => a.agentId === agentId);
     setAgents((prev) => prev.map((a) => (a.agentId === agentId ? { ...a, status } : a)));
-    if (target) {
-      pushNotification(
-        target.ownerUid,
-        'agent',
-        `Agent Account ${status}`,
-        `Super Admin updated your ABSU Lodge agent profile status to ${status}.`
-      );
-    }
     appendAudit('AGENT_STATUS_UPDATED', 'agent', agentId, `Super Admin changed agent ${agentId} to ${status}.`);
     showToast('success', `Agent status updated to ${status}.`);
     return { ok: true };
@@ -1828,7 +2651,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       createdAt: new Date().toISOString(),
     };
     setSugAdmins((prev) => [newSug, ...prev]);
-    appendAudit('SUG_ADMIN_CREATED', 'user', newSug.uid, `Super Admin created SUG Admin account for ${newSug.fullName}.`);
+    appendAudit('SUG_ADMIN_CREATED', 'user', newSug.uid, `Created SUG Admin account for ${newSug.fullName}.`);
     showToast('success', `Created SUG Admin account for ${newSug.fullName}.`);
     return { ok: true };
   };
@@ -1836,7 +2659,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
   const toggleSugAdminStatusAsSuperAdmin = (uid: string) => {
     if (!currentUser || !isSuperAdminRole(currentUser.role)) return;
     setSugAdmins((prev) => prev.map((s) => (s.uid === uid ? { ...s, active: !s.active } : s)));
-    appendAudit('SUG_ADMIN_STATUS_TOGGLED', 'user', uid, `Super Admin toggled active access for SUG Admin ${uid}.`);
+    appendAudit('SUG_ADMIN_STATUS_TOGGLED', 'user', uid, `Toggled active access for SUG Admin ${uid}.`);
     showToast('info', 'SUG Admin access updated.');
   };
 
@@ -1860,10 +2683,13 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     comment: string;
   }): { ok: boolean; error?: string } => {
     if (!currentUser || currentUser.role !== 'student') {
-      return { ok: false, error: 'Only students with completed bookings can post verified reviews.' };
+      return { ok: false, error: 'Only students with confirmed bookings can post verified reviews.' };
     }
     const eligible = bookings.find(
-      (b) => b.propertyId === input.propertyId && b.studentUid === currentUser.uid && b.status === 'Settled'
+      (b) =>
+        b.propertyId === input.propertyId &&
+        b.studentUid === currentUser.uid &&
+        (b.status === 'Settled' || b.status === 'Confirmed')
     );
     if (!eligible) {
       return {
@@ -1902,25 +2728,20 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       'demo_tech_manager',
       'super_admin',
       `Security Report — ${input.targetName}`,
-      `${input.targetName} reported by student: ${input.reason}`
+      `${input.targetName} reported: ${input.reason}`
     );
-    appendAudit(
-      'SUSPICIOUS_ACTIVITY_REPORTED',
-      input.targetType,
-      input.targetId,
-      `Reported ${input.targetName}: ${input.reason}`
-    );
+    appendAudit('SUSPICIOUS_ACTIVITY_REPORTED', input.targetType, input.targetId, `Reported ${input.targetName}: ${input.reason}`);
     showToast('info', 'Report sent to SUG Admin & Super Admin.');
   };
 
   const simulateWebhookCheck = (duplicate: boolean) => {
-    const sampleRef = bookings[0]?.bookingReference || 'ABSU-LS-20261119-0001';
-    const webhookId = duplicate ? 'wh_test_20261119_001' : `wh_test_${Date.now()}`;
+    const sampleRef = bookings[0]?.bookingReference || 'ABSU-LS-20261129-0001';
+    const webhookId = duplicate ? 'wh_test_20261129_001' : `wh_test_${Date.now()}`;
     const result = processIdempotentWebhook(paymentEvents, {
       webhookId,
       bookingReference: sampleRef,
       eventType: 'charge.success',
-      amountKobo: 2300000,
+      amountKobo: 1800000,
       signatureHeader: 'test_sig',
       expectedSignature: 'test_sig',
     });
@@ -1929,31 +2750,24 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       duplicate ? 'WEBHOOK_DUPLICATE_BLOCKED' : 'WEBHOOK_PROCESSED',
       'payment',
       sampleRef,
-      duplicate
-        ? `Idempotency guard ignored duplicate webhook ${webhookId}.`
-        : `Verified webhook ${webhookId} processed.`
+      duplicate ? `Ignored duplicate webhook ${webhookId}.` : `Processed signed webhook ${webhookId}.`
     );
-    showToast(
-      'info',
-      duplicate
-        ? 'Duplicate webhook safely ignored (idempotent guard active).'
-        : 'Signed test webhook processed cleanly.'
-    );
+    showToast('info', duplicate ? 'Duplicate webhook ignored.' : 'Signed webhook processed.');
   };
 
   const createBackupSnapshot = () => {
     const snap: BackupSnapshot = {
       backupId: `bkp_${Date.now().toString().slice(-6)}`,
       label: `Manual Snapshot — ${new Date().toISOString().slice(0, 16).replace('T', ' ')}`,
-      tablesCount: 21,
-      recordsCount: agents.length + properties.length + bookings.length + disputes.length + auditLogs.length + 380,
-      sizeKb: 1890,
+      tablesCount: 28,
+      recordsCount: agents.length + properties.length + bookings.length + landlords.length + 510,
+      sizeKb: 2210,
       status: 'Verified',
       createdAt: new Date().toISOString(),
     };
     setBackups((prev) => [snap, ...prev]);
-    appendAudit('BACKUP_CREATED', 'system', snap.backupId, `Created verified backup snapshot ${snap.backupId}.`);
-    showToast('success', 'Database backup snapshot created and verified.');
+    appendAudit('BACKUP_CREATED', 'system', snap.backupId, `Created backup snapshot ${snap.backupId}.`);
+    showToast('success', 'Database backup snapshot created.');
   };
 
   const publishAnnouncement = (title: string, body: string) => {
@@ -1973,7 +2787,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     if (currentUser?.uid === uid) {
       setCurrentUser((prev) => (prev ? { ...prev, role } : prev));
     }
-    appendAudit('ROLE_ASSIGNMENT_UPDATED', 'user', uid, `Super Admin verified role assignment for ${uid} (${role}).`);
+    appendAudit('ROLE_ASSIGNMENT_UPDATED', 'user', uid, `Updated role for ${uid} (${role}).`);
     showToast('info', `Role audit verified for ${uid}.`);
   };
 
@@ -1989,7 +2803,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         isLoadingData,
         dataError,
         retryDataSync,
-        firebaseConnected,
+        firebaseConnected: false,
         supabaseConfigured,
         supabaseConnected,
         realtimeConnected,
@@ -1997,6 +2811,9 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         setAuthModalOpen,
         checkoutProperty,
         setCheckoutProperty,
+        checkoutRoom,
+        setCheckoutRoom,
+        activeReservation,
         signInWithGoogle,
         signInWithSupabaseEmail,
         signInStudentWithPhonePassword,
@@ -2008,6 +2825,12 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         updatePlatformSettings,
         agents,
         sugAdmins,
+        landlords,
+        bankChangeRequests,
+        beneficiaryAccounts,
+        commissionAllocations,
+        confirmationTokens,
+        reservations,
         properties,
         bookings,
         disputes,
@@ -2015,6 +2838,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         refunds,
         paymentEvents,
         notifications,
+        notificationLogs,
         reviews,
         auditLogs,
         backups,
@@ -2022,7 +2846,12 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         appErrorLogs,
         toast,
         showToast,
+        reserveRoomForStudent,
+        releaseRoomReservation,
         initializeAndVerifyBooking,
+        submitDirectRentPaymentReport,
+        confirmLandlordPaymentByToken,
+        adminVerifyDirectRentPayment,
         submitInspectionContactInfo,
         confirmLodgeAndReleaseFunds,
         submitRefundDispute,
@@ -2030,7 +2859,13 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         processApprovedRefund,
         triggerProcessSplitsAsSuperAdmin,
         retrySettlementTransferAsSuperAdmin,
+        createLandlordRecord,
+        submitLandlordBankChangeRequest,
+        reviewBankChangeRequestAsAdmin,
+        retryNotificationLogAsAdmin,
         submitNewLodge,
+        addOrUpdateRoomUnit,
+        updateLodgeLocationPin,
         toggleLodgeAvailability,
         reviewLodgeAsSug,
         deleteLodgeAsSuperAdmin,

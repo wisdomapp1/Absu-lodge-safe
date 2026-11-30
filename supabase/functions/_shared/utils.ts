@@ -3,10 +3,12 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.49.1';
 export const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type, x-paystack-signature',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
 };
 
-export const INSPECTION_FEE_KOBO = 300000; // Fixed ₦3,000
+export const DEFAULT_AGENT_COMMISSION_PCT = 10;
+export const DEFAULT_INSPECTION_FEE_KOBO = 0; // Configurable by Super Admin; platform infra fee is ₦3,000
+export const DEFAULT_INFRASTRUCTURE_FEE_KOBO = 300000; // ₦3,000 = 300,000 kobo (100% Platform Infrastructure)
 
 export function getServiceClient() {
   const url = Deno.env.get('SUPABASE_URL') || 'https://jjidjcnyknoavmefrrpi.supabase.co';
@@ -46,21 +48,49 @@ export async function getServerRole(supabase: ReturnType<typeof getServiceClient
   return role;
 }
 
-export function computeSplitAmounts(agentFeeKobo: number) {
-  const agentShareKobo = Math.round((agentFeeKobo * 40) / 100);
-  const sugShareKobo = Math.round((agentFeeKobo * 35) / 100);
-  const platformAgentShareKobo = agentFeeKobo - agentShareKobo - sugShareKobo;
-  const platformTotalKobo = platformAgentShareKobo + INSPECTION_FEE_KOBO;
+export function computeDirectPlatformCharges(
+  yearlyRentKobo: number,
+  options?: {
+    commissionPct?: number;
+    inspectionFeeKobo?: number;
+    infrastructureFeeKobo?: number;
+    agentSharePct?: number;
+    sugSharePct?: number;
+    techSharePct?: number;
+  }
+) {
+  const commissionPct = options?.commissionPct ?? DEFAULT_AGENT_COMMISSION_PCT;
+  const inspectionFeeKobo = options?.inspectionFeeKobo ?? DEFAULT_INSPECTION_FEE_KOBO;
+  const infrastructureFeeKobo = options?.infrastructureFeeKobo ?? DEFAULT_INFRASTRUCTURE_FEE_KOBO;
+  const agentSharePct = options?.agentSharePct ?? 40;
+  const sugSharePct = options?.sugSharePct ?? 35;
+
+  const agentCommissionKobo = Math.round((yearlyRentKobo * commissionPct) / 100);
+  const totalPlatformChargesKobo = agentCommissionKobo + inspectionFeeKobo + infrastructureFeeKobo;
+
+  const agentShareKobo = Math.round((agentCommissionKobo * agentSharePct) / 100);
+  const sugShareKobo = Math.round((agentCommissionKobo * sugSharePct) / 100);
+  const techTeamShareKobo = agentCommissionKobo - agentShareKobo - sugShareKobo;
+
   return {
-    agentFeeKobo,
-    inspectionFeeKobo: INSPECTION_FEE_KOBO,
-    totalBookingFeeKobo: agentFeeKobo + INSPECTION_FEE_KOBO,
+    yearlyRentKobo,
+    agentCommissionKobo,
+    inspectionFeeKobo,
+    infrastructureFeeKobo,
+    totalBookingFeeKobo: totalPlatformChargesKobo,
     agentShareKobo,
     sugShareKobo,
-    platformAgentShareKobo,
-    platformInspectionFeeKobo: INSPECTION_FEE_KOBO,
-    platformTotalKobo,
+    techTeamShareKobo,
+    platformTotalKobo: techTeamShareKobo + infrastructureFeeKobo,
   };
+}
+
+export async function sha256Hex(input: string): Promise<string> {
+  const data = new TextEncoder().encode(input);
+  const digest = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
 }
 
 export async function verifyPaystackHmac(rawBody: string, signature: string | null): Promise<boolean> {

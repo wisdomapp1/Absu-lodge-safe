@@ -2,15 +2,20 @@ import React, { useMemo, useState } from 'react';
 import {
   Activity,
   Building2,
+  CheckCircle2,
   Database,
   Download,
+  ExternalLink,
   HardDrive,
   KeyRound,
+  Landmark,
   Lock,
   LogOut,
+  MessageSquare,
   RefreshCw,
   RotateCcw,
   Server,
+  Settings,
   ShieldCheck,
   Trash2,
   UserPlus,
@@ -27,6 +32,8 @@ import { isSuperAdminRole } from '../domain/types';
 
 type SuperTab =
   | 'overview'
+  | 'landlords_gov'
+  | 'settings'
   | 'agents'
   | 'sug_admins'
   | 'lodges'
@@ -42,6 +49,10 @@ export function TechAdminDashboard() {
     realtimeConnected,
     agents,
     sugAdmins,
+    bankChangeRequests,
+    beneficiaryAccounts,
+    commissionAllocations,
+    notificationLogs,
     properties,
     bookings,
     disputes,
@@ -53,6 +64,10 @@ export function TechAdminDashboard() {
     appErrorLogs,
     settings,
     setActivePage,
+    updatePlatformSettings,
+    reviewBankChangeRequestAsAdmin,
+    adminVerifyDirectRentPayment,
+    retryNotificationLogAsAdmin,
     reviewAgentAsSuperAdmin,
     createSugAdminAsSuperAdmin,
     toggleSugAdminStatusAsSuperAdmin,
@@ -72,6 +87,15 @@ export function TechAdminDashboard() {
   const [newSugPhone, setNewSugPhone] = useState('');
   const [newSugOffice, setNewSugOffice] = useState('SUG Accommodation Admin');
 
+  // Platform Settings Form State
+  const [commPct, setCommPct] = useState(String(settings.agentCommissionPct));
+  const [infraFeeNaira, setInfraFeeNaira] = useState(String(Math.round(settings.infrastructureFeeKobo / 100)));
+  const [inspFeeNaira, setInspFeeNaira] = useState(String(Math.round(settings.inspectionFeeKobo / 100)));
+  const [lockMins, setLockMins] = useState(String(settings.reservationWindowMinutes));
+  const [gateLat, setGateLat] = useState(String(settings.absuMainGateLat));
+  const [gateLng, setGateLng] = useState(String(settings.absuMainGateLng));
+  const [gateLabel, setGateLabel] = useState(settings.absuMainGateLabel);
+
   if (!currentUser || !isSuperAdminRole(currentUser.role)) {
     return (
       <div className="max-w-3xl mx-auto px-4 py-16 text-center space-y-4">
@@ -79,7 +103,7 @@ export function TechAdminDashboard() {
           Super Admin Control Centre Restricted
         </h1>
         <p className="text-sm text-slate-600">
-          Sign in as the Platform Super Admin to manage agents, SUG Admins, 48-hour Paystack splits, Inspection Fee earnings, and system diagnostics.
+          Sign in as the Platform Super Admin to manage commission rules, landlord bank change approvals, direct rent verification, 40/35/25 + Infra splits, and system diagnostics.
         </p>
         <button
           type="button"
@@ -93,6 +117,22 @@ export function TechAdminDashboard() {
   }
 
   const summary = useMemo(() => summarizeFinancialLedger(bookings), [bookings]);
+
+  const handleSaveSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = await updatePlatformSettings({
+      agentCommissionPct: Number(commPct),
+      infrastructureFeeKobo: Math.round(Number(infraFeeNaira) * 100),
+      inspectionFeeKobo: Math.round(Number(inspFeeNaira) * 100),
+      reservationWindowMinutes: Number(lockMins),
+      absuMainGateLat: Number(gateLat),
+      absuMainGateLng: Number(gateLng),
+      absuMainGateLabel: gateLabel.trim() || settings.absuMainGateLabel,
+    });
+    if (!res.ok) {
+      showToast('error', res.error || 'Could not update platform settings.');
+    }
+  };
 
   const handleCreateSugAdmin = (e: React.FormEvent) => {
     e.preventDefault();
@@ -112,6 +152,11 @@ export function TechAdminDashboard() {
     }
   };
 
+  const openConfirmLink = (token: string) => {
+    window.history.pushState({}, '', `/?confirmToken=${encodeURIComponent(token)}`);
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  };
+
   const downloadLedgerCsv = () => {
     const csv = generateFinancialCsv(bookings);
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
@@ -123,14 +168,25 @@ export function TechAdminDashboard() {
     URL.revokeObjectURL(url);
   };
 
+  const pendingBankChangesCount = bankChangeRequests.filter((r) => r.status === 'pending').length;
+
   const tabs: { id: SuperTab; label: string; icon: React.ReactNode }[] = [
-    { id: 'overview', label: 'Overview & Revenue', icon: <Activity className="w-4 h-4" /> },
+    { id: 'overview', label: 'Overview & Ledger', icon: <Activity className="w-4 h-4" /> },
+    {
+      id: 'landlords_gov',
+      label:
+        pendingBankChangesCount > 0
+          ? `Rent & Bank Changes (${pendingBankChangesCount})`
+          : 'Rent & Bank Changes',
+      icon: <Landmark className="w-4 h-4" />,
+    },
+    { id: 'settings', label: 'Platform Settings', icon: <Settings className="w-4 h-4" /> },
     { id: 'agents', label: 'Agents KYC', icon: <Users className="w-4 h-4" /> },
     { id: 'sug_admins', label: 'SUG Admins', icon: <ShieldCheck className="w-4 h-4" /> },
     { id: 'lodges', label: 'Lodges Audit', icon: <Building2 className="w-4 h-4" /> },
-    { id: 'splits', label: '48h Splits & Transfers', icon: <RefreshCw className="w-4 h-4" /> },
-    { id: 'refunds', label: 'Paystack Refunds', icon: <RotateCcw className="w-4 h-4" /> },
-    { id: 'diagnostics', label: 'Webhooks, Backups & Logs', icon: <Server className="w-4 h-4" /> },
+    { id: 'splits', label: '48h Splits', icon: <RefreshCw className="w-4 h-4" /> },
+    { id: 'refunds', label: 'Refunds', icon: <RotateCcw className="w-4 h-4" /> },
+    { id: 'diagnostics', label: 'Webhooks, Notifs & Logs', icon: <Server className="w-4 h-4" /> },
   ];
 
   return (
@@ -147,7 +203,7 @@ export function TechAdminDashboard() {
                 ABSU Lodge Super Admin &amp; Treasury Console
               </h1>
               <p className="text-xs text-slate-300 mt-1">
-                Full operational control: Agent approvals, SUG Admin accounts, 48-hour Paystack split payouts (40/35/25 + 100% Inspection Fee), refunds, and system diagnostics.
+                Full governance: 40/35/25 Commission + 100% Platform Infrastructure Fee accounting, Landlord Bank Change approvals, Direct Rent verification fallback, pricing configuration, and diagnostics.
               </p>
             </div>
             <button
@@ -159,13 +215,13 @@ export function TechAdminDashboard() {
               <span>Log Out</span>
             </button>
           </div>
-          <div className="flex items-center gap-2 overflow-x-auto border-t border-slate-800 pt-4">
+          <div className="flex flex-wrap items-center gap-2 border-t border-slate-800 pt-4">
             {tabs.map((t) => (
               <button
                 key={t.id}
                 type="button"
                 onClick={() => setTab(t.id)}
-                className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl whitespace-nowrap shrink-0 ${
+                className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-xl whitespace-nowrap ${
                   tab === t.id
                     ? 'bg-[#16A34A] text-white'
                     : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
@@ -178,46 +234,48 @@ export function TechAdminDashboard() {
           </div>
         </div>
 
-        {/* OVERVIEW & REVENUE BREAKDOWN */}
+        {/* OVERVIEW & SEPARATED REVENUE LEDGER */}
         {tab === 'overview' && (
           <div className="space-y-6">
             <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
               <div className="bg-white border border-slate-200 rounded-2xl p-5">
-                <p className="text-xs text-slate-500">Gross Booking Volume (Excl. Refunds)</p>
+                <p className="text-xs text-slate-500">Gross Platform Charges (Excl. Refunds)</p>
                 <p className="text-2xl font-mono font-bold text-[#111827] tabular-nums mt-1">
                   {formatNairaFromKobo(summary.totalGrossBookingVolumeKobo)}
                 </p>
               </div>
               <div className="bg-white border border-amber-200 bg-amber-50/40 rounded-2xl p-5">
-                <p className="text-xs font-semibold text-amber-900">Held in 48-Hour Window</p>
+                <p className="text-xs font-semibold text-amber-900">
+                  Direct Landlord Rent Volume (Off-Platform)
+                </p>
                 <p className="text-2xl font-mono font-bold text-amber-800 tabular-nums mt-1">
-                  {formatNairaFromKobo(summary.pendingHoldVolumeKobo)}
+                  {formatNairaFromKobo(summary.totalAnnualRentDirectKobo)}
                 </p>
               </div>
               <div className="bg-white border border-slate-200 rounded-2xl p-5">
-                <p className="text-xs text-slate-500">Agent Share Total (40%)</p>
+                <p className="text-xs text-slate-500">Verified Agent Share (40% of {settings.agentCommissionPct}%)</p>
                 <p className="text-2xl font-mono font-bold text-[#111827] tabular-nums mt-1">
                   {formatNairaFromKobo(summary.totalAgentEarningsKobo)}
                 </p>
               </div>
               <div className="bg-white border border-slate-200 rounded-2xl p-5">
-                <p className="text-xs text-slate-500">SUG Revenue Total (35%)</p>
+                <p className="text-xs text-slate-500">ABSU SUG Share (35% of {settings.agentCommissionPct}%)</p>
                 <p className="text-2xl font-mono font-bold text-[#15803D] tabular-nums mt-1">
                   {formatNairaFromKobo(summary.totalSugAllocationKobo)}
                 </p>
               </div>
               <div className="bg-white border border-slate-200 rounded-2xl p-5">
-                <p className="text-xs text-slate-500">Platform Agent Fee Share (25%)</p>
+                <p className="text-xs text-slate-500">Technical Team Share (25% of {settings.agentCommissionPct}%)</p>
                 <p className="text-2xl font-mono font-bold text-[#111827] tabular-nums mt-1">
                   {formatNairaFromKobo(summary.totalPlatformAgentShareKobo)}
                 </p>
               </div>
               <div className="bg-white border-2 border-[#16A34A] bg-green-50/50 rounded-2xl p-5">
                 <p className="text-xs font-bold text-[#15803D]">
-                  Backend Inspection Fee Revenue (₦3,000 × 100% Platform)
+                  Platform Infrastructure Fee ({formatNairaFromKobo(settings.infrastructureFeeKobo)} × 100%)
                 </p>
                 <p className="text-2xl font-mono font-bold text-[#16A34A] tabular-nums mt-1">
-                  {formatNairaFromKobo(summary.totalInspectionFeeKobo)}
+                  {formatNairaFromKobo(summary.totalInfrastructureFeeKobo)}
                 </p>
               </div>
             </div>
@@ -225,14 +283,15 @@ export function TechAdminDashboard() {
             <div className="bg-white border border-slate-200 rounded-2xl p-6 flex flex-wrap items-center justify-between gap-4">
               <div>
                 <h2 className="text-base font-display font-bold text-[#111827]">
-                  Platform Treasury Snapshot
+                  Separated Treasury &amp; Beneficiary Accounts
                 </h2>
                 <p className="text-xs text-slate-600 mt-0.5">
-                  Combined Platform Earnings (25% Agent Share + 100% Inspection Fee):{' '}
+                  Platform Total (25% Tech Team + 100% Infrastructure):{' '}
                   <strong className="font-mono text-[#16A34A]">
                     {formatNairaFromKobo(summary.totalPlatformTotalKobo)}
                   </strong>{' '}
-                  · Refunded Total (Zeroed from Splits):{' '}
+                  · Held in 48h Window:{' '}
+                  <strong className="font-mono">{formatNairaFromKobo(summary.pendingHoldVolumeKobo)}</strong> · Refunded:{' '}
                   <strong className="font-mono text-rose-700">
                     {formatNairaFromKobo(summary.totalRefundedKobo)}
                   </strong>
@@ -247,7 +306,342 @@ export function TechAdminDashboard() {
                 <span>Export Complete Ledger CSV</span>
               </button>
             </div>
+
+            <div className="grid lg:grid-cols-2 gap-6">
+              <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-3">
+                <h3 className="text-base font-display font-bold text-[#111827]">
+                  Configured Beneficiary Payout Accounts
+                </h3>
+                <div className="space-y-2 text-xs">
+                  {beneficiaryAccounts.map((acc) => (
+                    <div
+                      key={acc.id}
+                      className="border border-slate-200 rounded-xl p-3 flex items-center justify-between gap-2"
+                    >
+                      <div>
+                        <p className="font-bold text-[#111827]">{acc.accountLabel}</p>
+                        <p className="text-slate-600">
+                          {acc.bankName} · <span className="font-mono">{acc.accountNumber}</span> ({acc.accountName})
+                        </p>
+                      </div>
+                      <span className="text-[#15803D] font-bold uppercase">{acc.beneficiaryType}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-3">
+                <h3 className="text-base font-display font-bold text-[#111827]">
+                  Commission &amp; Infrastructure Allocation Ledger ({commissionAllocations.length})
+                </h3>
+                <div className="overflow-x-auto max-h-64 overflow-y-auto">
+                  <table className="w-full text-left text-xs font-mono">
+                    <thead>
+                      <tr className="border-b border-slate-200 text-slate-500">
+                        <th className="py-1.5 pr-2">Ref</th>
+                        <th className="py-1.5 pr-2">Beneficiary</th>
+                        <th className="py-1.5 pr-2 text-right">Share</th>
+                        <th className="py-1.5 text-right">Amount</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {commissionAllocations.slice(0, 12).map((a) => (
+                        <tr key={a.allocationId}>
+                          <td className="py-1.5 pr-2">{a.bookingReference}</td>
+                          <td className="py-1.5 pr-2 font-sans">{a.beneficiaryName}</td>
+                          <td className="py-1.5 pr-2 text-right">{a.percentageApplied}%</td>
+                          <td className="py-1.5 text-right font-bold text-[#15803D]">
+                            {formatNairaFromKobo(a.amountKobo)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
           </div>
+        )}
+
+        {/* DIRECT RENT VERIFICATION & LANDLORD BANK CHANGE APPROVALS */}
+        {tab === 'landlords_gov' && (
+          <div className="space-y-6">
+            <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+              <div>
+                <h2 className="text-lg font-display font-bold text-[#111827]">
+                  Landlord Bank Change Approval Queue
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Locked landlord bank accounts cannot be overwritten directly by agents. Approve or reject verified bank change requests here.
+                </p>
+              </div>
+              {bankChangeRequests.length === 0 ? (
+                <p className="text-sm text-slate-500">No bank change requests queued.</p>
+              ) : (
+                <div className="space-y-3">
+                  {bankChangeRequests.map((req) => (
+                    <div
+                      key={req.requestId}
+                      className="border border-slate-200 rounded-2xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 text-xs"
+                    >
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-bold text-[#111827]">{req.landlordName}</span>
+                          <span className="font-mono text-slate-500">({req.requestId})</span>
+                          <span
+                            className={`font-bold uppercase ${
+                              req.status === 'approved'
+                                ? 'text-[#15803D]'
+                                : req.status === 'rejected'
+                                ? 'text-rose-700'
+                                : 'text-amber-700'
+                            }`}
+                          >
+                            {req.status}
+                          </span>
+                        </div>
+                        <p className="text-slate-600">
+                          Requested by Agent: <strong>{req.requestedByAgentName}</strong> · Reason: &quot;{req.reason}&quot;
+                        </p>
+                        <p className="font-mono text-slate-700">
+                          Old: {req.oldBank.bankName} ({req.oldBank.accountNumber}) → New:{' '}
+                          <strong className="text-[#15803D]">
+                            {req.newBank.bankName} ({req.newBank.accountNumber} · {req.newBank.accountName})
+                          </strong>
+                        </p>
+                      </div>
+
+                      {req.status === 'pending' && (
+                        <div className="flex gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => reviewBankChangeRequestAsAdmin(req.requestId, 'approved')}
+                            className="px-4 py-2 bg-[#16A34A] hover:bg-[#15803D] text-white font-bold rounded-xl"
+                          >
+                            Approve Change
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => reviewBankChangeRequestAsAdmin(req.requestId, 'rejected')}
+                            className="px-4 py-2 bg-rose-50 text-rose-800 border border-rose-200 font-bold rounded-xl"
+                          >
+                            Reject
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+              <div>
+                <h2 className="text-lg font-display font-bold text-[#111827]">
+                  Direct Rent Transfer Verification Fallback Queue
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Review student direct rent transfer references, inspect single-use landlord links, or mark confirmed/disputed if the landlord cannot tap their link.
+                </p>
+              </div>
+              <div className="space-y-3">
+                {bookings
+                  .filter((b) => b.landlordPaymentReport || b.status === 'Rent Payment Verification')
+                  .map((bk) => (
+                    <div
+                      key={bk.bookingId}
+                      className="border border-slate-200 rounded-2xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 text-xs"
+                    >
+                      <div className="space-y-1">
+                        <p className="font-mono font-bold text-[#111827]">
+                          {bk.bookingReference} · {bk.propertyTitle} ({bk.roomNumber || 'Unit'})
+                        </p>
+                        <p className="text-slate-600">
+                          Student: <strong>{bk.studentName}</strong> · Expected Rent:{' '}
+                          <strong className="font-mono">{formatNairaFromKobo(bk.breakdown.yearlyRentKobo)}</strong> · Submitted:{' '}
+                          <strong className="font-mono text-[#15803D]">
+                            {bk.landlordPaymentReport
+                              ? `${formatNairaFromKobo(bk.landlordPaymentReport.amountTransferredKobo)} (${bk.landlordPaymentReport.transferReference})`
+                              : 'Pending'}
+                          </strong>
+                        </p>
+                        <p className="text-slate-500">
+                          Booking Status: <strong>{bk.status}</strong> · Verification:{' '}
+                          <strong className="uppercase">
+                            {bk.landlordPaymentReport?.verificationStatus || 'N/A'}
+                          </strong>
+                        </p>
+                      </div>
+
+                      <div className="flex flex-wrap gap-2 shrink-0">
+                        {bk.confirmationToken && (
+                          <button
+                            type="button"
+                            onClick={() => openConfirmLink(bk.confirmationToken!)}
+                            className="inline-flex items-center gap-1 px-3 py-2 border border-slate-300 rounded-xl font-semibold text-[#111827] hover:bg-slate-50"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            <span>Open Link</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            adminVerifyDirectRentPayment(
+                              bk.bookingReference,
+                              'confirmed',
+                              'Verified via Admin Fallback'
+                            )
+                          }
+                          className="inline-flex items-center gap-1 px-3.5 py-2 bg-[#16A34A] hover:bg-[#15803D] text-white font-bold rounded-xl"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>Admin Confirm</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            adminVerifyDirectRentPayment(
+                              bk.bookingReference,
+                              'disputed',
+                              'Flagged by Admin for transfer mismatch'
+                            )
+                          }
+                          className="px-3.5 py-2 bg-rose-50 text-rose-800 border border-rose-200 font-bold rounded-xl"
+                        >
+                          Flag Dispute
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* PLATFORM SETTINGS (FEES, COMMISSION, LOCK WINDOW, ABSU GATE) */}
+        {tab === 'settings' && (
+          <form
+            onSubmit={handleSaveSettings}
+            className="bg-white border border-slate-200 rounded-2xl p-6 space-y-5 max-w-3xl"
+          >
+            <div>
+              <h2 className="text-lg font-display font-bold text-[#111827]">
+                Platform Commission, Fee &amp; Campus Map Settings
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Adjust global platform fees, 30-minute reservation lock window, and ABSU Main Gate directions origin. Commission split remains fixed at 40% Agent / 35% SUG / 25% Technical Team.
+              </p>
+            </div>
+
+            <div className="grid sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Agent Commission (% of Annual Rent)
+                </label>
+                <input
+                  type="number"
+                  step="0.5"
+                  min={0}
+                  max={25}
+                  required
+                  value={commPct}
+                  onChange={(e) => setCommPct(e.target.value)}
+                  className="w-full px-3 py-2.5 text-sm font-mono border border-slate-200 rounded-xl"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Platform Infrastructure Fee (₦ — 100% Platform)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  required
+                  value={infraFeeNaira}
+                  onChange={(e) => setInfraFeeNaira(e.target.value)}
+                  className="w-full px-3 py-2.5 text-sm font-mono border border-slate-200 rounded-xl"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Optional Inspection Fee (₦ — Default ₦0)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  required
+                  value={inspFeeNaira}
+                  onChange={(e) => setInspFeeNaira(e.target.value)}
+                  className="w-full px-3 py-2.5 text-sm font-mono border border-slate-200 rounded-xl"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Room Reservation Lock Window (Minutes)
+                </label>
+                <input
+                  type="number"
+                  min={5}
+                  max={120}
+                  required
+                  value={lockMins}
+                  onChange={(e) => setLockMins(e.target.value)}
+                  className="w-full px-3 py-2.5 text-sm font-mono border border-slate-200 rounded-xl"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  ABSU Main Gate Latitude
+                </label>
+                <input
+                  type="number"
+                  step="0.0001"
+                  required
+                  value={gateLat}
+                  onChange={(e) => setGateLat(e.target.value)}
+                  className="w-full px-3 py-2.5 text-sm font-mono border border-slate-200 rounded-xl"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  ABSU Main Gate Longitude
+                </label>
+                <input
+                  type="number"
+                  step="0.0001"
+                  required
+                  value={gateLng}
+                  onChange={(e) => setGateLng(e.target.value)}
+                  className="w-full px-3 py-2.5 text-sm font-mono border border-slate-200 rounded-xl"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Campus Origin Landmark Label
+                </label>
+                <input
+                  required
+                  value={gateLabel}
+                  onChange={(e) => setGateLabel(e.target.value)}
+                  className="w-full px-3 py-2.5 text-sm border border-slate-200 rounded-xl"
+                />
+              </div>
+            </div>
+
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 text-xs text-slate-700">
+              Active Split Validation: <strong>{settings.agentSharePct}%</strong> Agent /{' '}
+              <strong>{settings.sugSharePct}%</strong> SUG /{' '}
+              <strong>{settings.platformSharePct}%</strong> Technical Team (= 100%)
+            </div>
+
+            <button
+              type="submit"
+              className="min-h-[48px] px-6 py-3 bg-[#16A34A] hover:bg-[#15803D] text-white text-xs font-bold rounded-xl"
+            >
+              Save Platform Pricing &amp; Map Settings
+            </button>
+          </form>
         )}
 
         {/* AGENTS KYC MANAGEMENT */}
@@ -427,7 +821,7 @@ export function TechAdminDashboard() {
                   <div>
                     <p className="text-sm font-bold text-[#111827]">{p.title}</p>
                     <p className="text-slate-600">
-                      Status: <strong>{p.lodgeStatus}</strong> · Agent: {p.agentName} · Landlord: {p.landlordName} ({p.landlordPhone}) · Caretaker: {p.caretakerName} ({p.caretakerPhone})
+                      Status: <strong>{p.lodgeStatus}</strong> · Agent: {p.agentName} · Landlord: {p.landlordName} ({p.landlordPhone}) · Rooms: {p.rooms?.length || p.availableRooms}
                     </p>
                   </div>
                   <button
@@ -453,7 +847,7 @@ export function TechAdminDashboard() {
                   48-Hour Payment Hold &amp; Paystack Split Transfers
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Splits execute automatically at split_at = paid_at + 48 hours unless locked under refund_pending. Max 3 retries on failed transfers.
+                  Splits execute at split_at = paid_at + 48 hours unless locked under refund_pending (40% Agent / 35% SUG / 25% Tech Team + 100% Infra Fee).
                 </p>
               </div>
               <button
@@ -517,7 +911,7 @@ export function TechAdminDashboard() {
                 Paystack Refund Execution &amp; Retry Console (Super Admin Only)
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Refunded transactions automatically yield ₦0 to Agent, SUG, and Platform.
+                Refunded transactions automatically yield ₦0 across Agent, SUG, Tech Team, and Infrastructure allocations.
               </p>
             </div>
             {refunds.length === 0 ? (
@@ -570,7 +964,7 @@ export function TechAdminDashboard() {
           </div>
         )}
 
-        {/* SYSTEM DIAGNOSTICS, WEBHOOKS, BACKUPS & AUDIT LOGS */}
+        {/* SYSTEM DIAGNOSTICS, WEBHOOKS, NOTIF DELIVERY LOGS, BACKUPS & AUDIT LOGS */}
         {tab === 'diagnostics' && (
           <div className="space-y-6">
             <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -601,6 +995,52 @@ export function TechAdminDashboard() {
                 <p className="text-lg font-mono font-bold text-[#16A34A] mt-1">
                   {backups.length}
                 </p>
+              </div>
+            </div>
+
+            {/* Notification Delivery Logs (WhatsApp / SMS / Email) */}
+            <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+              <h2 className="text-base font-display font-bold text-[#111827] flex items-center gap-2">
+                <MessageSquare className="w-4 h-4 text-[#16A34A]" />
+                <span>WhatsApp / SMS Notification Delivery Logs</span>
+              </h2>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs font-mono">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500">
+                      <th className="py-2 pr-3">Recipient</th>
+                      <th className="py-2 pr-3">Channel</th>
+                      <th className="py-2 pr-3">Template</th>
+                      <th className="py-2 pr-3">Status</th>
+                      <th className="py-2 pr-3">Info</th>
+                      <th className="py-2 text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {notificationLogs.map((log) => (
+                      <tr key={log.logId}>
+                        <td className="py-2 pr-3 font-sans">
+                          {log.recipientName} ({log.recipientPhone})
+                        </td>
+                        <td className="py-2 pr-3 uppercase">{log.channel}</td>
+                        <td className="py-2 pr-3">{log.templateName}</td>
+                        <td className="py-2 pr-3 uppercase font-bold">{log.status}</td>
+                        <td className="py-2 pr-3 font-sans text-slate-500">
+                          {log.lastError || `Retries: ${log.retryCount}`}
+                        </td>
+                        <td className="py-2 text-right">
+                          <button
+                            type="button"
+                            onClick={() => retryNotificationLogAsAdmin(log.logId)}
+                            className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-[#111827] rounded-lg font-sans font-semibold"
+                          >
+                            Retry
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             </div>
 
