@@ -21,7 +21,7 @@ export const POLICY_DOCUMENTS: PolicyDocument[] = [
       'ABSU Lodge operates exclusively as an SUG-supervised direct student accommodation marketplace for Abia State University, Uturu.',
       'Physical inspection is OPTIONAL—students may book, reserve specific rooms, pay platform charges, and pay rent directly to verified landlords remotely from their phones.',
       'Annual rent is NEVER collected by ABSU Lodge or any agent. Verified Landlord Bank Details unlock immediately after Platform Charges are paid online.',
-      'Platform Charges payable online consist strictly of the 10% Agent Commission + Admin-configured Infrastructure Fee (default ₦3,000) + optional Inspection Fee.',
+      'Platform Charges payable online consist strictly of the 10% Agent Fee + ₦3,000 Inspection Fee.',
     ],
   },
   {
@@ -55,16 +55,16 @@ export const POLICY_DOCUMENTS: PolicyDocument[] = [
   },
   {
     id: 'agent-agreement',
-    title: 'Agent Agreement, Landlord Registration & 40/35/25 Commission Split',
+    title: 'Agent Agreement, Landlord Registration & 40/35/25 Agent Fee Split',
     category: 'Legal & Compliance',
     effectiveDate: '2026-11-30',
     approvalStatus: 'Active Standard',
     summary:
-      'Governs landlord onboarding by verified agents, room inventory accuracy, Google Maps entrance pinning, and commission settlement.',
+      'Governs landlord onboarding by verified agents, room inventory accuracy, Google Maps entrance pinning, and Agent Fee settlement.',
     clauses: [
       'Landlords do NOT need website accounts. Verified Agents register landlords with consent documentation and 10-digit NUBAN bank details, pin exact lodge entrances on Google Maps, and maintain room-level availability.',
-      'The 10% Agent Commission is split in exact integer kobo: 40% to the Verified Agent, 35% to ABSU SUG Treasury, and 25% to the Technical Team.',
-      'The fixed Platform Infrastructure Fee (default ₦3,000) goes 100% to the Platform Infrastructure & Operating account.',
+      'The 10% Agent Fee is split in exact integer kobo: 40% to the Verified Agent, 35% to ABSU SUG Treasury, and 25% to the Technical Team.',
+      'The fixed Inspection Fee (default ₦3,000) goes 100% to the Platform Operating account.',
       'Agents must never collect rent directly from students or include off-platform payment links in descriptions.',
     ],
   },
@@ -75,11 +75,11 @@ export const POLICY_DOCUMENTS: PolicyDocument[] = [
     effectiveDate: '2026-11-30',
     approvalStatus: 'Active Automated Workflow',
     summary:
-      'Controls atomic room locks, Paystack platform charge holds, single-use landlord confirmation links, and automated commission ledgering.',
+      'Controls atomic room locks, Paystack platform charge holds, single-use landlord confirmation links, and automated Agent Fee ledgering.',
     clauses: [
       'When a student pays Platform Charges online, funds enter a 48-hour hold window (`split_at = paid_at + 48 hours`) and 4 beneficiary allocation entries are logged.',
       'When the landlord confirms receipt via their single-use tokenized link (or Admin fallback), the room status moves permanently from Reserved to Occupied and the booking becomes Confirmed.',
-      'Refunded transactions automatically zero out Agent (40%), SUG (35%), Tech Team (25%), and Infrastructure allocations.',
+      'Refunded transactions automatically zero out Agent (40%), SUG (35%), Tech Team (25%), and Inspection Fee allocations.',
     ],
   },
   {

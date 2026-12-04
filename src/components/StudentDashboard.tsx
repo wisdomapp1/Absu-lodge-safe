@@ -1,47 +1,32 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
-  Bell,
   Building2,
   CheckCircle2,
   Clock,
   Copy,
-  CreditCard,
   Download,
   ExternalLink,
   FileWarning,
-  HelpCircle,
   Landmark,
-  LayoutDashboard,
   Lock,
   LogOut,
   MessageCircle,
   PhoneCall,
-  RotateCcw,
   Send,
   Star,
-  User,
 } from 'lucide-react';
-import { useMarketplace } from '../context/MarketplaceContext';
+import { StudentSection, useMarketplace } from '../context/MarketplaceContext';
 import { formatNairaFromKobo } from '../domain/finance';
-import { getUnreadNotificationsCount } from '../domain/notifications';
+import { STUDENT_SECTION_LABELS } from '../domain/navigation';
 import { BookingRecord, DisputeReason } from '../domain/types';
 import {
   buildStudentToAgentWhatsAppLink,
   INSPECTION_TIME_SLOTS,
   isInspectionConfirmationEligible,
 } from '../domain/validation';
+import { MySupportRequestsPanel } from './MySupportRequestsPanel';
 import { NotificationsPanel } from './NotificationsPanel';
-
-type StudentSection =
-  | 'overview'
-  | 'browse'
-  | 'bookings'
-  | 'payments'
-  | 'refunds'
-  | 'notifications'
-  | 'profile'
-  | 'support';
 
 const DISPUTE_REASONS: DisputeReason[] = [
   'Agent did not show up',
@@ -57,11 +42,14 @@ export function StudentDashboard() {
   const {
     currentUser,
     bookings,
+    transactions,
     disputes,
     notifications,
     properties,
     reservations,
     settings,
+    studentSection: section,
+    setStudentSection: setSection,
     openPropertyDetails,
     setActivePage,
     releaseRoomReservation,
@@ -70,11 +58,12 @@ export function StudentDashboard() {
     submitInspectionContactInfo,
     submitRefundDispute,
     submitPropertyReview,
+    profileSyncWarning,
+    retryStudentProfileSync,
+    setSupportWidgetOpen,
     logoutUser,
     showToast,
   } = useMarketplace();
-
-  const [section, setSection] = useState<StudentSection>('bookings');
   const [confirmTarget, setConfirmTarget] = useState<BookingRecord | null>(null);
   const [confirmChecked, setConfirmChecked] = useState(false);
 
@@ -110,6 +99,36 @@ export function StudentDashboard() {
   const [reviewRating, setReviewRating] = useState(5);
   const [reviewComment, setReviewComment] = useState('');
 
+  const studentUid = currentUser?.uid ?? '';
+
+  const myBookings = useMemo(
+    () => (studentUid ? bookings.filter((b) => b.studentUid === studentUid) : []),
+    [bookings, studentUid]
+  );
+  const myTransactions = useMemo(
+    () => (studentUid ? transactions.filter((t) => t.studentUid === studentUid) : []),
+    [transactions, studentUid]
+  );
+  const myActiveReservations = useMemo(
+    () =>
+      studentUid
+        ? reservations.filter(
+            (r) =>
+              r.studentUid === studentUid &&
+              (r.status === 'active' || r.status === 'payment_verification')
+          )
+        : [],
+    [reservations, studentUid]
+  );
+  const myDisputes = useMemo(
+    () => (studentUid ? disputes.filter((d) => d.studentUid === studentUid) : []),
+    [disputes, studentUid]
+  );
+  const myNotifications = useMemo(
+    () => (studentUid ? notifications.filter((n) => n.recipientUid === studentUid) : []),
+    [notifications, studentUid]
+  );
+
   if (!currentUser || currentUser.role !== 'student') {
     return (
       <div className="max-w-3xl mx-auto px-4 py-16 text-center space-y-4">
@@ -129,32 +148,6 @@ export function StudentDashboard() {
       </div>
     );
   }
-
-  const myBookings = useMemo(
-    () => bookings.filter((b) => b.studentUid === currentUser.uid),
-    [bookings, currentUser.uid]
-  );
-  const myActiveReservations = useMemo(
-    () =>
-      reservations.filter(
-        (r) =>
-          r.studentUid === currentUser.uid &&
-          (r.status === 'active' || r.status === 'payment_verification')
-      ),
-    [reservations, currentUser.uid]
-  );
-  const myDisputes = useMemo(
-    () => disputes.filter((d) => d.studentUid === currentUser.uid),
-    [disputes, currentUser.uid]
-  );
-  const myNotifications = useMemo(
-    () => notifications.filter((n) => n.recipientUid === currentUser.uid),
-    [notifications, currentUser.uid]
-  );
-  const unreadNotificationCount = useMemo(
-    () => getUnreadNotificationsCount(notifications, currentUser.uid),
-    [notifications, currentUser.uid]
-  );
 
   const openLandlordConfirmUrl = (token: string) => {
     window.history.pushState({}, '', `/?confirmToken=${encodeURIComponent(token)}`);
@@ -265,16 +258,15 @@ export function StudentDashboard() {
       `Student: ${bk.studentName} (${bk.studentMatric})`,
       `Lodge & Room: ${bk.propertyTitle} — ${bk.roomNumber || bk.propertyRoomType || 'Unit'}`,
       `Location: ${bk.locationArea}, Uturu`,
-      `Agent: ${bk.agentName} (${bk.agentPhone || ''})`,
+      `Agent: ${bk.agentName}${bk.agentPhone ? ` (${bk.agentPhone})` : ''}`,
       `Booking Date: ${bk.createdAt.slice(0, 10)}`,
       `Booking Status: ${bk.status}`,
       '--------------------------------------------------------------',
-      `Agent Commission (${settings.agentCommissionPct}%): ${formatNairaFromKobo(bk.breakdown.agentCommissionKobo)}`,
+      `Agent Fee (${settings.agentCommissionPct}%): ${formatNairaFromKobo(bk.breakdown.agentCommissionKobo)}`,
       `  -> Agent (40%): ${formatNairaFromKobo(bk.breakdown.agentEarningsKobo)}`,
       `  -> ABSU SUG (35%): ${formatNairaFromKobo(bk.breakdown.sugAllocationKobo)}`,
       `  -> Tech Team (25%): ${formatNairaFromKobo(bk.breakdown.platformAgentShareKobo)}`,
-      `Platform Infrastructure Fee (100%): ${formatNairaFromKobo(bk.breakdown.infrastructureFeeKobo)}`,
-      `Inspection Fee: ${formatNairaFromKobo(bk.breakdown.inspectionFeeKobo)}`,
+      `Inspection Fee (100% Platform): ${formatNairaFromKobo(bk.breakdown.infrastructureFeeKobo + bk.breakdown.inspectionFeeKobo)}`,
       `TOTAL PLATFORM CHARGES PAID ONLINE: ${formatNairaFromKobo(bk.breakdown.totalPayableKobo)}`,
       `Paystack Ref: ${bk.paystackReference || bk.bookingReference}`,
     ].join('\n');
@@ -319,69 +311,23 @@ export function StudentDashboard() {
     URL.revokeObjectURL(url);
   };
 
-  const navItems: { id: StudentSection; label: string; icon: React.ReactNode }[] = [
-    { id: 'overview', label: 'Overview', icon: <LayoutDashboard className="w-4 h-4" /> },
-    { id: 'browse', label: 'Browse Lodges', icon: <Building2 className="w-4 h-4" /> },
-    { id: 'bookings', label: 'My Bookings', icon: <CheckCircle2 className="w-4 h-4" /> },
-    { id: 'payments', label: 'Receipts & Invoices', icon: <CreditCard className="w-4 h-4" /> },
-    { id: 'refunds', label: 'Refund Requests', icon: <RotateCcw className="w-4 h-4" /> },
-    {
-      id: 'notifications',
-      label:
-        unreadNotificationCount > 0
-          ? `Notifications (${unreadNotificationCount})`
-          : 'Notifications',
-      icon: <Bell className="w-4 h-4" />,
-    },
-    { id: 'profile', label: 'Profile', icon: <User className="w-4 h-4" /> },
-    { id: 'support', label: 'Support', icon: <HelpCircle className="w-4 h-4" /> },
-  ];
-
   return (
     <div className="bg-slate-50 min-h-screen text-[#111827]">
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 grid lg:grid-cols-12 gap-6 items-start">
-        {/* Sidebar */}
-        <aside className="lg:col-span-3 bg-white border border-slate-200 rounded-2xl p-4 space-y-4">
-          <div className="border-b border-slate-100 pb-3">
-            <p className="text-xs font-semibold text-[#16A34A]">Student Portal</p>
-            <h1 className="text-base font-display font-bold text-[#111827] mt-0.5">
-              {currentUser.fullName}
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 space-y-6">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-4">
+          <div>
+            <p className="text-xs font-semibold text-[#16A34A]">Student Dashboard</p>
+            <h1 className="text-2xl font-display font-bold text-[#111827] mt-0.5">
+              {STUDENT_SECTION_LABELS[section]}
             </h1>
-            <p className="text-xs font-mono text-slate-500">
-              {currentUser.phone} · {currentUser.matricNumber || 'ABSU Student'}
-            </p>
           </div>
-          <nav className="space-y-1">
-            {navItems.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setSection(item.id)}
-                className={`w-full flex items-center gap-2.5 px-3 py-2.5 text-sm rounded-xl transition-colors text-left ${
-                  section === item.id
-                    ? 'bg-[#16A34A] text-white font-semibold'
-                    : 'text-slate-700 hover:bg-slate-100'
-                }`}
-              >
-                {item.icon}
-                <span>{item.label}</span>
-              </button>
-            ))}
-          </nav>
-          <div className="border-t border-slate-100 pt-3">
-            <button
-              type="button"
-              onClick={logoutUser}
-              className="w-full flex items-center gap-2.5 px-3 py-2.5 text-sm font-semibold text-rose-700 hover:bg-rose-50 rounded-xl transition-colors text-left"
-            >
-              <LogOut className="w-4 h-4" />
-              <span>Log Out</span>
-            </button>
-          </div>
-        </aside>
+          <p className="text-xs text-slate-500">
+            Use <strong className="text-[#111827]">My Dashboard</strong> above to switch sections
+          </p>
+        </div>
 
         {/* Main Viewport */}
-        <main className="lg:col-span-9 space-y-6">
+        <main className="space-y-6">
           {section === 'overview' && (
             <div className="space-y-6">
               <div className="grid sm:grid-cols-3 gap-4">
@@ -410,7 +356,7 @@ export function StudentDashboard() {
                   Direct Online Room Booking Protection
                 </h2>
                 <p className="text-sm text-slate-600 leading-relaxed">
-                  Only Platform Charges ({settings.agentCommissionPct}% Commission + {formatNairaFromKobo(settings.infrastructureFeeKobo)} Infrastructure Fee) are collected online under a 48-hour hold. Once paid, Verified Landlord Bank Details unlock immediately so you can transfer Annual Rent directly and submit your reference. Physical inspection is optional.
+                  Only Platform Charges ({settings.agentCommissionPct}% Agent Fee + {formatNairaFromKobo(settings.infrastructureFeeKobo + settings.inspectionFeeKobo)} Inspection Fee) are collected online under a 48-hour hold. Once paid, Verified Landlord Bank Details unlock immediately so you can transfer Annual Rent directly and submit your reference. Physical inspection is optional.
                 </p>
                 <button
                   type="button"
@@ -437,36 +383,46 @@ export function StudentDashboard() {
                   Open Full Marketplace Filters
                 </button>
               </div>
-              <div className="grid sm:grid-cols-2 gap-4">
-                {properties
-                  .filter(
-                    (p) =>
-                      p.lodgeStatus === 'Approved' || p.verificationStatus === 'SUG Verified'
-                  )
-                  .map((p) => (
-                    <div
-                      key={p.propertyId}
-                      className="border border-slate-200 rounded-2xl p-4 flex items-center justify-between gap-4"
-                    >
-                      <div className="space-y-1">
-                        <p className="text-xs text-slate-500">
-                          {p.locationArea} · {p.category} · {p.availableRooms} rooms free
-                        </p>
-                        <p className="text-sm font-semibold text-[#111827]">{p.title}</p>
-                        <p className="text-sm font-mono font-bold text-[#16A34A] tabular-nums">
-                          {formatNairaFromKobo(p.yearlyRentKobo)} / yr
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => openPropertyDetails(p.propertyId)}
-                        className="px-4 py-2.5 text-xs font-semibold text-white bg-[#16A34A] hover:bg-[#15803D] rounded-xl shrink-0"
+              {(() => {
+                const approvedProperties = properties.filter(
+                  (p) =>
+                    p.lodgeStatus === 'Approved' || p.verificationStatus === 'SUG Verified'
+                );
+                if (approvedProperties.length === 0) {
+                  return (
+                    <p className="text-sm text-slate-500 py-4">
+                      No lodges available yet. Please check back later.
+                    </p>
+                  );
+                }
+                return (
+                  <div className="grid sm:grid-cols-2 gap-4">
+                    {approvedProperties.map((p) => (
+                      <div
+                        key={p.propertyId}
+                        className="border border-slate-200 rounded-2xl p-4 flex items-center justify-between gap-4"
                       >
-                        Select Room
-                      </button>
-                    </div>
-                  ))}
-              </div>
+                        <div className="space-y-1">
+                          <p className="text-xs text-slate-500">
+                            {p.locationArea} · {p.category} · {p.availableRooms} rooms free
+                          </p>
+                          <p className="text-sm font-semibold text-[#111827]">{p.title}</p>
+                          <p className="text-sm font-mono font-bold text-[#16A34A] tabular-nums">
+                            {formatNairaFromKobo(p.yearlyRentKobo)} / yr
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => openPropertyDetails(p.propertyId)}
+                          className="px-4 py-2.5 text-xs font-semibold text-white bg-[#16A34A] hover:bg-[#15803D] rounded-xl shrink-0"
+                        >
+                          Select Room
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                );
+              })()}
             </div>
           )}
 
@@ -554,12 +510,18 @@ export function StudentDashboard() {
                     >
                       <div className="flex flex-col sm:flex-row gap-4 justify-between">
                         <div className="flex gap-4">
-                          <img
-                            src={bk.propertyCoverUrl}
-                            alt={bk.propertyTitle}
-                            referrerPolicy="no-referrer"
-                            className="w-24 h-20 rounded-xl object-cover border border-slate-200 shrink-0"
-                          />
+                          {bk.propertyCoverUrl ? (
+                            <img
+                              src={bk.propertyCoverUrl}
+                              alt={bk.propertyTitle}
+                              referrerPolicy="no-referrer"
+                              className="w-24 h-20 rounded-xl object-cover border border-slate-200 shrink-0"
+                            />
+                          ) : (
+                            <div className="w-24 h-20 rounded-xl bg-slate-100 border border-slate-200 flex items-center justify-center text-slate-400 shrink-0">
+                              <Building2 className="w-6 h-6" />
+                            </div>
+                          )}
                           <div className="space-y-1">
                             <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 font-mono">
                               <span>{bk.bookingReference}</span>
@@ -600,15 +562,15 @@ export function StudentDashboard() {
                           </strong>
                         </div>
                         <div>
-                          <span className="text-slate-500">Commission ({settings.agentCommissionPct}%):</span>{' '}
+                          <span className="text-slate-500">Agent Fee ({settings.agentCommissionPct}%):</span>{' '}
                           <strong className="font-mono tabular-nums">
                             {formatNairaFromKobo(bk.breakdown.agentCommissionKobo)}
                           </strong>
                         </div>
                         <div>
-                          <span className="text-slate-500">Platform Infra Fee:</span>{' '}
+                          <span className="text-slate-500">Inspection Fee:</span>{' '}
                           <strong className="font-mono tabular-nums">
-                            {formatNairaFromKobo(bk.breakdown.infrastructureFeeKobo)}
+                            {formatNairaFromKobo(bk.breakdown.infrastructureFeeKobo + bk.breakdown.inspectionFeeKobo)}
                           </strong>
                         </div>
                         <div>
@@ -696,7 +658,7 @@ export function StudentDashboard() {
                       <div className="flex flex-wrap items-center justify-between gap-3 bg-green-50/60 border border-green-200 rounded-xl p-3.5 text-xs">
                         <div>
                           <p className="font-bold text-[#111827]">
-                            Agent: {bk.agentName} ({bk.agentPhone || '+2348067743102'})
+                            Agent: {bk.agentName}{bk.agentPhone ? ` (${bk.agentPhone})` : ''}
                           </p>
                           <p className="text-slate-600">
                             Need keys, move-in coordination, or an optional visit? Contact your agent below.
@@ -720,28 +682,32 @@ export function StudentDashboard() {
                               <span>Schedule Optional Inspection</span>
                             </button>
                           )}
-                          <a
-                            href={`tel:${bk.agentPhone || '+2348067743102'}`}
-                            className="inline-flex items-center gap-1.5 px-3 py-2 bg-[#16A34A] hover:bg-[#15803D] text-white font-semibold rounded-xl"
-                          >
-                            <PhoneCall className="w-3.5 h-3.5" />
-                            <span>Call Agent</span>
-                          </a>
-                          <a
-                            href={buildStudentToAgentWhatsAppLink({
-                              agentPhone: bk.agentPhone || '+2348067743102',
-                              agentName: bk.agentName,
-                              lodgeTitle: bk.propertyTitle,
-                              bookingReference: bk.bookingReference,
-                              inspectionDate: bk.inspectionDate,
-                            })}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1.5 px-3 py-2 bg-white border border-green-300 text-[#15803D] font-semibold rounded-xl hover:bg-green-50"
-                          >
-                            <MessageCircle className="w-3.5 h-3.5" />
-                            <span>WhatsApp</span>
-                          </a>
+                          {bk.agentPhone && (
+                            <>
+                              <a
+                                href={`tel:${bk.agentPhone}`}
+                                className="inline-flex items-center gap-1.5 px-3 py-2 bg-[#16A34A] hover:bg-[#15803D] text-white font-semibold rounded-xl"
+                              >
+                                <PhoneCall className="w-3.5 h-3.5" />
+                                <span>Call Agent</span>
+                              </a>
+                              <a
+                                href={buildStudentToAgentWhatsAppLink({
+                                  agentPhone: bk.agentPhone,
+                                  agentName: bk.agentName,
+                                  lodgeTitle: bk.propertyTitle,
+                                  bookingReference: bk.bookingReference,
+                                  inspectionDate: bk.inspectionDate,
+                                })}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1.5 px-3 py-2 bg-white border border-green-300 text-[#15803D] font-semibold rounded-xl hover:bg-green-50"
+                              >
+                                <MessageCircle className="w-3.5 h-3.5" />
+                                <span>WhatsApp</span>
+                              </a>
+                            </>
+                          )}
                         </div>
                       </div>
 
@@ -833,56 +799,107 @@ export function StudentDashboard() {
           )}
 
           {section === 'payments' && (
-            <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
-              <h2 className="text-lg font-display font-bold text-[#111827]">
-                Receipts &amp; Direct Rent Invoices
-              </h2>
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-slate-200 text-slate-500">
-                      <th className="py-2 pr-4">Reference</th>
-                      <th className="py-2 pr-4">Lodge &amp; Room</th>
-                      <th className="py-2 pr-4">Platform Charges</th>
-                      <th className="py-2 pr-4">Direct Rent</th>
-                      <th className="py-2 text-right">Downloads</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {myBookings.map((bk) => (
-                      <tr key={bk.bookingId}>
-                        <td className="py-3 pr-4 font-mono">{bk.bookingReference}</td>
-                        <td className="py-3 pr-4 font-medium text-[#111827]">
-                          {bk.propertyTitle} ({bk.roomNumber || 'Unit'})
-                        </td>
-                        <td className="py-3 pr-4 font-mono tabular-nums">
-                          {formatNairaFromKobo(bk.breakdown.totalPayableKobo)}
-                        </td>
-                        <td className="py-3 pr-4 font-mono tabular-nums">
-                          {formatNairaFromKobo(bk.breakdown.yearlyRentKobo)}
-                        </td>
-                        <td className="py-3 text-right space-x-3">
-                          <button
-                            type="button"
-                            onClick={() => downloadPlatformFeeReceipt(bk)}
-                            className="inline-flex items-center gap-1 text-[#16A34A] font-semibold hover:underline"
-                          >
-                            <Download className="w-3.5 h-3.5" />
-                            <span>Fee Receipt</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => downloadDirectRentInvoice(bk)}
-                            className="inline-flex items-center gap-1 text-[#111827] font-semibold hover:underline"
-                          >
-                            <Download className="w-3.5 h-3.5" />
-                            <span>Rent Invoice</span>
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+            <div className="space-y-6">
+              <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+                <h2 className="text-lg font-display font-bold text-[#111827]">
+                  Receipts &amp; Direct Rent Invoices
+                </h2>
+                {myBookings.length === 0 ? (
+                  <p className="text-xs text-slate-500">No payment receipts yet.</p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-200 text-slate-500">
+                          <th className="py-2 pr-4">Reference</th>
+                          <th className="py-2 pr-4">Lodge &amp; Room</th>
+                          <th className="py-2 pr-4">Platform Charges</th>
+                          <th className="py-2 pr-4">Direct Rent</th>
+                          <th className="py-2 text-right">Downloads</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {myBookings.map((bk) => (
+                          <tr key={bk.bookingId}>
+                            <td className="py-3 pr-4 font-mono">{bk.bookingReference}</td>
+                            <td className="py-3 pr-4 font-medium text-[#111827]">
+                              {bk.propertyTitle} ({bk.roomNumber || 'Unit'})
+                            </td>
+                            <td className="py-3 pr-4 font-mono tabular-nums">
+                              {formatNairaFromKobo(bk.breakdown.totalPayableKobo)}
+                            </td>
+                            <td className="py-3 pr-4 font-mono tabular-nums">
+                              {formatNairaFromKobo(bk.breakdown.yearlyRentKobo)}
+                            </td>
+                            <td className="py-3 text-right space-x-3">
+                              <button
+                                type="button"
+                                onClick={() => downloadPlatformFeeReceipt(bk)}
+                                className="inline-flex items-center gap-1 text-[#16A34A] font-semibold hover:underline"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                                <span>Fee Receipt</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => downloadDirectRentInvoice(bk)}
+                                className="inline-flex items-center gap-1 text-[#111827] font-semibold hover:underline"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                                <span>Rent Invoice</span>
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+                <div>
+                  <h3 className="text-base font-display font-bold text-[#111827]">
+                    Verified Online Paystack Transactions ({myTransactions.length})
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Only server-verified Paystack charge confirmations appear in this transaction ledger.
+                  </p>
+                </div>
+                {myTransactions.length === 0 ? (
+                  <p className="text-xs text-slate-500">No verified online transactions yet.</p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs font-mono">
+                      <thead>
+                        <tr className="border-b border-slate-200 text-slate-500">
+                          <th className="py-2 pr-4">Paystack Ref</th>
+                          <th className="py-2 pr-4">Booking Ref</th>
+                          <th className="py-2 pr-4">Amount</th>
+                          <th className="py-2 pr-4">Status</th>
+                          <th className="py-2 text-right">Verified At</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {myTransactions.map((tx) => (
+                          <tr key={tx.transactionId}>
+                            <td className="py-2.5 pr-4">{tx.paystackReference}</td>
+                            <td className="py-2.5 pr-4">{tx.bookingReference}</td>
+                            <td className="py-2.5 pr-4 font-bold text-[#111827] tabular-nums">
+                              {formatNairaFromKobo(tx.amountKobo)}
+                            </td>
+                            <td className="py-2.5 pr-4 uppercase text-[#15803D] font-bold">
+                              {tx.status} {tx.verifiedByServer ? '· Server Verified' : ''}
+                            </td>
+                            <td className="py-2.5 text-right text-slate-500">
+                              {(tx.paystackVerifiedAt || tx.createdAt).slice(0, 16).replace('T', ' ')}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -952,30 +969,39 @@ export function StudentDashboard() {
                   <span>Log Out</span>
                 </button>
               </div>
+              {profileSyncWarning && (
+                <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950">
+                  <span>{profileSyncWarning}</span>
+                  <button
+                    type="button"
+                    onClick={() => void retryStudentProfileSync()}
+                    className="px-3.5 py-2 font-bold bg-amber-600 text-white rounded-xl hover:bg-amber-700"
+                  >
+                    Retry Profile Sync
+                  </button>
+                </div>
+              )}
+
               <dl className="grid sm:grid-cols-2 gap-4 text-sm">
                 <div>
                   <dt className="text-xs text-slate-500">Full Name</dt>
                   <dd className="font-semibold text-[#111827]">{currentUser.fullName}</dd>
                 </div>
                 <div>
+                  <dt className="text-xs text-slate-500">Email Address</dt>
+                  <dd className="text-slate-800">{currentUser.email || 'Not provided'}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-slate-500">WhatsApp Number (Primary Contact)</dt>
+                  <dd className="font-mono font-semibold text-[#15803D]">
+                    {currentUser.whatsappNumber || currentUser.phone || 'Not set'}
+                  </dd>
+                </div>
+                <div>
                   <dt className="text-xs text-slate-500">Matriculation Number</dt>
                   <dd className="font-mono font-semibold text-[#111827]">
                     {currentUser.matricNumber || 'Not provided'}
                   </dd>
-                </div>
-                <div>
-                  <dt className="text-xs text-slate-500">Phone</dt>
-                  <dd className="font-mono text-slate-800">{currentUser.phone}</dd>
-                </div>
-                <div>
-                  <dt className="text-xs text-slate-500">WhatsApp</dt>
-                  <dd className="font-mono text-slate-800">
-                    {currentUser.whatsappNumber || currentUser.phone}
-                  </dd>
-                </div>
-                <div>
-                  <dt className="text-xs text-slate-500">Email</dt>
-                  <dd className="text-slate-800">{currentUser.email || 'Optional'}</dd>
                 </div>
                 <div>
                   <dt className="text-xs text-slate-500">Faculty / Dept</dt>
@@ -988,21 +1014,39 @@ export function StudentDashboard() {
           )}
 
           {section === 'support' && (
-            <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-3">
-              <h2 className="text-lg font-display font-bold text-[#111827]">
-                SUG Student Accommodation Support
-              </h2>
-              <p className="text-sm text-slate-600">
-                Need immediate help with a direct landlord transfer or Uturu lodge move-in? Use the floating WhatsApp Support button, visit the SUG Secretariat Accommodation Desk, or email{' '}
-                <span className="font-mono">support@absulodgesafe.ng</span>.
-              </p>
-              <button
-                type="button"
-                onClick={() => setActivePage('policies')}
-                className="px-4 py-2.5 text-xs font-semibold text-[#15803D] bg-green-50 border border-green-200 rounded-xl"
-              >
-                Read Student &amp; Refund Policies
-              </button>
+            <div className="space-y-6">
+              <div className="bg-white border border-slate-200 rounded-2xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="space-y-1.5">
+                  <h2 className="text-lg font-display font-bold text-[#111827]">
+                    SUG Student Accommodation Customer Care
+                  </h2>
+                  <p className="text-xs text-slate-600 max-w-2xl">
+                    Ask <strong className="text-[#111827]">ABSU LodgeSafe Assistant</strong> for instant policy &amp; booking help, submit a tracked support ticket below, or email{' '}
+                    <span className="font-mono">support@absulodgesafe.ng</span>.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setSupportWidgetOpen(true)}
+                    className="px-4 py-2.5 text-xs font-bold text-white bg-[#16A34A] hover:bg-[#15803D] rounded-xl whitespace-nowrap"
+                  >
+                    Open AI Assistant
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActivePage('policies')}
+                    className="px-4 py-2.5 text-xs font-semibold text-[#15803D] bg-green-50 border border-green-200 rounded-xl whitespace-nowrap"
+                  >
+                    Student &amp; Refund Policies
+                  </button>
+                </div>
+              </div>
+
+              <MySupportRequestsPanel
+                title="My Support Requests"
+                subtitle="Track escalated AI chats, view replies from Technician & SUG Support, and submit follow-ups."
+              />
             </div>
           )}
         </main>
@@ -1010,10 +1054,10 @@ export function StudentDashboard() {
 
       {/* Submit Direct Rent Transfer Proof Modal */}
       {rentTarget && (
-        <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4 overflow-y-auto">
+        <div className="fixed inset-0 z-50 bg-black/60 flex items-start sm:items-center justify-center p-4 overflow-y-auto">
           <form
             onSubmit={handleDirectRentSubmit}
-            className="bg-white rounded-2xl max-w-lg w-full p-6 space-y-4 border border-slate-200 my-8"
+            className="bg-white rounded-2xl max-w-lg w-full p-6 space-y-4 border border-slate-200 my-auto"
           >
             <div>
               <h3 className="text-lg font-display font-bold text-[#111827]">
@@ -1121,7 +1165,7 @@ export function StudentDashboard() {
               Booking: {confirmTarget.bookingReference} · {confirmTarget.propertyTitle} ({confirmTarget.roomNumber})
             </p>
             <div className="bg-green-50 border border-green-200 rounded-xl p-3.5 text-sm text-[#111827] leading-relaxed">
-              &quot;I confirm my room allocation is accurate and authorize settlement release of the held Platform Charges (40% Agent / 35% SUG / 25% Tech Team + 100% Platform Infrastructure Fee).&quot;
+              &quot;I confirm my room allocation is accurate and authorize settlement release of the held Platform Charges (40% Agent / 35% SUG / 25% Tech Team + 100% Inspection Fee).&quot;
             </div>
             <label className="flex items-start gap-2.5 text-xs font-semibold text-[#111827] cursor-pointer">
               <input
@@ -1155,10 +1199,10 @@ export function StudentDashboard() {
 
       {/* Request Refund Complaint Modal */}
       {refundTarget && (
-        <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4 overflow-y-auto">
+        <div className="fixed inset-0 z-50 bg-black/60 flex items-start sm:items-center justify-center p-4 overflow-y-auto">
           <form
             onSubmit={handleRefundSubmit}
-            className="bg-white rounded-2xl max-w-lg w-full p-6 space-y-4 border border-slate-200 my-8"
+            className="bg-white rounded-2xl max-w-lg w-full p-6 space-y-4 border border-slate-200 my-auto"
           >
             <div className="flex items-center gap-2 text-rose-800">
               <FileWarning className="w-5 h-5" />
@@ -1249,10 +1293,10 @@ export function StudentDashboard() {
 
       {/* Optional Inspection Contact Modal */}
       {contactTarget && (
-        <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4 overflow-y-auto">
+        <div className="fixed inset-0 z-50 bg-black/60 flex items-start sm:items-center justify-center p-4 overflow-y-auto">
           <form
             onSubmit={handleInspectionContactSubmit}
-            className="bg-white rounded-2xl max-w-lg w-full p-6 space-y-4 border border-slate-200 my-8"
+            className="bg-white rounded-2xl max-w-lg w-full p-6 space-y-4 border border-slate-200 my-auto"
           >
             <div>
               <h3 className="text-lg font-display font-bold text-[#111827]">

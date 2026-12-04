@@ -29,22 +29,22 @@ export const DEFAULT_PLATFORM_SETTINGS: PlatformSettings = {
 };
 
 /**
- * Validates that Commission split percentages sum exactly to 100 (40% Agent / 35% SUG / 25% Technical Team).
+ * Validates that Agent Fee split percentages sum exactly to 100 (40% Agent / 35% SUG / 25% Technical Team).
  */
 export function validatePlatformSettings(settings: PlatformSettings): void {
   if (settings.agentSharePct + settings.sugSharePct + settings.platformSharePct !== 100) {
     throw new Error(
-      `Invalid commission split: ${settings.agentSharePct}/${settings.sugSharePct}/${settings.platformSharePct} must equal 100.`
+      `Invalid Agent Fee split: ${settings.agentSharePct}/${settings.sugSharePct}/${settings.platformSharePct} must equal 100.`
     );
   }
   if (!Number.isFinite(settings.agentCommissionPct) || settings.agentCommissionPct < 0 || settings.agentCommissionPct > 25) {
-    throw new Error('Agent commission percentage must be between 0% and 25%.');
+    throw new Error('Agent Fee percentage must be between 0% and 25%.');
   }
   if (!Number.isInteger(settings.inspectionFeeKobo) || settings.inspectionFeeKobo < 0) {
-    throw new Error('Inspection fee must be a non-negative integer in kobo.');
+    throw new Error('Optional inspection add-on must be a non-negative integer in kobo.');
   }
   if (!Number.isInteger(settings.infrastructureFeeKobo) || settings.infrastructureFeeKobo < 0) {
-    throw new Error('Platform infrastructure fee must be a non-negative integer in kobo.');
+    throw new Error('Inspection Fee must be a non-negative integer in kobo.');
   }
 }
 
@@ -267,14 +267,14 @@ export function generateFinancialCsv(bookings: BookingRecord[]): string {
     'Agent',
     'Status',
     'Annual Rent Direct to Landlord (NGN)',
-    '10% Commission Paid on Platform (NGN)',
-    'Inspection Fee (NGN)',
-    'Infrastructure Fee 100% Platform (NGN)',
+    '10% Agent Fee Paid on Platform (NGN)',
+    'Optional Inspection Add-on (NGN)',
+    'Inspection Fee 100% Platform (NGN)',
     'Total Paid on Platform (NGN)',
     'Agent 40% Share (NGN)',
     'SUG 35% Share (NGN)',
     'Tech Team 25% Share (NGN)',
-    'Platform Total incl. Infra (NGN)',
+    'Platform Total incl. Inspection Fee (NGN)',
   ];
 
   const escape = (val: string | number) => {

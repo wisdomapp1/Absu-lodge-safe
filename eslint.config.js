@@ -1,8 +1,19 @@
-import firebaseRulesPlugin from '@firebase/eslint-plugin-security-rules';
-
 export default [
   {
-    ignores: ['dist/**/*', 'node_modules/**/*']
+    ignores: [
+      'dist/**/*',
+      'node_modules/**/*',
+      'supabase/functions/**/*',
+      '**/*.ts',
+      '**/*.tsx',
+    ],
   },
-  firebaseRulesPlugin.configs['flat/recommended']
+  {
+    files: ['**/*.{js,mjs,cjs}'],
+    languageOptions: {
+      ecmaVersion: 'latest',
+      sourceType: 'module',
+    },
+    rules: {},
+  },
 ];

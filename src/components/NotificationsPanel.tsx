@@ -77,6 +77,16 @@ export function NotificationsPanel({
     if (!resolvedDetails || !onNavigate) return [];
     const actions: { label: string; target: NotificationNavigationTarget }[] = [];
 
+    if (resolvedDetails.categoryLabel === 'Customer Support') {
+      actions.push({
+        label: isSuperAdminRole(role) ? 'Open Support Inbox' : 'Open Support Request',
+        target: {
+          type: 'section',
+          section: isSuperAdminRole(role) ? 'support_inbox' : 'support',
+        },
+      });
+    }
+
     if (role === 'student') {
       if (resolvedDetails.dispute) {
         actions.push({
@@ -227,12 +237,12 @@ export function NotificationsPanel({
 
       {resolvedDetails && (
         <div
-          className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4 overflow-y-auto"
+          className="fixed inset-0 z-50 bg-black/60 flex items-start sm:items-center justify-center p-4 overflow-y-auto"
           role="dialog"
           aria-modal="true"
           aria-labelledby="notification-detail-title"
         >
-          <div className="bg-white rounded-2xl max-w-xl w-full border border-slate-200 overflow-hidden my-6 max-h-[90vh] flex flex-col">
+          <div className="bg-white rounded-2xl max-w-xl w-full border border-slate-200 overflow-hidden my-auto max-h-[90vh] flex flex-col">
             <div className="px-6 py-4 border-b border-slate-200 flex items-start justify-between gap-4">
               <div className="min-w-0 space-y-1">
                 <p className="text-xs font-semibold text-[#15803D] uppercase tracking-wide">

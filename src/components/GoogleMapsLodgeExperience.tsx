@@ -23,9 +23,8 @@ import {
 } from 'lucide-react';
 import type { PropertyListing, PropertyMediaItem } from '../domain/types';
 import { buildGoogleMapsDirectionsUrl } from '../domain/validation';
-import { getOptimizedImageUrl, getOptimizedVideoUrl } from '../lib/cloudinary';
 
-const ATTRIBUTION_IDS = ['gmp_mcp_codeassist_v1_aistudio'];
+const ATTRIBUTION_IDS = ['gmp_git_agentskills_v1'];
 
 function getBrowserMapsApiKey(): string {
   const key =
@@ -155,7 +154,7 @@ function DirectionsRouteOverlay({
           distanceText: '',
           durationText: '',
           steps: [],
-          error: 'Live route calculation paused; using verified campus distance estimate.',
+          error: 'Live Google route unavailable; showing coordinate pin and straight-line campus estimate.',
         });
       }
     })();
@@ -488,12 +487,12 @@ export function LodgeDirectionsAndStreetView({
               <video
                 controls
                 playsInline
-                src={getOptimizedVideoUrl(activeRoadItem.url)}
+                src={activeRoadItem.url}
                 className="w-full h-full object-cover"
               />
             ) : (
               <img
-                src={getOptimizedImageUrl(activeRoadItem.url, 1000)}
+                src={activeRoadItem.url}
                 alt={activeRoadItem.caption}
                 referrerPolicy="no-referrer"
                 className="w-full h-full object-cover"
@@ -545,6 +544,24 @@ const UTURU_AXIS_PRESETS: { label: string; lat: number; lng: number }[] = [
   { label: 'ABSU Gate / Miracle Ave', lat: 5.8304, lng: 7.3911 },
   { label: 'Okigwe Road Link', lat: 5.834, lng: 7.386 },
 ];
+
+function PickerMapSync({ lat, lng }: { lat: number; lng: number }) {
+  const map = useMap();
+  const prevCoords = useRef({ lat, lng });
+
+  useEffect(() => {
+    if (!map) return;
+    if (
+      Math.abs(prevCoords.current.lat - lat) > 0.00001 ||
+      Math.abs(prevCoords.current.lng - lng) > 0.00001
+    ) {
+      prevCoords.current = { lat, lng };
+      map.panTo({ lat, lng });
+    }
+  }, [map, lat, lng]);
+
+  return null;
+}
 
 export function AgentLocationMapPicker({ lat, lng, onChange }: AgentLocationMapPickerProps) {
   const apiKey = useMemo(() => getBrowserMapsApiKey(), []);
@@ -632,11 +649,10 @@ export function AgentLocationMapPicker({ lat, lng, onChange }: AgentLocationMapP
       {searchError && <p className="text-xs text-amber-800">{searchError}</p>}
 
       {apiKey ? (
-        <APIProvider apiKey={apiKey} libraries={['marker']}>
+        <APIProvider apiKey={apiKey} libraries={['routes', 'streetView', 'marker']}>
           <div className="h-64 w-full rounded-xl overflow-hidden border border-slate-200">
             <GoogleMap
               defaultCenter={{ lat, lng }}
-              center={{ lat, lng }}
               defaultZoom={16}
               mapId="DEMO_MAP_ID"
               internalUsageAttributionIds={ATTRIBUTION_IDS}
@@ -648,6 +664,7 @@ export function AgentLocationMapPicker({ lat, lng, onChange }: AgentLocationMapP
               }}
               className="w-full h-full"
             >
+              <PickerMapSync lat={lat} lng={lng} />
               <AdvancedMarker
                 position={{ lat, lng }}
                 draggable

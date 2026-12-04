@@ -146,6 +146,19 @@ export type DisputeStatus =
 
 export type MediaCategory = 'exterior' | 'room' | 'bathroom' | 'kitchen' | 'road';
 
+export type StorageBucketName =
+  | 'lodge-images'
+  | 'room-images'
+  | 'lodge-videos'
+  | 'road-media'
+  | 'property-documents';
+
+export type PropertyDocumentType =
+  | 'landlord_authorization'
+  | 'property_ownership_proof'
+  | 'agent_verification_doc'
+  | 'tenancy_agreement';
+
 export interface PlatformSettings {
   agentCommissionPct: number; // Default 10% of annual rent
   inspectionFeeKobo: number; // Admin-configurable inspection fee (default ₦0)
@@ -189,6 +202,8 @@ export interface UserProfile {
   phone: string;
   whatsappNumber?: string;
   role: UserRole;
+  officeTitle?: string;
+  isActive?: boolean;
   matricNumber?: string;
   department?: string;
   faculty?: string;
@@ -221,6 +236,86 @@ export interface AgentProfile {
   completedInspections: number;
   complaintsCount: number;
   createdAt: string;
+}
+
+export type AgentInvitationStatus =
+  | 'pending'
+  | 'accepted'
+  | 'expired'
+  | 'suspended'
+  | 'revoked';
+
+export interface AgentInvitationRecord {
+  invitationId: string;
+  fullName: string;
+  email: string;
+  whatsappNumber: string;
+  referenceNumber?: string;
+  status: AgentInvitationStatus;
+  invitedByUid: string;
+  invitedByName: string;
+  invitedByRole: UserRole;
+  agentUserId?: string;
+  invitedAt: string;
+  lastSentAt: string;
+  expiresAt: string;
+  acceptedAt?: string;
+  suspendedAt?: string;
+  revokedAt?: string;
+  resentCount: number;
+  notes?: string;
+}
+
+export type AuthFlowType =
+  | 'agent-invite'
+  | 'admin-invite'
+  | 'recovery'
+  | 'student-verify'
+  | 'link-error';
+
+export type AdminInvitationRole = 'sug_admin' | 'sug_president' | 'tech_admin';
+
+export type AdminInvitationStatus =
+  | 'pending'
+  | 'accepted'
+  | 'expired'
+  | 'suspended'
+  | 'revoked';
+
+export interface AdminInvitationRecord {
+  invitationId: string;
+  fullName: string;
+  email: string;
+  whatsappNumber: string;
+  officeTitle: string;
+  targetRole: AdminInvitationRole;
+  status: AdminInvitationStatus;
+  accountActive: boolean;
+  invitedByUid: string;
+  invitedByName: string;
+  invitedByRole: UserRole;
+  targetUserId?: string;
+  invitedAt: string;
+  lastSentAt: string;
+  expiresAt: string;
+  acceptedAt?: string;
+  disabledAt?: string;
+  revokedAt?: string;
+  resentCount: number;
+  notes?: string;
+}
+
+export interface BootstrappedAdminAccount {
+  userId: string;
+  fullName: string;
+  email: string;
+  whatsappNumber?: string;
+  officeTitle: string;
+  role: UserRole;
+  accountActive: boolean;
+  disabledAt?: string;
+  updatedAt: string;
+  source: 'bootstrap';
 }
 
 export interface LandlordRecord {
@@ -260,10 +355,32 @@ export interface PropertyMediaItem {
   type: 'image' | 'video';
   category?: MediaCategory;
   url: string;
-  cloudinaryPublicId?: string;
+  storageBucket?: StorageBucketName;
+  storagePath?: string;
+  mimeType?: string;
+  roomId?: string;
+  roomNumber?: string;
+  uploadedBy?: string;
+  isPrivate?: boolean;
+  displayOrder?: number;
   caption: string;
   fileName: string;
   sizeBytes: number;
+}
+
+export interface PropertyDocumentItem {
+  id: string;
+  propertyId: string;
+  agentUid: string;
+  documentType: PropertyDocumentType;
+  storageBucket: 'property-documents';
+  storagePath: string;
+  fileName: string;
+  mimeType?: string;
+  fileSizeBytes: number;
+  isPrivate: true;
+  verificationStatus?: 'pending' | 'verified' | 'rejected';
+  createdAt: string;
 }
 
 export interface RoomUnit {
@@ -334,6 +451,7 @@ export interface PropertyListing {
   coverImageUrl: string;
   media: PropertyMediaItem[];
   roadMedia: PropertyMediaItem[];
+  propertyDocuments?: PropertyDocumentItem[];
   videoTourUrl?: string;
   description: string;
   amenities: string[];
@@ -501,6 +619,23 @@ export interface RefundRecord {
   updatedAt: string;
 }
 
+export interface TransactionRecord {
+  transactionId: string;
+  bookingId: string;
+  bookingReference: string;
+  studentUid: string;
+  propertyId: string;
+  paystackReference: string;
+  paymentChannel: 'paystack' | 'paystack_test';
+  amountKobo: number;
+  currency: 'NGN';
+  status: 'pending' | 'verified' | 'held' | 'settled' | 'refund_pending' | 'refunded' | 'failed';
+  verifiedByServer: boolean;
+  paystackVerifiedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface PaymentEventLog {
   eventId: string;
   webhookId: string;
@@ -556,7 +691,7 @@ export interface NotificationItem {
   relatedBookingRef?: string;
   relatedPropertyId?: string;
   relatedDisputeId?: string;
-  category?: 'booking' | 'inspection' | 'dispute' | 'verification' | 'payment' | 'system';
+  category?: 'booking' | 'inspection' | 'dispute' | 'verification' | 'payment' | 'support' | 'system';
 }
 
 export interface NotificationDeliveryLog {
@@ -591,7 +726,8 @@ export interface AuditLogEntry {
     | 'payment'
     | 'user'
     | 'settlement'
-    | 'refund';
+    | 'refund'
+    | 'support_ticket';
   targetId: string;
   summary: string;
   createdAt: string;
@@ -613,4 +749,74 @@ export interface SugAnnouncement {
   body: string;
   publishedBy: string;
   createdAt: string;
+}
+
+export type SupportCategory =
+  | 'Booking & Reservations'
+  | 'Payments & Verification'
+  | 'Refunds & Disputes'
+  | 'Lodge Listings & Rooms'
+  | 'Agent Onboarding & KYC'
+  | 'SUG Governance & Approvals'
+  | 'Account & Login Access'
+  | 'Landlord Bank & Rent Transfer'
+  | 'Media & Storage Uploads'
+  | 'Technical Bug / Error'
+  | 'General Inquiry';
+
+export type SupportPriority = 'Critical' | 'High' | 'Normal' | 'Low';
+
+export type SupportStatus = 'New' | 'In Progress' | 'Awaiting User' | 'Resolved' | 'Closed';
+
+export type SupportQueue = 'tech_support' | 'sug_support' | 'agent_operations';
+
+export type SupportMessageSenderType = 'user' | 'ai' | 'tech_admin' | 'sug_admin' | 'system';
+
+export interface SupportTicket {
+  ticketId: string;
+  ticketNumber: string;
+  userId?: string | null;
+  userName: string;
+  userEmail: string;
+  userRole: UserRole | 'guest';
+  subject: string;
+  originalQuestion: string;
+  aiConversationSummary: string;
+  category: SupportCategory;
+  priority: SupportPriority;
+  status: SupportStatus;
+  assignedQueue: SupportQueue;
+  assignedAdminId?: string | null;
+  assignedAdminName?: string | null;
+  unreadByUser: boolean;
+  unreadByStaff: boolean;
+  relatedBookingRef?: string;
+  relatedPropertyId?: string;
+  escalationReason?: string;
+  createdAt: string;
+  updatedAt: string;
+  resolvedAt?: string | null;
+}
+
+export interface SupportMessage {
+  messageId: string;
+  ticketId: string;
+  senderId?: string | null;
+  senderName: string;
+  senderRole: UserRole | 'guest' | 'ai' | 'system';
+  senderType: SupportMessageSenderType;
+  body: string;
+  isInternal: boolean;
+  createdAt: string;
+}
+
+export interface SupportChatTurn {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  escalated?: boolean;
+  ticketNumber?: string;
+  ticketId?: string;
+  createdAt: string;
+  quickPrompts?: string[];
 }

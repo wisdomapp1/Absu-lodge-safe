@@ -10,7 +10,7 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import { useMarketplace } from '../context/MarketplaceContext';
-import { IMAGES } from '../data/seedData';
+import heroCampusImg from '../assets/images/hero_absu_campus_lodge_1795094436025.jpg';
 import { formatNairaFromKobo, nairaToKobo } from '../domain/finance';
 import { isSuperAdminRole, LocationArea, PropertyCategory } from '../domain/types';
 import { RENT_PROTECTION_BANNER_TEXT } from '../domain/validation';
@@ -162,7 +162,7 @@ export function MarketplaceHome() {
                   Book Your ABSU Lodge Online. Lock Your Room. Pay Landlord Direct.
                 </h1>
                 <p className="text-base text-slate-600 max-w-2xl leading-relaxed">
-                  Browse SUG-approved Uturu lodges with individual room availability, walkthrough videos, and Google Maps walking directions. Pay ONLY Platform Charges ({settings.agentCommissionPct}% Commission + {formatNairaFromKobo(settings.infrastructureFeeKobo)} Infrastructure Fee) online to lock your room for {settings.reservationWindowMinutes} minutes—then transfer Annual Rent directly to the unlocked verified landlord bank account. Physical inspection is optional.
+                  Browse SUG-approved Uturu lodges with individual room availability, walkthrough videos, and Google Maps walking directions. Pay ONLY Platform Charges ({settings.agentCommissionPct}% Agent Fee + {formatNairaFromKobo(settings.infrastructureFeeKobo + settings.inspectionFeeKobo)} Inspection Fee) online to lock your room for {settings.reservationWindowMinutes} minutes—then transfer Annual Rent directly to the unlocked verified landlord bank account. Physical inspection is optional.
                 </p>
               </div>
 
@@ -231,7 +231,7 @@ export function MarketplaceHome() {
                   </button>
                 )}
                 <span className="text-slate-600 text-xs">
-                  Platform charges: <strong className="font-mono text-[#111827]">{settings.agentCommissionPct}% + {formatNairaFromKobo(settings.infrastructureFeeKobo)}</strong> · {settings.reservationWindowMinutes}-min room lock · Inspection optional
+                  Platform charges: <strong className="font-mono text-[#111827]">{settings.agentCommissionPct}% Agent Fee + {formatNairaFromKobo(settings.infrastructureFeeKobo + settings.inspectionFeeKobo)} Inspection Fee</strong> · {settings.reservationWindowMinutes}-min room lock · Inspection optional
                 </span>
               </div>
             </div>
@@ -239,7 +239,7 @@ export function MarketplaceHome() {
             <div className="lg:col-span-5">
               <div className="relative h-64 sm:h-80 lg:h-full rounded-2xl overflow-hidden border border-slate-200 bg-slate-100">
                 <img
-                  src={IMAGES.hero}
+                  src={heroCampusImg}
                   alt="Verified student residential lodge near ABSU Uturu"
                   referrerPolicy="no-referrer"
                   className="w-full h-full object-cover"
@@ -267,7 +267,7 @@ export function MarketplaceHome() {
             <div>
               <p className="text-xs text-slate-500">Platform Charges</p>
               <p className="text-xl font-mono font-bold text-[#15803D] tabular-nums mt-0.5">
-                {settings.agentCommissionPct}% + {formatNairaFromKobo(settings.infrastructureFeeKobo)}
+                {settings.agentCommissionPct}% Agent Fee + {formatNairaFromKobo(settings.infrastructureFeeKobo + settings.inspectionFeeKobo)}
               </p>
             </div>
             <div>
@@ -343,6 +343,15 @@ export function MarketplaceHome() {
               <div key={n} className="h-96 bg-slate-100 rounded-2xl animate-pulse border border-slate-200" />
             ))}
           </div>
+        ) : featuredLodges.length === 0 ? (
+          <div className="bg-slate-50 border border-slate-200 rounded-2xl p-8 text-center space-y-1.5">
+            <p className="text-sm font-semibold text-[#111827]">
+              No lodges available yet. Please check back later.
+            </p>
+            <p className="text-xs text-slate-500">
+              Verified SUG-approved Uturu lodges will appear here as soon as agents publish live units.
+            </p>
+          </div>
         ) : (
           <div className="grid md:grid-cols-3 gap-6">
             {featuredLodges.map((prop) => {
@@ -363,7 +372,7 @@ export function MarketplaceHome() {
       </section>
 
       {/* Main Filterable Accommodation Catalog */}
-      <section id="lodges-catalog" className="border-t border-slate-200 bg-slate-50/50 py-12">
+      <section id="lodges-catalog" className="scroll-mt-20 border-t border-slate-200 bg-slate-50/50 py-12">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 space-y-6">
           <div className="flex flex-wrap items-end justify-between gap-4">
             <div>
@@ -486,7 +495,16 @@ export function MarketplaceHome() {
             <span>Pending &amp; unapproved lodges stay hidden until SUG Admin verification.</span>
           </div>
 
-          {filteredLodges.length === 0 ? (
+          {publicProperties.length === 0 ? (
+            <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center space-y-2">
+              <p className="text-base font-semibold text-[#111827]">
+                No lodges available yet. Please check back later.
+              </p>
+              <p className="text-sm text-slate-600">
+                Approved student accommodations around ABSU Uturu will display here once verified by SUG.
+              </p>
+            </div>
+          ) : filteredLodges.length === 0 ? (
             <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center space-y-3">
               <p className="text-base font-semibold text-[#111827]">
                 No lodges match your current filters
@@ -523,13 +541,13 @@ export function MarketplaceHome() {
       </section>
 
       {/* How Direct Online Booking Works + Student Safety */}
-      <section id="how-it-works" className="max-w-7xl mx-auto px-4 sm:px-6 py-14 space-y-12">
+      <section id="how-it-works" className="scroll-mt-20 max-w-7xl mx-auto px-4 sm:px-6 py-14 space-y-12">
         <div className="max-w-2xl">
           <h2 className="text-2xl font-display font-bold text-[#111827]">
             How Direct Online Room Booking Works
           </h2>
           <p className="text-sm text-slate-600 mt-1.5 leading-relaxed">
-            Book your exact room from your phone without compulsory travel. Platform Charges ({settings.agentCommissionPct}% Commission + {formatNairaFromKobo(settings.infrastructureFeeKobo)} Platform Infrastructure Fee) are collected online; Annual Rent goes directly to the verified landlord.
+            Book your exact room from your phone without compulsory travel. Platform Charges ({settings.agentCommissionPct}% Agent Fee + {formatNairaFromKobo(settings.infrastructureFeeKobo + settings.inspectionFeeKobo)} Inspection Fee) are collected online; Annual Rent goes directly to the verified landlord.
           </p>
         </div>
 
@@ -549,7 +567,7 @@ export function MarketplaceHome() {
               02. Pay Platform Charges ({settings.reservationWindowMinutes}m Lock)
             </h3>
             <p className="text-sm text-slate-600 leading-relaxed">
-              Pay {settings.agentCommissionPct}% Agent Commission + {formatNairaFromKobo(settings.infrastructureFeeKobo)} Infrastructure Fee via Paystack to lock your room for {settings.reservationWindowMinutes} minutes.
+              Pay {settings.agentCommissionPct}% Agent Fee + {formatNairaFromKobo(settings.infrastructureFeeKobo + settings.inspectionFeeKobo)} Inspection Fee via Paystack to lock your room for {settings.reservationWindowMinutes} minutes.
             </p>
           </div>
           <div className="border border-slate-200 rounded-2xl p-5 space-y-2.5 bg-white">
@@ -583,7 +601,7 @@ export function MarketplaceHome() {
               Rent is paid DIRECT to the unlocked Verified Landlord Bank Account — never to an agent.
             </h3>
             <p className="text-sm text-slate-300 leading-relaxed">
-              Verified Landlord Bank Details unlock only after Platform Charges clear online. If an agent asks for rent or extra fees, or if anything differs upon move-in, request a refund during the 48-hour hold to freeze commission splits immediately.
+              Verified Landlord Bank Details unlock only after Platform Charges clear online. If an agent asks for rent or extra fees, or if anything differs upon move-in, request a refund during the 48-hour hold to freeze Agent Fee splits immediately.
             </p>
           </div>
           <div className="lg:col-span-4 flex flex-wrap lg:justify-end gap-3">

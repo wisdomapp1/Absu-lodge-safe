@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Building2,
   CalendarCheck,
   Check,
   ChevronLeft,
@@ -20,7 +21,6 @@ import {
 import { useMarketplace } from '../context/MarketplaceContext';
 import { calculateDirectBookingBreakdown, formatNairaFromKobo } from '../domain/finance';
 import { MediaCategory } from '../domain/types';
-import { getOptimizedImageUrl, getOptimizedVideoUrl } from '../lib/cloudinary';
 import { LodgeDirectionsAndStreetView } from './GoogleMapsLodgeExperience';
 
 const GALLERY_CATEGORIES: { id: 'all' | MediaCategory; label: string }[] = [
@@ -73,6 +73,38 @@ export function LodgeDetailsView() {
     setSelectedRoomId(firstAvailable?.roomId || '');
   }, [property?.propertyId]);
 
+  const selectedRoom = useMemo(
+    () => rooms.find((r) => r.roomId === selectedRoomId) || rooms.find((r) => r.status === 'Available') || rooms[0],
+    [rooms, selectedRoomId]
+  );
+
+  const propertyMedia = property?.media || [];
+  const allPhotos = useMemo(() => {
+    const baseImages = propertyMedia.filter((m) => m.type === 'image');
+    const selectedRmMedia = (selectedRoom?.media || []).filter((m) => m.type === 'image');
+    const combined = [...baseImages];
+    for (const rmImg of selectedRmMedia) {
+      if (!combined.some((m) => m.id === rmImg.id)) {
+        combined.push(rmImg);
+      }
+    }
+    if (!selectedRoom) return combined;
+    // Prioritize photos assigned specifically to the currently selected room
+    return [...combined].sort((a, b) => {
+      const aMatch =
+        a.roomId === selectedRoom.roomId || a.roomNumber === selectedRoom.roomNumber ? 0 : 1;
+      const bMatch =
+        b.roomId === selectedRoom.roomId || b.roomNumber === selectedRoom.roomNumber ? 0 : 1;
+      return aMatch - bMatch;
+    });
+  }, [propertyMedia, selectedRoom]);
+
+  const photos = useMemo(() => {
+    if (galleryFilter === 'all') return allPhotos;
+    const filtered = allPhotos.filter((m) => m.category === galleryFilter);
+    return filtered.length > 0 ? filtered : allPhotos;
+  }, [allPhotos, galleryFilter]);
+
   if (!property) {
     return (
       <div className="max-w-4xl mx-auto px-4 py-16 text-center space-y-4">
@@ -87,11 +119,6 @@ export function LodgeDetailsView() {
       </div>
     );
   }
-
-  const selectedRoom = useMemo(
-    () => rooms.find((r) => r.roomId === selectedRoomId) || rooms.find((r) => r.status === 'Available') || rooms[0],
-    [rooms, selectedRoomId]
-  );
 
   const effectiveRentKobo = selectedRoom?.yearlyRentKobo || property.yearlyRentKobo;
   const breakdown = calculateDirectBookingBreakdown(effectiveRentKobo, settings);
@@ -119,18 +146,8 @@ export function LodgeDetailsView() {
       )
   );
 
-  const allPhotos = useMemo(() => property.media.filter((m) => m.type === 'image'), [property.media]);
-  const photos = useMemo(() => {
-    if (galleryFilter === 'all') return allPhotos;
-    const filtered = allPhotos.filter((m) => m.category === galleryFilter);
-    return filtered.length > 0 ? filtered : allPhotos;
-  }, [allPhotos, galleryFilter]);
-
   const safePhotoIdx = Math.min(activePhotoIndex, Math.max(0, photos.length - 1));
-  const currentImage = getOptimizedImageUrl(
-    photos[safePhotoIdx]?.url || property.coverImageUrl,
-    1200
-  );
+  const currentImage = photos[safePhotoIdx]?.url || property.coverImageUrl;
 
   const availableRoomsCount =
     rooms.length > 0 ? rooms.filter((r) => r.status === 'Available').length : property.availableRooms;
@@ -323,12 +340,19 @@ export function LodgeDetailsView() {
                 onTouchEnd={handleTouchEnd}
                 className="relative aspect-[16/10] bg-slate-100 rounded-2xl overflow-hidden border border-slate-200 select-none"
               >
-                <img
-                  src={currentImage}
-                  alt={property.title}
-                  referrerPolicy="no-referrer"
-                  className="w-full h-full object-cover"
-                />
+                {currentImage ? (
+                  <img
+                    src={currentImage}
+                    alt={property.title}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-emerald-50 to-slate-100 text-emerald-900 p-6 text-center">
+                    <Building2 className="w-10 h-10 mb-2 opacity-70" />
+                    <span className="text-sm font-medium">{property.title}</span>
+                  </div>
+                )}
 
                 {photos.length > 1 && (
                   <>
@@ -374,16 +398,21 @@ export function LodgeDetailsView() {
                       key={m.id}
                       type="button"
                       onClick={() => setActivePhotoIndex(idx)}
-                      className={`aspect-[4/3] rounded-xl overflow-hidden border-2 transition-colors ${
+                      className={`relative aspect-[4/3] rounded-xl overflow-hidden border-2 transition-colors ${
                         safePhotoIdx === idx ? 'border-[#16A34A]' : 'border-slate-200'
                       }`}
                     >
                       <img
-                        src={getOptimizedImageUrl(m.url, 320)}
+                        src={m.url}
                         alt={m.caption}
                         referrerPolicy="no-referrer"
                         className="w-full h-full object-cover"
                       />
+                      {m.roomNumber && (
+                        <span className="absolute bottom-1 left-1 px-1.5 py-0.5 bg-black/75 text-white text-[9px] font-mono rounded">
+                          {m.roomNumber}
+                        </span>
+                      )}
                     </button>
                   ))}
                 </div>
@@ -669,24 +698,16 @@ export function LodgeDetailsView() {
                 </div>
                 <div className="flex items-center justify-between">
                   <dt className="text-slate-600">
-                    Agent Commission ({settings.agentCommissionPct}%)
+                    Agent Fee ({settings.agentCommissionPct}%)
                   </dt>
                   <dd className="font-mono font-semibold text-[#111827] tabular-nums">
                     {formatNairaFromKobo(breakdown.agentCommissionKobo)}
                   </dd>
                 </div>
                 <div className="flex items-center justify-between">
-                  <dt className="text-slate-600">Platform Infrastructure Fee</dt>
+                  <dt className="text-slate-600">Inspection Fee (100% Platform)</dt>
                   <dd className="font-mono font-semibold text-[#111827] tabular-nums">
-                    {formatNairaFromKobo(breakdown.infrastructureFeeKobo)}
-                  </dd>
-                </div>
-                <div className="flex items-center justify-between">
-                  <dt className="text-slate-600">
-                    Inspection Fee ({breakdown.inspectionFeeKobo === 0 ? 'Optional' : 'Configured'})
-                  </dt>
-                  <dd className="font-mono font-semibold text-[#111827] tabular-nums">
-                    {formatNairaFromKobo(breakdown.inspectionFeeKobo)}
+                    {formatNairaFromKobo(breakdown.infrastructureFeeKobo + breakdown.inspectionFeeKobo)}
                   </dd>
                 </div>
                 <div className="flex items-center justify-between pt-3 border-t border-slate-100 text-base">
@@ -745,7 +766,7 @@ export function LodgeDetailsView() {
                 <div className="flex items-center gap-3">
                   {agent?.profilePhotoUrl && (
                     <img
-                      src={getOptimizedImageUrl(agent.profilePhotoUrl, 120)}
+                      src={agent.profilePhotoUrl}
                       alt={agent.fullName}
                       className="w-10 h-10 rounded-full object-cover border border-slate-200"
                     />
@@ -806,7 +827,7 @@ export function LodgeDetailsView() {
                   controls
                   autoPlay
                   playsInline
-                  src={getOptimizedVideoUrl(property.videoTourUrl)}
+                  src={property.videoTourUrl}
                   className="w-full aspect-video bg-black rounded-xl"
                 />
               ) : (
@@ -821,7 +842,7 @@ export function LodgeDetailsView() {
                     <Play className="w-10 h-10 mx-auto text-[#16A34A]" />
                     <p className="text-sm font-semibold">MP4 Walkthrough Preview</p>
                     <p className="text-xs text-slate-200">
-                      Walkthrough videos uploaded by agents stream directly via Cloudinary CDN when configured.
+                      Walkthrough videos uploaded by agents stream directly from verified ABSU LodgeSafe Supabase Storage (`lodge-videos`).
                     </p>
                   </div>
                 </div>

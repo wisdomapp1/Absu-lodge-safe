@@ -1,0 +1,150 @@
+import {
+  corsHeaders,
+  getAuthenticatedUser,
+  getServiceClient,
+  jsonResponse,
+} from '../_shared/utils.ts';
+
+Deno.serve(async (req) => {
+  if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
+
+  try {
+    const user = await getAuthenticatedUser(req);
+    if (!user || !user.email) {
+      return jsonResponse({ error: 'Valid invited admin session is required.' }, 401);
+    }
+
+    const supabase = getServiceClient();
+    const nowIso = new Date().toISOString();
+
+    const { data: invites, error: lookupErr } = await supabase
+      .from('admin_invitations')
+      .select('*')
+      .or(`target_user_id.eq.${user.id},email.ilike.${user.email.toLowerCase()}`)
+      .order('invited_at', { ascending: false })
+      .limit(1);
+
+    if (lookupErr) {
+      return jsonResponse({ error: lookupErr.message }, 500);
+    }
+
+    const invitation = invites?.[0];
+    if (!invitation) {
+      return jsonResponse(
+        {
+          error:
+            'No authorized official invitation was found for this account. Administrative roles require a verified Technician invitation.',
+        },
+        403
+      );
+    }
+
+    if (
+      invitation.status === 'revoked' ||
+      invitation.status === 'suspended' ||
+      invitation.account_active === false
+    ) {
+      return jsonResponse(
+        {
+          error: `This administrative invitation has been ${invitation.status === 'revoked' ? 'revoked' : 'disabled'}. Contact the Platform Technician.`,
+        },
+        403
+      );
+    }
+
+    if (
+      invitation.status === 'pending' &&
+      invitation.expires_at &&
+      new Date(invitation.expires_at).getTime() < Date.now()
+    ) {
+      await supabase
+        .from('admin_invitations')
+        .update({ status: 'expired', updated_at: nowIso })
+        .eq('id', invitation.id);
+      return jsonResponse(
+        {
+          error:
+            'This invitation link has expired. Ask the Platform Technician to resend your invitation.',
+        },
+        410
+      );
+    }
+
+    const assignedRole = String(invitation.target_role);
+    if (!['sug_admin', 'sug_president', 'tech_admin'].includes(assignedRole)) {
+      return jsonResponse({ error: 'Invalid server-side invitation role.' }, 403);
+    }
+
+    const acceptedAt = invitation.accepted_at || nowIso;
+
+    await supabase
+      .from('admin_invitations')
+      .update({
+        status: 'accepted',
+        account_active: true,
+        accepted_at: acceptedAt,
+        target_user_id: user.id,
+        updated_at: nowIso,
+      })
+      .eq('id', invitation.id);
+
+    await supabase.from('profiles').upsert(
+      {
+        id: user.id,
+        full_name: invitation.full_name,
+        email: user.email.toLowerCase(),
+        whatsapp_number: invitation.whatsapp_number,
+        phone: invitation.whatsapp_number,
+        office_title: invitation.office_title,
+        is_active: true,
+        updated_at: nowIso,
+      },
+      { onConflict: 'id' }
+    );
+
+    await supabase.from('user_roles').upsert(
+      {
+        user_id: user.id,
+        role: assignedRole,
+        is_active: true,
+        office_title: invitation.office_title,
+        updated_at: nowIso,
+      },
+      { onConflict: 'user_id' }
+    );
+
+    await supabase.auth.admin.updateUserById(user.id, {
+      user_metadata: {
+        ...(user.user_metadata || {}),
+        full_name: invitation.full_name,
+        whatsapp_number: invitation.whatsapp_number,
+        phone: invitation.whatsapp_number,
+        office_title: invitation.office_title,
+        role: assignedRole,
+        invite_setup_pending: false,
+        password_setup_completed: true,
+      },
+    });
+
+    await supabase.from('audit_logs').insert({
+      actor_id: user.id,
+      action: 'ADMIN_INVITE_ACCEPTED',
+      target_type: 'user',
+      target_id: user.id,
+      summary: `Invited ${assignedRole} ${invitation.full_name} (${user.email}) completed password setup and activated account.`,
+    });
+
+    return jsonResponse({
+      ok: true,
+      role: assignedRole,
+      fullName: invitation.full_name,
+      email: user.email.toLowerCase(),
+      whatsappNumber: invitation.whatsapp_number,
+      officeTitle: invitation.office_title,
+    });
+  } catch (err: unknown) {
+    const message =
+      err instanceof Error ? err.message : 'Unable to complete admin invitation onboarding.';
+    return jsonResponse({ error: message }, 500);
+  }
+});

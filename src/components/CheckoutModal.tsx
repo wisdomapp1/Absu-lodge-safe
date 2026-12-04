@@ -53,7 +53,7 @@ export function CheckoutModal() {
     agents,
     initializeAndVerifyBooking,
     submitDirectRentPaymentReport,
-    setActivePage,
+    navigateToDashboardSection,
     showToast,
   } = useMarketplace();
 
@@ -169,7 +169,7 @@ export function CheckoutModal() {
       const ref = `ABSU-${Date.now()}`;
       const handler = window.PaystackPop.setup({
         key: paystackPublicKey,
-        email: currentUser?.email || 'student@absu.edu.ng',
+        email: currentUser?.email || '',
         amount: breakdown.totalPayableKobo,
         currency: 'NGN',
         ref,
@@ -240,7 +240,7 @@ export function CheckoutModal() {
     setPaidBooking(null);
     setCheckoutRoom(null);
     setCheckoutProperty(null);
-    setActivePage('student-dashboard');
+    navigateToDashboardSection('student-dashboard', 'bookings');
   };
 
   const downloadPlatformFeeReceipt = (bk: BookingRecord) => {
@@ -255,12 +255,11 @@ export function CheckoutModal() {
       `Booking Date: ${bk.createdAt.slice(0, 10)}`,
       `Status: ${bk.status} (${bk.paymentStatus})`,
       '--------------------------------------------------------------',
-      `Agent Commission (${settings.agentCommissionPct}%): ${formatNairaFromKobo(bk.breakdown.agentCommissionKobo)}`,
+      `Agent Fee (${settings.agentCommissionPct}%): ${formatNairaFromKobo(bk.breakdown.agentCommissionKobo)}`,
       `  -> Agent Share (40%): ${formatNairaFromKobo(bk.breakdown.agentEarningsKobo)}`,
       `  -> ABSU SUG Share (35%): ${formatNairaFromKobo(bk.breakdown.sugAllocationKobo)}`,
       `  -> Tech Team Share (25%): ${formatNairaFromKobo(bk.breakdown.platformAgentShareKobo)}`,
-      `Platform Infrastructure Fee (100%): ${formatNairaFromKobo(bk.breakdown.infrastructureFeeKobo)}`,
-      `Optional Inspection Fee: ${formatNairaFromKobo(bk.breakdown.inspectionFeeKobo)}`,
+      `Inspection Fee (100% Platform): ${formatNairaFromKobo(bk.breakdown.infrastructureFeeKobo + bk.breakdown.inspectionFeeKobo)}`,
       `TOTAL PLATFORM CHARGES PAID ONLINE: ${formatNairaFromKobo(bk.breakdown.totalPayableKobo)}`,
       `Paystack Reference: ${bk.paystackReference || bk.bookingReference}`,
     ].join('\n');
@@ -309,12 +308,11 @@ export function CheckoutModal() {
     }
   };
 
-  const agentPhone =
-    paidBooking?.agentPhone || agentRecord?.phone || '+2348067743102';
+  const agentPhone = paidBooking?.agentPhone || agentRecord?.phone || '';
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/65 flex items-center justify-center p-4 overflow-y-auto">
-      <div className="bg-white rounded-2xl max-w-xl w-full border border-slate-200 overflow-hidden my-8 text-[#111827] shadow-xl">
+    <div className="fixed inset-0 z-50 bg-black/65 flex items-start sm:items-center justify-center p-4 overflow-y-auto">
+      <div className="bg-white rounded-2xl max-w-xl w-full border border-slate-200 overflow-hidden my-auto text-[#111827] shadow-xl">
         {/* Header */}
         <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
           <div>
@@ -380,21 +378,15 @@ export function CheckoutModal() {
                 <span className="font-semibold">{checkoutRoom?.roomNumber || 'Standard Unit'}</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-600">Agent Commission ({settings.agentCommissionPct}%)</span>
+                <span className="text-slate-600">Agent Fee ({settings.agentCommissionPct}%)</span>
                 <span className="font-mono font-semibold">
                   {formatNairaFromKobo(breakdown.agentCommissionKobo)}
                 </span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-600">Platform Infrastructure Fee</span>
+                <span className="text-slate-600">Inspection Fee (100% Platform)</span>
                 <span className="font-mono font-semibold">
-                  {formatNairaFromKobo(breakdown.infrastructureFeeKobo)}
-                </span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-600">Inspection Fee (Admin Set)</span>
-                <span className="font-mono font-semibold">
-                  {formatNairaFromKobo(breakdown.inspectionFeeKobo)}
+                  {formatNairaFromKobo(breakdown.infrastructureFeeKobo + breakdown.inspectionFeeKobo)}
                 </span>
               </div>
               <div className="flex justify-between pt-2 border-t border-slate-200 text-sm font-bold">
@@ -487,21 +479,15 @@ export function CheckoutModal() {
 
             <div className="border border-slate-200 rounded-2xl p-4 space-y-2.5 text-sm bg-slate-50">
               <div className="flex justify-between">
-                <span className="text-slate-600">Agent Commission ({settings.agentCommissionPct}%)</span>
+                <span className="text-slate-600">Agent Fee ({settings.agentCommissionPct}%)</span>
                 <span className="font-mono font-semibold tabular-nums">
                   {formatNairaFromKobo(breakdown.agentCommissionKobo)}
                 </span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-600">Platform Infrastructure Fee</span>
+                <span className="text-slate-600">Inspection Fee (100% Platform)</span>
                 <span className="font-mono font-semibold tabular-nums">
-                  {formatNairaFromKobo(breakdown.infrastructureFeeKobo)}
-                </span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-600">Inspection Fee</span>
-                <span className="font-mono font-semibold tabular-nums">
-                  {formatNairaFromKobo(breakdown.inspectionFeeKobo)}
+                  {formatNairaFromKobo(breakdown.infrastructureFeeKobo + breakdown.inspectionFeeKobo)}
                 </span>
               </div>
               <div className="flex justify-between pt-2.5 border-t border-slate-200 text-base font-bold">
@@ -809,32 +795,35 @@ export function CheckoutModal() {
 
             <div className="border border-slate-200 rounded-2xl p-4 space-y-2.5 text-xs">
               <p className="font-semibold text-[#111827]">
-                Assigned Agent: {paidBooking.agentName} ({agentPhone})
+                Assigned Agent: {paidBooking.agentName}
+                {agentPhone ? ` (${agentPhone})` : ''}
               </p>
-              <div className="grid grid-cols-2 gap-2">
-                <a
-                  href={`tel:${agentPhone}`}
-                  className="min-h-[44px] inline-flex items-center justify-center gap-2 px-3 py-2 bg-[#16A34A] hover:bg-[#15803D] text-white font-bold rounded-xl"
-                >
-                  <PhoneCall className="w-4 h-4" />
-                  <span>Call Agent</span>
-                </a>
-                <a
-                  href={buildStudentToAgentWhatsAppLink({
-                    agentPhone,
-                    agentName: paidBooking.agentName,
-                    lodgeTitle: paidBooking.propertyTitle,
-                    bookingReference: paidBooking.bookingReference,
-                    inspectionDate: paidBooking.inspectionDate,
-                  })}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="min-h-[44px] inline-flex items-center justify-center gap-2 px-3 py-2 bg-white border border-green-300 text-[#15803D] font-bold rounded-xl hover:bg-green-50"
-                >
-                  <MessageCircle className="w-4 h-4" />
-                  <span>WhatsApp Agent</span>
-                </a>
-              </div>
+              {agentPhone && (
+                <div className="grid grid-cols-2 gap-2">
+                  <a
+                    href={`tel:${agentPhone}`}
+                    className="min-h-[44px] inline-flex items-center justify-center gap-2 px-3 py-2 bg-[#16A34A] hover:bg-[#15803D] text-white font-bold rounded-xl"
+                  >
+                    <PhoneCall className="w-4 h-4" />
+                    <span>Call Agent</span>
+                  </a>
+                  <a
+                    href={buildStudentToAgentWhatsAppLink({
+                      agentPhone,
+                      agentName: paidBooking.agentName,
+                      lodgeTitle: paidBooking.propertyTitle,
+                      bookingReference: paidBooking.bookingReference,
+                      inspectionDate: paidBooking.inspectionDate,
+                    })}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="min-h-[44px] inline-flex items-center justify-center gap-2 px-3 py-2 bg-white border border-green-300 text-[#15803D] font-bold rounded-xl hover:bg-green-50"
+                  >
+                    <MessageCircle className="w-4 h-4" />
+                    <span>WhatsApp Agent</span>
+                  </a>
+                </div>
+              )}
             </div>
 
             <button

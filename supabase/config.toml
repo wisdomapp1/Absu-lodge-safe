@@ -33,6 +33,28 @@ verify_jwt = true
 [functions.manage-lodge-approval]
 verify_jwt = true
 
+[functions.invite-agent]
+verify_jwt = true
+
+[functions.manage-agent-invitation]
+verify_jwt = true
+
+[functions.complete-agent-invite]
+verify_jwt = true
+
+[functions.invite-sug-admin]
+verify_jwt = true
+
+[functions.invite-tech-admin]
+verify_jwt = true
+
+[functions.manage-admin-access]
+verify_jwt = true
+
+[functions.complete-admin-invite]
+verify_jwt = true
+
 # Hourly Cron Schedules (Apply in Supabase Dashboard -> Edge Functions / pg_cron):
 # - process-auto-confirmations: "0 * * * *" (Every hour)
 # - process-splits:             "15 * * * *" (Every hour, after auto-confirmations)
+

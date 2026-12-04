@@ -1,4 +1,14 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
+import {
+  ActivePage,
+  AgentSection,
+  buildDashboardSearch,
+  getDashboardPageForRole,
+  parseDashboardUrlState,
+  StudentSection,
+  SugSection,
+  TechSection,
+} from '../domain/navigation';
 import {
   calculateDirectBookingBreakdown,
   computeReservationExpiryIso,
@@ -10,27 +20,45 @@ import {
 } from '../domain/finance';
 import { canTransitionBooking } from '../domain/bookingMachine';
 import {
+  canRoleInviteAgents,
+  canRoleInviteSugAdmins,
+  canRoleInviteTechAdmins,
+  canRoleManageAdminAccount,
   detectSuspiciousListingDescription,
+  findDuplicateActiveAdminInvitation,
+  findDuplicateActiveInvitation,
   generateBookingReference,
   isInspectionConfirmationEligible,
   processIdempotentWebhook,
+  validateAdminInvitationInput,
+  validateEmailAddress,
   validateInspectionContact,
   validateLodgeMediaRequirements,
+  validateNigerianWhatsApp,
   validateNubanAccountNumber,
+  validatePasswordStrength,
+  validatePasswordsMatch,
   validateSingleUseLandlordToken,
+  validateStudentRegistrationInput,
 } from '../domain/validation';
 import {
+  AdminInvitationRecord,
+  AdminInvitationRole,
+  AgentInvitationRecord,
   AgentProfile,
   AgentStatus,
   AuditLogEntry,
+  AuthFlowType,
   BackupSnapshot,
   BeneficiaryAccount,
   BookingRecord,
+  BootstrappedAdminAccount,
   CommissionAllocation,
   DisputeCase,
   DisputeReason,
   DisputeStatus,
   InspectionContactDetails,
+  isAnyAdminRole,
   isSugAdminRole,
   isSuperAdminRole,
   LandlordBankChangeRequest,
@@ -44,59 +72,63 @@ import {
   PaymentEventLog,
   PlatformSettings,
   PropertyCategory,
+  PropertyDocumentItem,
+  PropertyDocumentType,
   PropertyListing,
+  PropertyMediaItem,
   PropertyReview,
   RefundRecord,
   RoomReservation,
   RoomStatus,
   RoomUnit,
   SettlementTransferRecord,
+  StorageBucketName,
   SugAnnouncement,
+  SupportCategory,
+  SupportMessage,
+  SupportMessageSenderType,
+  SupportPriority,
+  SupportQueue,
+  SupportStatus,
+  SupportTicket,
+  TransactionRecord,
   UserProfile,
   UserRole,
 } from '../domain/types';
 import {
+  canViewerManageTicket,
+  filterVisibleTicketMessages,
+  formatTicketEscalationMessage,
+  sanitizeUserContextForAi,
+} from '../domain/support';
+import {
+  resolveUploadKindFromMedia,
+  STORAGE_BUCKETS,
+} from '../domain/storage';
+import {
+  createPrivateDocumentSignedUrl,
+  deleteStorageObject,
+} from '../lib/supabaseStorage';
+import {
   DEMO_USERS,
-  IMAGES,
-  SEED_AGENTS,
-  SEED_ANNOUNCEMENTS,
-  SEED_AUDIT_LOGS,
-  SEED_BACKUPS,
-  SEED_BANK_CHANGE_REQUESTS,
-  SEED_BENEFICIARY_ACCOUNTS,
-  SEED_BOOKINGS,
-  SEED_COMMISSION_ALLOCATIONS,
-  SEED_CONFIRMATION_TOKENS,
-  SEED_DISPUTES,
-  SEED_LANDLORDS,
-  SEED_NOTIFICATION_LOGS,
-  SEED_NOTIFICATIONS,
-  SEED_PAYMENT_EVENTS,
-  SEED_PROPERTIES,
-  SEED_REFUNDS,
-  SEED_RESERVATIONS,
-  SEED_REVIEWS,
-  SEED_SETTLEMENTS,
-  SEED_SUG_ADMINS,
   SugAdminAccount,
 } from '../data/seedData';
 import {
+  ensureUserProfileAndRole,
+  fetchServerControlledAuthIdentity,
   fetchServerControlledUserRole,
+  fetchUserProfileRow,
+  getAuthRedirectUrl,
   getSupabaseClient,
+  invokeSupabaseEdgeFunction,
   isSupabaseConfigured,
+  parseAuthCallbackFromUrl,
   subscribeMarketplaceRealtime,
   testSupabaseConnection,
 } from '../lib/supabase';
 import { UnconfiguredSmsProvider } from '../lib/sms';
 
-export type ActivePage =
-  | 'home'
-  | 'lodge-details'
-  | 'student-dashboard'
-  | 'agent-dashboard'
-  | 'sug-dashboard'
-  | 'tech-dashboard'
-  | 'policies';
+export type { ActivePage, AgentSection, StudentSection, SugSection, TechSection } from '../domain/navigation';
 
 interface ToastMessage {
   id: string;
@@ -107,14 +139,31 @@ interface ToastMessage {
 interface MarketplaceContextValue {
   activePage: ActivePage;
   setActivePage: (page: ActivePage) => void;
+  studentSection: StudentSection;
+  setStudentSection: (section: StudentSection) => void;
+  agentSection: AgentSection;
+  setAgentSection: (section: AgentSection) => void;
+  agentSectionResetTick: number;
+  sugSection: SugSection;
+  setSugSection: (section: SugSection) => void;
+  techSection: TechSection;
+  setTechSection: (section: TechSection) => void;
+  navigateToDashboardSection: (
+    page: 'student-dashboard' | 'agent-dashboard' | 'sug-dashboard' | 'tech-dashboard',
+    section: string
+  ) => void;
+  homeScrollRequest: { sectionId: string; tick: number } | null;
+  clearHomeScrollRequest: () => void;
+  navigateToHomeSection: (sectionId?: string) => void;
   selectedPropertyId: string | null;
   openPropertyDetails: (propertyId: string) => void;
   currentUser: UserProfile | null;
   authReady: boolean;
+  authError: string | null;
+  clearAuthError: () => void;
   isLoadingData: boolean;
   dataError: string | null;
   retryDataSync: () => Promise<void>;
-  firebaseConnected: boolean;
   supabaseConfigured: boolean;
   supabaseConnected: boolean;
   realtimeConnected: boolean;
@@ -125,38 +174,84 @@ interface MarketplaceContextValue {
   checkoutRoom: RoomUnit | null;
   setCheckoutRoom: (room: RoomUnit | null) => void;
   activeReservation: RoomReservation | null;
+  activeAuthFlow: AuthFlowType | null;
+  authLinkError: string | null;
+  clearAuthFlow: () => void;
+  pendingVerificationEmail: string | null;
+  setPendingVerificationEmail: (email: string | null) => void;
+  profileSyncWarning: string | null;
+  retryStudentProfileSync: () => Promise<boolean>;
   signInWithGoogle: () => Promise<void>;
-  signInWithSupabaseEmail: (email: string, password: string) => Promise<{ ok: boolean; error?: string }>;
-  signInStudentWithPhonePassword: (phone: string, password: string) => Promise<{ ok: boolean; error?: string }>;
+  signInWithSupabaseEmail: (
+    email: string,
+    password: string,
+    expectedPortal?: 'student' | 'agent' | 'any'
+  ) => Promise<{ ok: boolean; error?: string; needsInviteSetup?: boolean }>;
+  requestPasswordReset: (email: string) => Promise<{ ok: boolean; error?: string }>;
+  completeAgentInviteOnboarding: (
+    newPassword: string,
+    confirmPassword: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  completeAdminInviteOnboarding: (
+    newPassword: string,
+    confirmPassword: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  completePasswordRecovery: (
+    newPassword: string,
+    confirmPassword: string
+  ) => Promise<{ ok: boolean; error?: string }>;
   switchDemoRole: (
     role: 'student' | 'agent' | 'sug_admin' | 'super_admin' | 'sug_president' | 'tech_manager'
   ) => void;
   registerStudentAccount: (input: {
     fullName: string;
-    email?: string;
-    phone: string;
-    whatsappNumber: string;
-    matricNumber?: string;
-    department?: string;
-    faculty?: string;
-  }) => void;
-  registerAgentAccount: (input: {
-    fullName: string;
-    phone: string;
-    whatsappNumber: string;
     email: string;
-    absuId?: string;
-    ninNumber: string;
-    operatingArea: LocationArea;
-    idDocumentName: string;
-    idDocumentUrl?: string;
-    profilePhotoUrl?: string;
-    bankName: string;
-    accountNumber: string;
-    accountName: string;
-    emergencyContact: string;
-    experienceYears: number;
-  }) => void;
+    whatsappNumber: string;
+    password: string;
+    confirmPassword: string;
+  }) => Promise<{
+    ok: boolean;
+    requiresEmailVerification?: boolean;
+    duplicateEmail?: boolean;
+    email?: string;
+    error?: string;
+  }>;
+  resendStudentVerificationEmail: (email: string) => Promise<{ ok: boolean; error?: string }>;
+  agentInvitations: AgentInvitationRecord[];
+  isLoadingAgentInvitations: boolean;
+  fetchAgentInvitationsAsAdmin: () => Promise<{ ok: boolean; error?: string }>;
+  inviteAgentAsAdmin: (input: {
+    fullName: string;
+    email: string;
+    whatsappNumber: string;
+    referenceNumber?: string;
+  }) => Promise<{ ok: boolean; invitation?: AgentInvitationRecord; error?: string }>;
+  manageAgentInvitationAsAdmin: (
+    invitationId: string,
+    action: 'resend' | 'suspend' | 'reactivate' | 'revoke'
+  ) => Promise<{ ok: boolean; error?: string }>;
+  adminInvitations: AdminInvitationRecord[];
+  bootstrappedAdmins: BootstrappedAdminAccount[];
+  isLoadingAdminDirectory: boolean;
+  fetchAdminDirectoryAsTech: () => Promise<{ ok: boolean; error?: string }>;
+  inviteSugAdminAsTech: (input: {
+    fullName: string;
+    email: string;
+    whatsappNumber: string;
+    officeTitle: string;
+    targetRole: 'sug_admin' | 'sug_president';
+  }) => Promise<{ ok: boolean; invitation?: AdminInvitationRecord; error?: string }>;
+  inviteTechAdminAsTech: (input: {
+    fullName: string;
+    email: string;
+    whatsappNumber: string;
+    officeTitle: string;
+  }) => Promise<{ ok: boolean; invitation?: AdminInvitationRecord; error?: string }>;
+  manageAdminAccessAsTech: (params: {
+    action: 'resend' | 'disable' | 'enable' | 'revoke' | 'disable_user' | 'enable_user';
+    invitationId?: string;
+    userId?: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
   logoutUser: () => Promise<void>;
   settings: PlatformSettings;
   updatePlatformSettings: (next: Partial<PlatformSettings>) => Promise<{ ok: boolean; error?: string }>;
@@ -170,6 +265,7 @@ interface MarketplaceContextValue {
   reservations: RoomReservation[];
   properties: PropertyListing[];
   bookings: BookingRecord[];
+  transactions: TransactionRecord[];
   disputes: DisputeCase[];
   settlements: SettlementTransferRecord[];
   refunds: RefundRecord[];
@@ -272,6 +368,7 @@ interface MarketplaceContextValue {
   ) => Promise<{ ok: boolean; error?: string }>;
   retryNotificationLogAsAdmin: (logId: string) => Promise<{ ok: boolean; error?: string }>;
   submitNewLodge: (input: {
+    propertyId?: string;
     title: string;
     category: PropertyListing['category'];
     locationArea: PropertyListing['locationArea'];
@@ -293,14 +390,75 @@ interface MarketplaceContextValue {
     landlordAuthorizationDoc: string;
     saveAsDraft?: boolean;
     mediaNames: {
+      id?: string;
       type: 'image' | 'video';
       category?: MediaCategory;
       name: string;
       previewUrl?: string;
-      cloudinaryPublicId?: string;
+      storageBucket?: StorageBucketName;
+      storagePath?: string;
+      mimeType?: string;
+      roomId?: string;
+      roomNumber?: string;
       sizeBytes: number;
     }[];
-  }) => { ok: boolean; error?: string };
+    propertyDocuments?: {
+      id?: string;
+      documentType: PropertyDocumentType;
+      storagePath: string;
+      fileName: string;
+      mimeType?: string;
+      fileSizeBytes: number;
+    }[];
+  }) => Promise<{ ok: boolean; propertyId?: string; error?: string }>;
+  updateLodge: (
+    propertyId: string,
+    input: {
+      title: string;
+      category: PropertyListing['category'];
+      locationArea: PropertyListing['locationArea'];
+      preciseAddress: string;
+      coordinates?: { lat: number; lng: number };
+      landlordId?: string;
+      yearlyRentNaira: number;
+      availableRooms: number;
+      description: string;
+      amenities: string[];
+      electricityInfo?: string;
+      waterInfo?: string;
+      securityInfo?: string;
+      landlordName: string;
+      landlordPhone: string;
+      caretakerName: string;
+      caretakerPhone: string;
+      landlordAuthorizationDoc: string;
+      saveAsDraft?: boolean;
+      mediaNames: {
+        id?: string;
+        type: 'image' | 'video';
+        category?: MediaCategory;
+        name: string;
+        previewUrl?: string;
+        storageBucket?: StorageBucketName;
+        storagePath?: string;
+        mimeType?: string;
+        roomId?: string;
+        roomNumber?: string;
+        sizeBytes: number;
+      }[];
+      propertyDocuments?: {
+        id?: string;
+        documentType: PropertyDocumentType;
+        storagePath: string;
+        fileName: string;
+        mimeType?: string;
+        fileSizeBytes: number;
+      }[];
+    }
+  ) => Promise<{ ok: boolean; error?: string }>;
+  getPrivateDocumentSignedUrl: (
+    storagePath: string
+  ) => Promise<{ signedUrl?: string; error?: string }>;
   addOrUpdateRoomUnit: (
     propertyId: string,
     roomInput: {
@@ -320,7 +478,11 @@ interface MarketplaceContextValue {
     options?: { rejectionReason?: string; title?: string; availableRooms?: number }
   ) => { ok: boolean; error?: string };
   deleteLodgeAsSuperAdmin: (propertyId: string) => { ok: boolean; error?: string };
-  reviewAgentAsSuperAdmin: (agentId: string, status: AgentStatus) => { ok: boolean; error?: string };
+  reviewAgentAsSuperAdmin: (
+    agentId: string,
+    status: AgentStatus,
+    reason?: string
+  ) => Promise<{ ok: boolean; error?: string }>;
   createSugAdminAsSuperAdmin: (input: {
     fullName: string;
     email: string;
@@ -346,6 +508,59 @@ interface MarketplaceContextValue {
   createBackupSnapshot: () => void;
   publishAnnouncement: (title: string, body: string) => void;
   updateUserRoleAsTech: (uid: string, role: UserRole) => void;
+  supportTickets: SupportTicket[];
+  supportMessagesByTicket: Record<string, SupportMessage[]>;
+  isLoadingSupportTickets: boolean;
+  supportAiConfigured: boolean | null;
+  supportWidgetOpen: boolean;
+  setSupportWidgetOpen: (open: boolean) => void;
+  refreshSupportTickets: () => Promise<void>;
+  sendSupportChatMessage: (input: {
+    message: string;
+    history: { role: 'user' | 'assistant'; content: string }[];
+    sessionKey: string;
+    guestName?: string;
+    guestEmail?: string;
+  }) => Promise<{
+    ok: boolean;
+    reply?: string;
+    escalated?: boolean;
+    ticket?: SupportTicket;
+    ticketNumber?: string;
+    error?: string;
+    aiConfigured?: boolean;
+  }>;
+  createHumanSupportTicket: (input: {
+    subject: string;
+    question: string;
+    category: SupportCategory;
+    aiConversationSummary?: string;
+    relatedBookingRef?: string;
+    relatedPropertyId?: string;
+    guestName?: string;
+    guestEmail?: string;
+  }) => Promise<{
+    ok: boolean;
+    ticket?: SupportTicket;
+    confirmationMessage?: string;
+    error?: string;
+  }>;
+  replyToSupportTicket: (input: {
+    ticketId: string;
+    message: string;
+    isInternal?: boolean;
+    nextStatus?: SupportStatus;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  manageSupportTicketAsStaff: (input: {
+    ticketId: string;
+    status?: SupportStatus;
+    priority?: SupportPriority;
+    assignedQueue?: SupportQueue;
+    assignToSelf?: boolean;
+    unassign?: boolean;
+    markStaffRead?: boolean;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  markSupportTicketRead: (ticketId: string) => Promise<void>;
 }
 
 const MarketplaceContext = createContext<MarketplaceContextValue | null>(null);
@@ -367,14 +582,131 @@ function syncPropertyRoomSummary(prop: PropertyListing, nextRooms: RoomUnit[]): 
   };
 }
 
+const SANDBOX_DEMO_ROLE_KEY = 'absu_sandbox_demo_role';
+
+function mapSupportTicketRow(raw: Record<string, any>): SupportTicket {
+  const ticketId = String(raw.ticketId || raw.id || '');
+  return {
+    ticketId,
+    ticketNumber: String(raw.ticketNumber || raw.ticket_number || ticketId),
+    userId: (raw.userId ?? raw.user_id ?? null) ? String(raw.userId ?? raw.user_id) : null,
+    userName: String(raw.userName || raw.user_name || 'ABSU User'),
+    userEmail: String(raw.userEmail || raw.user_email || ''),
+    userRole: (raw.userRole || raw.user_role || 'guest') as UserRole | 'guest',
+    subject: String(raw.subject || 'Support Request'),
+    originalQuestion: String(raw.originalQuestion || raw.original_question || ''),
+    aiConversationSummary: String(
+      raw.aiConversationSummary || raw.ai_conversation_summary || ''
+    ),
+    category: (raw.category || 'General Inquiry') as SupportCategory,
+    priority: (raw.priority || 'Normal') as SupportPriority,
+    status: (raw.status || 'New') as SupportStatus,
+    assignedQueue: (raw.assignedQueue || raw.assigned_queue || 'tech_support') as SupportQueue,
+    assignedAdminId:
+      (raw.assignedAdminId ?? raw.assigned_admin_id ?? null)
+        ? String(raw.assignedAdminId ?? raw.assigned_admin_id)
+        : null,
+    assignedAdminName:
+      (raw.assignedAdminName ?? raw.assigned_admin_name ?? null)
+        ? String(raw.assignedAdminName ?? raw.assigned_admin_name)
+        : null,
+    unreadByUser: Boolean(raw.unreadByUser ?? raw.unread_by_user),
+    unreadByStaff: Boolean(raw.unreadByStaff ?? raw.unread_by_staff),
+    relatedBookingRef:
+      raw.relatedBookingRef || raw.related_booking_ref
+        ? String(raw.relatedBookingRef || raw.related_booking_ref)
+        : undefined,
+    relatedPropertyId:
+      raw.relatedPropertyId || raw.related_property_id
+        ? String(raw.relatedPropertyId || raw.related_property_id)
+        : undefined,
+    escalationReason:
+      raw.escalationReason || raw.escalation_reason
+        ? String(raw.escalationReason || raw.escalation_reason)
+        : undefined,
+    resolvedAt:
+      (raw.resolvedAt ?? raw.resolved_at ?? null)
+        ? String(raw.resolvedAt ?? raw.resolved_at)
+        : null,
+    createdAt: String(raw.createdAt || raw.created_at || new Date().toISOString()),
+    updatedAt: String(raw.updatedAt || raw.updated_at || new Date().toISOString()),
+  };
+}
+
+function mapSupportMessageRow(raw: Record<string, any>): SupportMessage {
+  return {
+    messageId: String(raw.messageId || raw.id || `supm_${Date.now()}`),
+    ticketId: String(raw.ticketId || raw.ticket_id || ''),
+    senderId: (raw.senderId ?? raw.sender_id ?? null)
+      ? String(raw.senderId ?? raw.sender_id)
+      : null,
+    senderName: String(raw.senderName || raw.sender_name || 'Customer Care'),
+    senderRole: (raw.senderRole || raw.sender_role || 'student') as SupportMessage['senderRole'],
+    senderType: (raw.senderType || raw.sender_type || 'user') as SupportMessageSenderType,
+    body: String(raw.body || ''),
+    isInternal: Boolean(raw.isInternal ?? raw.is_internal),
+    createdAt: String(raw.createdAt || raw.created_at || new Date().toISOString()),
+  };
+}
+
+function readInitialSandboxDemoUser(): UserProfile | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const saved = window.sessionStorage.getItem(SANDBOX_DEMO_ROLE_KEY) as
+      | keyof typeof DEMO_USERS
+      | null;
+    if (saved && saved in DEMO_USERS) {
+      return DEMO_USERS[saved];
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return null;
+}
+
 export function MarketplaceProvider({ children }: { children: React.ReactNode }) {
-  const [activePage, setActivePage] = useState<ActivePage>('home');
-  const [selectedPropertyId, setSelectedPropertyId] = useState<string | null>(
-    SEED_PROPERTIES[0].propertyId
+  const initialNav = parseDashboardUrlState(
+    typeof window !== 'undefined' ? window.location.search : ''
   );
-  const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
-  const [authReady, setAuthReady] = useState(false);
+  const [activePage, setActivePageState] = useState<ActivePage>(initialNav.page);
+  const [studentSection, setStudentSectionState] = useState<StudentSection>(
+    initialNav.studentSection
+  );
+  const [agentSection, setAgentSectionState] = useState<AgentSection>(initialNav.agentSection);
+  const [agentSectionResetTick, setAgentSectionResetTick] = useState(0);
+  const [sugSection, setSugSectionState] = useState<SugSection>(initialNav.sugSection);
+  const [techSection, setTechSectionState] = useState<TechSection>(initialNav.techSection);
+  const [selectedPropertyId, setSelectedPropertyId] = useState<string | null>(
+    initialNav.propertyId || null
+  );
+  const [homeScrollRequest, setHomeScrollRequest] = useState<{
+    sectionId: string;
+    tick: number;
+  } | null>(null);
+  const skipNextHistoryPushRef = useRef(false);
+  const navStateRef = useRef<{
+    activePage: ActivePage;
+    studentSection: StudentSection;
+    agentSection: AgentSection;
+    sugSection: SugSection;
+    techSection: TechSection;
+    selectedPropertyId: string | null;
+  }>({
+    activePage: initialNav.page,
+    studentSection: initialNav.studentSection,
+    agentSection: initialNav.agentSection,
+    sugSection: initialNav.sugSection,
+    techSection: initialNav.techSection,
+    selectedPropertyId: initialNav.propertyId || null,
+  });
+  const [currentUser, setCurrentUser] = useState<UserProfile | null>(() =>
+    readInitialSandboxDemoUser()
+  );
+  const [authReady, setAuthReady] = useState(() => !isSupabaseConfigured());
+  const [authError, setAuthError] = useState<string | null>(null);
   const [isLoadingData, setIsLoadingData] = useState(false);
+  const manualSignInPendingRef = useRef(false);
+  const inFlightSessionSyncRef = useRef<{ key: string; promise: Promise<void> } | null>(null);
   const [dataError, setDataError] = useState<string | null>(null);
   const [supabaseConfigured] = useState(() => isSupabaseConfigured());
   const [supabaseConnected, setSupabaseConnected] = useState(false);
@@ -385,42 +717,59 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
   const [activeReservation, setActiveReservation] = useState<RoomReservation | null>(null);
 
   const [settings, setSettings] = useState<PlatformSettings>(DEFAULT_PLATFORM_SETTINGS);
-  const [agents, setAgents] = useState<AgentProfile[]>(SEED_AGENTS);
-  const [sugAdmins, setSugAdmins] = useState<SugAdminAccount[]>(SEED_SUG_ADMINS);
-  const [landlords, setLandlords] = useState<LandlordRecord[]>(SEED_LANDLORDS);
-  const [bankChangeRequests, setBankChangeRequests] = useState<LandlordBankChangeRequest[]>(
-    SEED_BANK_CHANGE_REQUESTS
-  );
-  const [beneficiaryAccounts] = useState<BeneficiaryAccount[]>(SEED_BENEFICIARY_ACCOUNTS);
-  const [commissionAllocations, setCommissionAllocations] = useState<CommissionAllocation[]>(
-    SEED_COMMISSION_ALLOCATIONS
-  );
-  const [confirmationTokens, setConfirmationTokens] = useState<LandlordConfirmationTokenRecord[]>(
-    SEED_CONFIRMATION_TOKENS
-  );
-  const [reservations, setReservations] = useState<RoomReservation[]>(SEED_RESERVATIONS);
-  const [properties, setProperties] = useState<PropertyListing[]>(SEED_PROPERTIES);
-  const [bookings, setBookings] = useState<BookingRecord[]>(SEED_BOOKINGS);
-  const [disputes, setDisputes] = useState<DisputeCase[]>(SEED_DISPUTES);
-  const [settlements, setSettlements] = useState<SettlementTransferRecord[]>(SEED_SETTLEMENTS);
-  const [refunds, setRefunds] = useState<RefundRecord[]>(SEED_REFUNDS);
-  const [paymentEvents, setPaymentEvents] = useState<PaymentEventLog[]>(SEED_PAYMENT_EVENTS);
-  const [notifications, setNotifications] = useState<NotificationItem[]>(SEED_NOTIFICATIONS);
-  const [notificationLogs, setNotificationLogs] =
-    useState<NotificationDeliveryLog[]>(SEED_NOTIFICATION_LOGS);
-  const [reviews, setReviews] = useState<PropertyReview[]>(SEED_REVIEWS);
-  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>(SEED_AUDIT_LOGS);
-  const [backups, setBackups] = useState<BackupSnapshot[]>(SEED_BACKUPS);
-  const [announcements, setAnnouncements] = useState<SugAnnouncement[]>(SEED_ANNOUNCEMENTS);
-  const [appErrorLogs] = useState([
-    {
-      id: 'err_01',
-      level: 'INFO',
-      message:
-        'Direct Booking engine active on Supabase project jjidjcnyknoavmefrrpi (10% Commission 40/35/25 + ₦3,000 Platform Infrastructure Fee).',
-      timestamp: '2026-11-30T04:10:00.000Z',
-    },
-  ]);
+  const [agents, setAgents] = useState<AgentProfile[]>([]);
+  const [agentInvitations, setAgentInvitations] = useState<AgentInvitationRecord[]>([]);
+  const [isLoadingAgentInvitations, setIsLoadingAgentInvitations] = useState(false);
+  const [adminInvitations, setAdminInvitations] = useState<AdminInvitationRecord[]>([]);
+  const [bootstrappedAdmins, setBootstrappedAdmins] = useState<BootstrappedAdminAccount[]>([]);
+  const [isLoadingAdminDirectory, setIsLoadingAdminDirectory] = useState(false);
+  const [activeAuthFlow, setActiveAuthFlow] = useState<AuthFlowType | null>(() => {
+    const parsed = parseAuthCallbackFromUrl();
+    return parsed.flow === 'agent-invite' ||
+      parsed.flow === 'admin-invite' ||
+      parsed.flow === 'recovery' ||
+      parsed.flow === 'link-error'
+      ? parsed.flow
+      : null;
+  });
+  const [authLinkError, setAuthLinkError] = useState<string | null>(() => {
+    const parsed = parseAuthCallbackFromUrl();
+    return parsed.flow === 'link-error' ? parsed.errorDescription || 'Link expired or invalid.' : null;
+  });
+  const [pendingVerificationEmail, setPendingVerificationEmail] = useState<string | null>(null);
+  const [profileSyncWarning, setProfileSyncWarning] = useState<string | null>(null);
+  const [sugAdmins, setSugAdmins] = useState<SugAdminAccount[]>([]);
+  const [landlords, setLandlords] = useState<LandlordRecord[]>([]);
+  const [bankChangeRequests, setBankChangeRequests] = useState<LandlordBankChangeRequest[]>([]);
+  const [beneficiaryAccounts] = useState<BeneficiaryAccount[]>([]);
+  const [commissionAllocations, setCommissionAllocations] = useState<CommissionAllocation[]>([]);
+  const [confirmationTokens, setConfirmationTokens] = useState<LandlordConfirmationTokenRecord[]>([]);
+  const [reservations, setReservations] = useState<RoomReservation[]>([]);
+  const [properties, setProperties] = useState<PropertyListing[]>([]);
+  const [bookings, setBookings] = useState<BookingRecord[]>([]);
+  const [transactions, setTransactions] = useState<TransactionRecord[]>([]);
+  const [disputes, setDisputes] = useState<DisputeCase[]>([]);
+  const [settlements, setSettlements] = useState<SettlementTransferRecord[]>([]);
+  const [refunds, setRefunds] = useState<RefundRecord[]>([]);
+  const [paymentEvents, setPaymentEvents] = useState<PaymentEventLog[]>([]);
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [notificationLogs, setNotificationLogs] = useState<NotificationDeliveryLog[]>([]);
+  const [reviews, setReviews] = useState<PropertyReview[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
+  const [backups, setBackups] = useState<BackupSnapshot[]>([]);
+  const [announcements, setAnnouncements] = useState<SugAnnouncement[]>([]);
+  const [appErrorLogs] = useState<
+    { id: string; level: string; message: string; timestamp: string }[]
+  >([]);
+  const [supportTickets, setSupportTickets] = useState<SupportTicket[]>([]);
+  const [supportMessagesByTicket, setSupportMessagesByTicket] = useState<
+    Record<string, SupportMessage[]>
+  >({});
+  const [isLoadingSupportTickets, setIsLoadingSupportTickets] = useState(false);
+  const [supportAiConfigured, setSupportAiConfigured] = useState<boolean | null>(null);
+  const [supportWidgetOpen, setSupportWidgetOpen] = useState(false);
+  const currentUserRef = useRef<UserProfile | null>(currentUser);
+  currentUserRef.current = currentUser;
 
   const [toast, setToast] = useState<ToastMessage | null>(null);
 
@@ -432,6 +781,304 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     }, 4500);
   };
 
+  const clearAuthError = () => {
+    setAuthError(null);
+  };
+
+  const clearAuthFlow = () => {
+    setActiveAuthFlow(null);
+    setAuthLinkError(null);
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('authFlow');
+      url.searchParams.delete('error');
+      url.searchParams.delete('error_code');
+      url.searchParams.delete('error_description');
+      url.hash = '';
+      window.history.replaceState({}, '', url.toString());
+    }
+  };
+
+  const hydrateFromSupabase = async (activeUser?: UserProfile | null) => {
+    const supabase = getSupabaseClient();
+    if (!supabase) return;
+
+    try {
+      const propsRes = await supabase
+        .from('properties')
+        .select('*')
+        .order('created_at', { ascending: false });
+
+      if (propsRes.error) {
+        return;
+      }
+
+      if (activeUser && !activeUser.isDemo) {
+        const txnsRes = await supabase
+          .from('transactions')
+          .select('*')
+          .order('created_at', { ascending: false });
+        if (!txnsRes.error && txnsRes.data && txnsRes.data.length > 0) {
+          const mappedTxns: TransactionRecord[] = (txnsRes.data as Record<string, any>[]).map((t) => ({
+            transactionId: String(t.id),
+            bookingId: String(t.booking_id || ''),
+            bookingReference: String(t.booking_reference || ''),
+            studentUid: String(t.student_uid || ''),
+            propertyId: String(t.property_id || ''),
+            paystackReference: String(t.paystack_reference || ''),
+            paymentChannel: (t.payment_channel === 'paystack_test'
+              ? 'paystack_test'
+              : 'paystack') as TransactionRecord['paymentChannel'],
+            amountKobo: Number(t.amount_kobo || 0),
+            currency: 'NGN',
+            status: (t.status || 'verified') as TransactionRecord['status'],
+            verifiedByServer: Boolean(t.verified_by_server),
+            paystackVerifiedAt: t.paystack_verified_at ? String(t.paystack_verified_at) : undefined,
+            createdAt: String(t.created_at || new Date().toISOString()),
+            updatedAt: String(t.updated_at || new Date().toISOString()),
+          }));
+          setTransactions(mappedTxns);
+        }
+
+        if (isAnyAdminRole(activeUser.role) || activeUser.role === 'agent') {
+          const agentsRes = await supabase
+            .from('agents')
+            .select('*')
+            .order('created_at', { ascending: false });
+          if (!agentsRes.error && Array.isArray(agentsRes.data)) {
+            const normalizeAgentStatus = (raw?: string | null): AgentStatus => {
+              const s = (raw || '').toLowerCase();
+              if (s === 'approved') return 'Approved';
+              if (s === 'rejected') return 'Rejected';
+              if (s === 'suspended') return 'Suspended';
+              if (s === 'banned') return 'Banned';
+              return 'Pending Approval';
+            };
+            const mappedAgents: AgentProfile[] = (agentsRes.data as Record<string, any>[]).map((ag) => ({
+              agentId: String(ag.id || ag.agent_id || ''),
+              ownerUid: String(ag.user_id || ag.owner_uid || ''),
+              fullName: String(ag.full_name || 'Verified Agent'),
+              phone: String(ag.phone || ag.whatsapp_number || ''),
+              whatsappNumber: String(ag.whatsapp_number || ag.phone || ''),
+              email: String(ag.email || ''),
+              absuId: String(ag.absu_id || ag.reference_number || ag.id || ''),
+              ninLast4: ag.nin_last4 ? String(ag.nin_last4) : undefined,
+              operatingArea: (ag.operating_area || 'Uturu') as LocationArea,
+              idDocumentName: String(ag.id_document_name || 'Verified ID'),
+              profilePhotoUrl: String(ag.profile_photo_url || ''),
+              bankName: String(ag.bank_name || ''),
+              accountNumber: String(ag.account_number || ''),
+              accountName: String(ag.account_name || ''),
+              emergencyContact: String(ag.emergency_contact || ''),
+              experienceYears: Number(ag.experience_years || 1),
+              status: normalizeAgentStatus(ag.status),
+              rating: Number(ag.rating || 0),
+              completedInspections: Number(ag.completed_inspections || 0),
+              complaintsCount: Number(ag.complaints_count || 0),
+              createdAt: String(ag.created_at || new Date().toISOString()),
+            }));
+            setAgents(mappedAgents);
+          }
+        }
+
+        const notifRes = await supabase
+          .from('notifications')
+          .select('*')
+          .eq('recipient_id', activeUser.uid)
+          .order('created_at', { ascending: false })
+          .limit(60);
+        if (!notifRes.error && Array.isArray(notifRes.data)) {
+          const mappedNotifs: NotificationItem[] = (notifRes.data as Record<string, any>[]).map(
+            (n) => ({
+              notificationId: String(n.id || n.notification_id),
+              recipientUid: String(n.recipient_id || n.recipient_uid || activeUser.uid),
+              recipientRole: (n.recipient_role || activeUser.role) as UserRole,
+              title: String(n.title || 'ABSU LodgeSafe Notice'),
+              message: String(n.message || ''),
+              channel: (n.channel || 'in_app') as NotificationItem['channel'],
+              read: Boolean(n.read ?? n.is_read),
+              relatedBookingRef: n.related_booking_ref ? String(n.related_booking_ref) : undefined,
+              relatedPropertyId: n.related_property_id ? String(n.related_property_id) : undefined,
+              relatedDisputeId: n.related_dispute_id ? String(n.related_dispute_id) : undefined,
+              relatedTicketId: n.related_ticket_id ? String(n.related_ticket_id) : undefined,
+              category: n.category
+                ? (String(n.category) as NotificationItem['category'])
+                : undefined,
+              createdAt: String(n.created_at || new Date().toISOString()),
+            })
+          );
+          setNotifications((prev) => {
+            const existingIds = new Set(mappedNotifs.map((m) => m.notificationId));
+            return [...mappedNotifs, ...prev.filter((p) => !existingIds.has(p.notificationId))];
+          });
+        }
+      }
+
+      if (!propsRes.data || propsRes.data.length === 0) {
+        return;
+      }
+
+      const canReadPrivateDocs = Boolean(
+        activeUser &&
+          !activeUser.isDemo &&
+          (activeUser.role === 'agent' || isAnyAdminRole(activeUser.role))
+      );
+
+      const [mediaRes, roomsRes, docsRes] = await Promise.all([
+        supabase.from('property_media').select('*'),
+        supabase.from('rooms').select('*'),
+        canReadPrivateDocs
+          ? supabase
+              .from('property_documents')
+              .select('*')
+              .order('created_at', { ascending: false })
+          : Promise.resolve({ data: null, error: null }),
+      ]);
+
+      const mediaRows = ((!mediaRes.error && mediaRes.data) || []) as Record<string, any>[];
+      mediaRows.sort((a, b) => Number(a.display_order ?? 0) - Number(b.display_order ?? 0));
+      const roomRows = ((!roomsRes.error && roomsRes.data) || []) as Record<string, any>[];
+      const docRows = ((!docsRes.error && docsRes.data) || []) as Record<string, any>[];
+
+      const hydratedProps: PropertyListing[] = (propsRes.data as Record<string, any>[]).map(
+        (row) => {
+          const propId = String(row.property_id || row.id);
+          const propMedia: PropertyMediaItem[] = mediaRows
+            .filter((m) => String(m.property_id) === propId && !m.is_private)
+              .map((m, idx) => ({
+                id: String(m.id || `med_${propId}_${idx}`),
+                type: (m.media_type === 'video' ? 'video' : 'image') as 'image' | 'video',
+                category: (m.media_category || 'room') as MediaCategory,
+                url: String(m.public_url || ''),
+                storageBucket: m.storage_bucket as StorageBucketName | undefined,
+                storagePath: m.storage_path || undefined,
+                mimeType: m.mime_type || undefined,
+                roomId: m.room_id ? String(m.room_id) : undefined,
+                uploadedBy: m.uploaded_by ? String(m.uploaded_by) : undefined,
+                isPrivate: false,
+                displayOrder: Number(m.display_order ?? idx),
+                caption: String(m.caption || m.file_name || row.title || 'Lodge Media'),
+                fileName: String(m.file_name || 'media'),
+                sizeBytes: Number(m.file_size_bytes || 0),
+              }))
+              .filter((m) => Boolean(m.url));
+
+            const propDocs: PropertyDocumentItem[] = docRows
+              .filter((d) => String(d.property_id) === propId)
+              .map((d) => ({
+                id: String(d.id),
+                propertyId: propId,
+                agentUid: String(d.agent_uid || row.agent_uid || ''),
+                documentType: (d.document_type || 'landlord_authorization') as PropertyDocumentType,
+                storageBucket: 'property-documents',
+                storagePath: String(d.storage_path || ''),
+                fileName: String(d.file_name || 'document.pdf'),
+                mimeType: d.mime_type || undefined,
+                fileSizeBytes: Number(d.file_size_bytes || 0),
+                isPrivate: true,
+                verificationStatus: (d.verification_status || 'pending') as
+                  | 'pending'
+                  | 'verified'
+                  | 'rejected',
+                createdAt: String(d.created_at || new Date().toISOString()),
+              }));
+
+            const propRooms: RoomUnit[] = roomRows
+              .filter((r) => String(r.property_id) === propId)
+              .map((r) => {
+                const rmId = String(r.room_id || r.id);
+                return {
+                  roomId: rmId,
+                  propertyId: propId,
+                  roomNumber: String(r.room_number || 'Room 101'),
+                  roomType: (r.room_type || row.category || 'Self Contain') as PropertyCategory,
+                  floorLabel: String(r.floor_label || 'Ground Floor'),
+                  yearlyRentKobo: Number(r.yearly_rent_kobo || row.yearly_rent_kobo || 15000000),
+                  status: (r.status || 'Available') as RoomStatus,
+                  media: propMedia.filter((m) => m.roomId === rmId),
+                  amenities: Array.isArray(r.amenities) ? r.amenities : [],
+                  updatedAt: String(r.updated_at || row.created_at || new Date().toISOString()),
+                };
+              });
+
+            const firstImage =
+              row.cover_image_url ||
+              propMedia.find((m) => m.type === 'image')?.url ||
+              '';
+            const firstVideo =
+              row.video_tour_url ||
+              propMedia.find((m) => m.type === 'video' && m.category !== 'road')?.url;
+
+            return {
+              propertyId: propId,
+              landlordId: row.landlord_id ? String(row.landlord_id) : undefined,
+              agentUid: String(row.agent_uid || ''),
+              agentId: String(row.agent_id || ''),
+              agentName: String(row.agent_name || 'ABSU Agent'),
+              title: String(row.title || 'ABSU Lodge'),
+              category: (row.category || 'Self Contain') as PropertyCategory,
+              locationArea: (row.location_area || 'Uturu') as LocationArea,
+              preciseAddress: String(row.precise_address || row.location_area || 'Uturu'),
+              coordinates: {
+                lat: Number(row.latitude || 5.8266),
+                lng: Number(row.longitude || 7.3958),
+              },
+              entranceVerified: Boolean(row.entrance_verified),
+              startingLandmark: row.starting_landmark || settings.absuMainGateLabel,
+              distanceFromGateKm: row.distance_from_gate_km ? Number(row.distance_from_gate_km) : undefined,
+              estimatedWalkMins: row.estimated_walk_mins ? Number(row.estimated_walk_mins) : undefined,
+              estimatedDriveMins: row.estimated_drive_mins ? Number(row.estimated_drive_mins) : undefined,
+              mapsVerificationStatus: row.entrance_verified ? 'Verified Pin' : 'Pending Pin Audit',
+              yearlyRentKobo: Number(row.yearly_rent_kobo || 15000000),
+              agentCommissionKobo: Number(
+                row.agent_commission_kobo ?? row.agent_fee_kobo ?? Math.round(Number(row.yearly_rent_kobo || 15000000) * 0.1)
+              ),
+              inspectionFeeKobo: Number(row.inspection_fee_kobo ?? 0),
+              availableRooms: Number(
+                row.available_rooms ?? propRooms.filter((r) => r.status === 'Available').length
+              ),
+              rooms: propRooms,
+              availabilityStatus: (row.availability_status || 'Available') as 'Available' | 'Unavailable',
+              lodgeStatus: (row.lodge_status || 'Approved') as LodgeStatus,
+              verificationStatus: (row.verification_status || 'SUG Verified') as
+                | 'Pending Verification'
+                | 'SUG Verified'
+                | 'Rejected'
+                | 'Suspended',
+              rejectionReason: row.rejection_reason || undefined,
+              flaggedSuspiciousReason: row.flagged_suspicious_reason || undefined,
+              landlordVerified: Boolean(row.landlord_verified),
+              featured: Boolean(row.featured),
+              coverImageUrl: String(firstImage),
+              media: propMedia,
+              roadMedia: propMedia.filter((m) => m.category === 'road'),
+              propertyDocuments: canReadPrivateDocs ? propDocs : undefined,
+              videoTourUrl: firstVideo || undefined,
+              description: String(row.description || ''),
+              amenities: Array.isArray(row.amenities) ? row.amenities : [],
+              electricityInfo: row.electricity_info || undefined,
+              waterInfo: row.water_info || undefined,
+              securityInfo: row.security_info || undefined,
+              landlordName: String(row.landlord_name || ''),
+              landlordPhone: String(row.landlord_phone || ''),
+              caretakerName: String(row.caretaker_name || ''),
+              caretakerPhone: String(row.caretaker_phone || ''),
+              landlordAuthorizationDoc: String(row.landlord_authorization_doc || ''),
+              lastConfirmedAt: String(row.last_confirmed_at || row.created_at || new Date().toISOString()),
+              createdAt: String(row.created_at || new Date().toISOString()),
+            };
+          }
+        );
+
+        setProperties((prev) => {
+          const remoteIds = new Set(hydratedProps.map((hp) => hp.propertyId));
+          return [...hydratedProps, ...prev.filter((p) => !remoteIds.has(p.propertyId))];
+        });
+    } catch {
+      // Non-fatal fallback: keep local marketplace state responsive when tables are empty/migrating
+    }
+  };
+
   const retryDataSync = async () => {
     setIsLoadingData(true);
     setDataError(null);
@@ -439,8 +1086,158 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     setSupabaseConnected(res.connected);
     if (!res.connected && supabaseConfigured) {
       setDataError(res.error || 'Unable to reach Supabase backend.');
+    } else if (res.connected) {
+      await hydrateFromSupabase(currentUser);
     }
     setIsLoadingData(false);
+  };
+
+  const setActivePage = (page: ActivePage) => {
+    setActivePageState(page);
+  };
+
+  const setStudentSection = (section: StudentSection) => {
+    setStudentSectionState(section);
+  };
+
+  const setAgentSection = (section: AgentSection) => {
+    setAgentSectionState(section);
+    setAgentSectionResetTick((t) => t + 1);
+  };
+
+  const setSugSection = (section: SugSection) => {
+    setSugSectionState(section);
+  };
+
+  const setTechSection = (section: TechSection) => {
+    setTechSectionState(section);
+  };
+
+  const clearHomeScrollRequest = () => {
+    setHomeScrollRequest(null);
+  };
+
+  const navigateToHomeSection = (sectionId?: string) => {
+    setActivePageState('home');
+    if (sectionId) {
+      setHomeScrollRequest((prev) => ({
+        sectionId,
+        tick: (prev?.tick ?? 0) + 1,
+      }));
+    } else {
+      setHomeScrollRequest(null);
+      if (typeof window !== 'undefined') {
+        if (window.location.hash) {
+          window.history.replaceState(
+            {},
+            '',
+            `${window.location.pathname}${window.location.search}`
+          );
+        }
+        window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+      }
+    }
+  };
+
+  const navigateToDashboardSection = (
+    page: 'student-dashboard' | 'agent-dashboard' | 'sug-dashboard' | 'tech-dashboard',
+    section: string
+  ) => {
+    setHomeScrollRequest(null);
+    if (page === 'student-dashboard') {
+      setStudentSectionState(section as StudentSection);
+    } else if (page === 'agent-dashboard') {
+      setAgentSectionState(section as AgentSection);
+      setAgentSectionResetTick((t) => t + 1);
+    } else if (page === 'sug-dashboard') {
+      setSugSectionState(section as SugSection);
+    } else if (page === 'tech-dashboard') {
+      setTechSectionState(section as TechSection);
+    }
+    setActivePageState(page);
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+    }
+  };
+
+  useEffect(() => {
+    navStateRef.current = {
+      activePage,
+      studentSection,
+      agentSection,
+      sugSection,
+      techSection,
+      selectedPropertyId,
+    };
+    if (typeof window === 'undefined') return;
+    if (skipNextHistoryPushRef.current) {
+      skipNextHistoryPushRef.current = false;
+      return;
+    }
+    const nextSearch = buildDashboardSearch(window.location.search, {
+      page: activePage,
+      studentSection,
+      agentSection,
+      sugSection,
+      techSection,
+      selectedPropertyId,
+    });
+    if (nextSearch !== window.location.search) {
+      const currentHash = window.location.hash;
+      const isAuthHash =
+        currentHash.includes('access_token=') ||
+        currentHash.includes('error_code=') ||
+        currentHash.includes('type=');
+      const nextUrl = `${window.location.pathname}${nextSearch}${isAuthHash ? currentHash : ''}`;
+      window.history.pushState({}, '', nextUrl);
+    }
+  }, [activePage, studentSection, agentSection, sugSection, techSection, selectedPropertyId]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handlePopState = () => {
+      const parsed = parseDashboardUrlState(window.location.search);
+      const prev = navStateRef.current;
+      const nextPropId = parsed.propertyId || prev.selectedPropertyId;
+      const willDepsChange =
+        parsed.page !== prev.activePage ||
+        parsed.studentSection !== prev.studentSection ||
+        parsed.agentSection !== prev.agentSection ||
+        parsed.sugSection !== prev.sugSection ||
+        parsed.techSection !== prev.techSection ||
+        nextPropId !== prev.selectedPropertyId;
+
+      if (willDepsChange) {
+        skipNextHistoryPushRef.current = true;
+      }
+      setHomeScrollRequest(null);
+      setActivePageState(parsed.page);
+      setStudentSectionState(parsed.studentSection);
+      setAgentSectionState(parsed.agentSection);
+      setSugSectionState(parsed.sugSection);
+      setTechSectionState(parsed.techSection);
+      if (parsed.propertyId) {
+        setSelectedPropertyId(parsed.propertyId);
+      }
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  const routeToDashboardForRole = (role: UserRole) => {
+    if (role === 'tech_admin' || role === 'tech_manager' || role === 'super_admin') {
+      setActivePage('tech-dashboard');
+      return;
+    }
+    if (role === 'sug_president' || role === 'sug_admin') {
+      setActivePage('sug-dashboard');
+      return;
+    }
+    if (role === 'agent') {
+      setActivePage('agent-dashboard');
+      return;
+    }
+    setActivePage('student-dashboard');
   };
 
   useEffect(() => {
@@ -450,47 +1247,250 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       return;
     }
 
-    retryDataSync();
+    let isMounted = true;
     const unsubRealtime = subscribeMarketplaceRealtime((table) => {
       setRealtimeConnected(true);
       if (table === 'bookings' || table === 'properties') {
         testSupabaseConnection().then((r) => setSupabaseConnected(r.connected));
       }
+      if (
+        (table === 'support_tickets' || table === 'support_messages' || table === 'notifications') &&
+        currentUserRef.current
+      ) {
+        if (table === 'notifications' && !currentUserRef.current.isDemo) {
+          void hydrateFromSupabase(currentUserRef.current);
+        }
+        if (table === 'support_tickets' || table === 'support_messages') {
+          void refreshSupportTickets();
+        }
+      }
     });
+
+    const syncAuthenticatedUser = async (
+      event: string,
+      session: {
+        user: {
+          id: string;
+          email?: string;
+          user_metadata?: Record<string, unknown>;
+          created_at?: string;
+        };
+      } | null
+    ) => {
+      const parsedUrl = parseAuthCallbackFromUrl();
+      if (parsedUrl.flow === 'link-error') {
+        setActiveAuthFlow('link-error');
+        setAuthLinkError(parsedUrl.errorDescription || 'This link has expired or is invalid.');
+      }
+
+      const sbUser = session?.user;
+      if (!sbUser) {
+        if (event === 'SIGNED_OUT') {
+          setCurrentUser((prev) => (prev?.isDemo ? prev : null));
+          setAdminInvitations([]);
+          setBootstrappedAdmins([]);
+          setAuthError(null);
+          if (navStateRef.current.activePage.endsWith('-dashboard')) {
+            setActivePage('home');
+          }
+        }
+        if (isMounted) setAuthReady(true);
+        return;
+      }
+
+      const syncKey = `${sbUser.id}:${event}`;
+      if (inFlightSessionSyncRef.current?.key === syncKey) {
+        await inFlightSessionSyncRef.current.promise;
+        return;
+      }
+
+      const runSync = async () => {
+        const [identity, profileRow] = await Promise.all([
+          fetchServerControlledAuthIdentity(sbUser.id),
+          fetchUserProfileRow(sbUser.id),
+        ]);
+
+        if (!isMounted) return;
+
+        if (!identity.ok || !identity.role) {
+          const errMessage =
+            identity.error ||
+            'Unable to verify your ABSU LodgeSafe account role. Please sign in again.';
+          console.error('[ABSU Auth] Blocking session activation because role resolution failed:', {
+            userId: sbUser.id,
+            event,
+            error: errMessage,
+          });
+          setCurrentUser(null);
+          setAuthError(errMessage);
+          setAuthReady(true);
+          showToast('error', errMessage);
+          return;
+        }
+
+        if (!identity.isActive || profileRow?.isActive === false) {
+          await supabase.auth.signOut();
+          if (!isMounted) return;
+          const disabledMsg =
+            identity.error ||
+            'Your ABSU LodgeSafe account has been disabled by Platform Administration.';
+          setCurrentUser(null);
+          setAdminInvitations([]);
+          setBootstrappedAdmins([]);
+          setAuthError(disabledMsg);
+          if (navStateRef.current.activePage.endsWith('-dashboard')) {
+            setActivePage('home');
+          }
+          setAuthReady(true);
+          showToast('error', disabledMsg);
+          return;
+        }
+
+        const authoritativeRole = identity.role;
+        const resolvedWhatsapp =
+          profileRow?.whatsappNumber ||
+          (sbUser.user_metadata?.whatsapp_number as string) ||
+          (sbUser.user_metadata?.phone as string) ||
+          '';
+        const resolvedFullName =
+          profileRow?.fullName ||
+          (sbUser.user_metadata?.full_name as string) ||
+          sbUser.email?.split('@')[0] ||
+          'ABSU Member';
+
+        if (authoritativeRole === 'student' && sbUser.email) {
+          const syncRes = await ensureUserProfileAndRole({
+            userId: sbUser.id,
+            email: sbUser.email,
+            fullName: resolvedFullName,
+            whatsappNumber: resolvedWhatsapp,
+          });
+          if (!isMounted) return;
+          setProfileSyncWarning(
+            syncRes.ok
+              ? null
+              : 'Profile details are syncing. Click Retry Profile Sync if your WhatsApp number is missing.'
+          );
+        } else {
+          setProfileSyncWarning(null);
+        }
+
+        const hydratedUser: UserProfile = {
+          uid: sbUser.id,
+          fullName: resolvedFullName,
+          email: sbUser.email || profileRow?.email || '',
+          phone: resolvedWhatsapp,
+          whatsappNumber: resolvedWhatsapp,
+          role: authoritativeRole,
+          officeTitle: identity.officeTitle || profileRow?.officeTitle,
+          isActive: true,
+          matricNumber: (sbUser.user_metadata?.matric_number as string) || undefined,
+          department: (sbUser.user_metadata?.department as string) || undefined,
+          faculty: (sbUser.user_metadata?.faculty as string) || 'ABSU Uturu',
+          isDemo: false,
+          createdAt: sbUser.created_at || new Date().toISOString(),
+        };
+
+        try {
+          window.sessionStorage.removeItem(SANDBOX_DEMO_ROLE_KEY);
+        } catch {
+          // Ignore storage errors
+        }
+        setAuthError(null);
+        setCurrentUser(hydratedUser);
+        void hydrateFromSupabase(hydratedUser);
+
+        const invitePending = Boolean(sbUser.user_metadata?.invite_setup_pending);
+        const isInvitedAdmin =
+          isSugAdminRole(authoritativeRole) || isSuperAdminRole(authoritativeRole);
+
+        if (event === 'PASSWORD_RECOVERY' || parsedUrl.flow === 'recovery') {
+          setActiveAuthFlow('recovery');
+          setAuthLinkError(null);
+        } else if (
+          parsedUrl.flow === 'admin-invite' ||
+          (invitePending && isInvitedAdmin)
+        ) {
+          setActiveAuthFlow('admin-invite');
+          setAuthLinkError(null);
+        } else if (
+          parsedUrl.flow === 'agent-invite' ||
+          (invitePending && authoritativeRole === 'agent')
+        ) {
+          setActiveAuthFlow('agent-invite');
+          setAuthLinkError(null);
+        } else if (parsedUrl.flow === 'student-verify' || event === 'SIGNED_IN') {
+          setPendingVerificationEmail(null);
+          routeToDashboardForRole(authoritativeRole);
+          if (parsedUrl.flow === 'student-verify') {
+            clearAuthFlow();
+            showToast('success', 'Email verified! Welcome to your ABSU Student Dashboard.');
+          }
+        } else if (event === 'INITIAL_SESSION') {
+          const currentPage = navStateRef.current.activePage;
+          const expectedDashboard = getDashboardPageForRole(authoritativeRole);
+          if (currentPage.endsWith('-dashboard') && currentPage !== expectedDashboard) {
+            routeToDashboardForRole(authoritativeRole);
+          }
+        }
+
+        setAuthReady(true);
+      };
+
+      const syncPromise = runSync().finally(() => {
+        if (inFlightSessionSyncRef.current?.key === syncKey) {
+          inFlightSessionSyncRef.current = null;
+        }
+      });
+      inFlightSessionSyncRef.current = { key: syncKey, promise: syncPromise };
+      await syncPromise;
+    };
+
+    const initializeAuthAndData = async () => {
+      setIsLoadingData(true);
+      setDataError(null);
+      const [connRes, sessionRes] = await Promise.all([
+        testSupabaseConnection(),
+        supabase.auth.getSession(),
+      ]);
+      if (!isMounted) return;
+      setSupabaseConnected(connRes.connected);
+      if (!connRes.connected && supabaseConfigured) {
+        setDataError(connRes.error || 'Unable to reach Supabase backend.');
+      }
+
+      if (sessionRes.error) {
+        console.error('[ABSU Auth] Initial session restoration error:', sessionRes.error.message);
+        setAuthError(sessionRes.error.message);
+        setAuthReady(true);
+      } else if (sessionRes.data.session?.user) {
+        await syncAuthenticatedUser('INITIAL_SESSION', sessionRes.data.session as any);
+      } else {
+        if (connRes.connected) {
+          await hydrateFromSupabase(null);
+        }
+        if (isMounted) setAuthReady(true);
+      }
+      if (isMounted) setIsLoadingData(false);
+    };
+
+    void initializeAuthAndData();
 
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange(async (_event, session) => {
-      const sbUser = session?.user;
-      if (sbUser) {
-        const authoritativeRole = await fetchServerControlledUserRole(sbUser.id);
-        setCurrentUser((prev) => {
-          if (prev && !prev.isDemo && prev.uid === sbUser.id) return prev;
-          return {
-            uid: sbUser.id,
-            fullName:
-              (sbUser.user_metadata?.full_name as string) ||
-              sbUser.email?.split('@')[0] ||
-              'ABSU Member',
-            email: sbUser.email || '',
-            phone: (sbUser.user_metadata?.phone as string) || '+2348000000000',
-            whatsappNumber:
-              (sbUser.user_metadata?.whatsapp_number as string) ||
-              (sbUser.user_metadata?.phone as string) ||
-              '',
-            role: authoritativeRole,
-            matricNumber: (sbUser.user_metadata?.matric_number as string) || undefined,
-            department: (sbUser.user_metadata?.department as string) || undefined,
-            faculty: (sbUser.user_metadata?.faculty as string) || 'ABSU Uturu',
-            isDemo: false,
-            createdAt: sbUser.created_at || new Date().toISOString(),
-          };
-        });
+    } = supabase.auth.onAuthStateChange((event, session) => {
+      if (manualSignInPendingRef.current && event === 'SIGNED_IN') {
+        return;
       }
-      setAuthReady(true);
+      if (event === 'INITIAL_SESSION') {
+        // Initial session restoration is explicitly awaited via initializeAuthAndData()
+        return;
+      }
+      void syncAuthenticatedUser(event, session as any);
     });
 
     return () => {
+      isMounted = false;
       subscription.unsubscribe();
       unsubRealtime();
     };
@@ -573,6 +1573,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       relatedBookingRef?: string;
       relatedPropertyId?: string;
       relatedDisputeId?: string;
+      relatedTicketId?: string;
       category?: NotificationItem['category'];
     }
   ) => {
@@ -619,61 +1620,437 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     }
   };
 
+  const retryStudentProfileSync = async (): Promise<boolean> => {
+    const supabase = getSupabaseClient();
+    if (!supabase || !currentUser || currentUser.isDemo) return false;
+    const res = await ensureUserProfileAndRole({
+      userId: currentUser.uid,
+      email: currentUser.email,
+      fullName: currentUser.fullName,
+      whatsappNumber: currentUser.whatsappNumber || currentUser.phone,
+    });
+    if (res.ok) {
+      setProfileSyncWarning(null);
+      showToast('success', 'Student profile synced with Supabase.');
+      return true;
+    }
+    showToast('error', res.error || 'Could not sync student profile.');
+    return false;
+  };
+
   const signInWithSupabaseEmail = async (
     email: string,
-    password: string
-  ): Promise<{ ok: boolean; error?: string }> => {
+    password: string,
+    expectedPortal: 'student' | 'agent' | 'any' = 'any'
+  ): Promise<{ ok: boolean; error?: string; needsInviteSetup?: boolean }> => {
+    const emailCheck = validateEmailAddress(email);
+    if (!emailCheck.valid) {
+      return { ok: false, error: emailCheck.error };
+    }
+    if (!password) {
+      return { ok: false, error: 'Password is required.' };
+    }
     const supabase = getSupabaseClient();
     if (!supabase) {
       return {
         ok: false,
         error:
-          'Supabase environment variables (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY) are not configured yet. Use Demo Roles below for sandbox preview.',
+          'Supabase environment variables (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY) are not configured. Live authentication requires Supabase configuration; use the Sandbox Role Switcher below only for local UI preview.',
       };
     }
-    const { error } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
+
+    setAuthError(null);
+    manualSignInPendingRef.current = true;
+    try {
+      const { data, error } = await supabase.auth.signInWithPassword({
+        email: emailCheck.normalized,
+        password,
+      });
+      if (error || !data.user) {
+        const msg = error?.message || 'Sign-in failed.';
+        if (/email not confirmed/i.test(msg)) {
+          setPendingVerificationEmail(emailCheck.normalized);
+          return {
+            ok: false,
+            error:
+              'Please verify your email address using the link sent to your inbox before signing in.',
+          };
+        }
+        return { ok: false, error: msg };
+      }
+
+      const [identity, profileRow] = await Promise.all([
+        fetchServerControlledAuthIdentity(data.user.id),
+        fetchUserProfileRow(data.user.id),
+      ]);
+
+      if (!identity.ok || !identity.role) {
+        const errMessage =
+          identity.error ||
+          'Unable to verify your account permissions. Please try again.';
+        await supabase.auth.signOut();
+        setCurrentUser(null);
+        setAuthError(errMessage);
+        return { ok: false, error: errMessage };
+      }
+
+      if (!identity.isActive || profileRow?.isActive === false) {
+        const disabledMsg =
+          identity.error ||
+          'This account has been disabled or revoked by Platform Administration. Contact the Technician / Super Admin Team.';
+        await supabase.auth.signOut();
+        setCurrentUser(null);
+        setAuthError(disabledMsg);
+        return { ok: false, error: disabledMsg };
+      }
+
+      const authoritativeRole = identity.role;
+      if (expectedPortal === 'agent' && authoritativeRole !== 'agent') {
+        await supabase.auth.signOut();
+        setCurrentUser(null);
+        return {
+          ok: false,
+          error:
+            'This email does not belong to an invited ABSU LodgeSafe agent. Agents must receive an official SUG Admin invitation.',
+        };
+      }
+
+      const resolvedWhatsapp =
+        profileRow?.whatsappNumber ||
+        (data.user.user_metadata?.whatsapp_number as string) ||
+        (data.user.user_metadata?.phone as string) ||
+        '';
+      const resolvedFullName =
+        profileRow?.fullName ||
+        (data.user.user_metadata?.full_name as string) ||
+        data.user.email?.split('@')[0] ||
+        'ABSU Member';
+
+      const hydratedUser: UserProfile = {
+        uid: data.user.id,
+        fullName: resolvedFullName,
+        email: data.user.email || profileRow?.email || emailCheck.normalized,
+        phone: resolvedWhatsapp,
+        whatsappNumber: resolvedWhatsapp,
+        role: authoritativeRole,
+        officeTitle: identity.officeTitle || profileRow?.officeTitle,
+        isActive: true,
+        matricNumber: (data.user.user_metadata?.matric_number as string) || undefined,
+        department: (data.user.user_metadata?.department as string) || undefined,
+        faculty: (data.user.user_metadata?.faculty as string) || 'ABSU Uturu',
+        isDemo: false,
+        createdAt: data.user.created_at || new Date().toISOString(),
+      };
+
+      if (data.user.user_metadata?.invite_setup_pending) {
+        if (authoritativeRole === 'agent') {
+          setCurrentUser(hydratedUser);
+          setActiveAuthFlow('agent-invite');
+          setAuthModalOpen(false);
+          return { ok: true, needsInviteSetup: true };
+        }
+        if (isSugAdminRole(authoritativeRole) || isSuperAdminRole(authoritativeRole)) {
+          setCurrentUser(hydratedUser);
+          setActiveAuthFlow('admin-invite');
+          setAuthModalOpen(false);
+          return { ok: true, needsInviteSetup: true };
+        }
+      }
+
+      if (authoritativeRole === 'agent') {
+        const { data: invRows } = await supabase
+          .from('agent_invitations')
+          .select('status')
+          .or(`agent_user_id.eq.${data.user.id},email.ilike.${emailCheck.normalized}`)
+          .order('invited_at', { ascending: false })
+          .limit(1);
+        const invStatus = invRows?.[0]?.status;
+        if (invStatus === 'suspended' || invStatus === 'revoked') {
+          await supabase.auth.signOut();
+          setCurrentUser(null);
+          return {
+            ok: false,
+            error: `Your agent access is currently ${invStatus}. Contact an authorized ABSU SUG Admin.`,
+          };
+        }
+      }
+
+      if (isSugAdminRole(authoritativeRole) || isSuperAdminRole(authoritativeRole)) {
+        const { data: adminInvRows } = await supabase
+          .from('admin_invitations')
+          .select('status, account_active')
+          .or(`target_user_id.eq.${data.user.id},email.ilike.${emailCheck.normalized}`)
+          .order('invited_at', { ascending: false })
+          .limit(1);
+        const adminInv = adminInvRows?.[0];
+        if (
+          adminInv &&
+          (adminInv.account_active === false ||
+            adminInv.status === 'suspended' ||
+            adminInv.status === 'revoked')
+        ) {
+          await supabase.auth.signOut();
+          setCurrentUser(null);
+          return {
+            ok: false,
+            error:
+              adminInv.status === 'revoked'
+                ? 'Your administrative invitation was revoked by Platform Administration.'
+                : 'Your administrative account is currently disabled. Contact Platform Administration.',
+          };
+        }
+      }
+
+      try {
+        window.sessionStorage.removeItem(SANDBOX_DEMO_ROLE_KEY);
+      } catch {
+        // Ignore storage access errors
+      }
+      setAuthError(null);
+      setPendingVerificationEmail(null);
+      setCurrentUser(hydratedUser);
+      setAuthReady(true);
+      void hydrateFromSupabase(hydratedUser);
+
+      setAuthModalOpen(false);
+      routeToDashboardForRole(authoritativeRole);
+      showToast('success', 'Signed in via Supabase Authentication.');
+      return { ok: true };
+    } finally {
+      manualSignInPendingRef.current = false;
+    }
+  };
+
+  const requestPasswordReset = async (email: string): Promise<{ ok: boolean; error?: string }> => {
+    const emailCheck = validateEmailAddress(email);
+    if (!emailCheck.valid) {
+      return { ok: false, error: emailCheck.error };
+    }
+    const supabase = getSupabaseClient();
+    if (!supabase) {
+      return {
+        ok: false,
+        error:
+          'Supabase environment variables (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY) are not configured.',
+      };
+    }
+    const { error } = await supabase.auth.resetPasswordForEmail(emailCheck.normalized, {
+      redirectTo: getAuthRedirectUrl('recovery'),
+    });
     if (error) {
       return { ok: false, error: error.message };
     }
-    setAuthModalOpen(false);
-    showToast('success', 'Signed in via Supabase Authentication.');
+    showToast('success', `Password reset link sent to ${emailCheck.normalized}.`);
     return { ok: true };
   };
 
-  const signInStudentWithPhonePassword = async (
-    phone: string,
-    password: string
+  const completeAgentInviteOnboarding = async (
+    newPassword: string,
+    confirmPassword: string
   ): Promise<{ ok: boolean; error?: string }> => {
-    const cleaned = phone.trim();
-    const digits = cleaned.replace(/\D/g, '');
-    if (digits.length < 7 || password.length < 6) {
-      return { ok: false, error: 'Enter a valid phone number and password (min 6 characters).' };
-    }
+    const pwCheck = validatePasswordStrength(newPassword);
+    if (!pwCheck.valid) return { ok: false, error: pwCheck.error };
+    const matchCheck = validatePasswordsMatch(newPassword, confirmPassword);
+    if (!matchCheck.valid) return { ok: false, error: matchCheck.error };
+
     const supabase = getSupabaseClient();
-    if (supabase) {
-      const normalizedPhone = cleaned.startsWith('+')
-        ? cleaned
-        : digits.startsWith('0')
-        ? `+234${digits.slice(1)}`
-        : `+${digits}`;
-      const { error } = await supabase.auth.signInWithPassword({
-        phone: normalizedPhone,
-        password,
-      });
-      if (error) return { ok: false, error: error.message };
-      setAuthModalOpen(false);
-      showToast('success', 'Signed in with phone and password.');
-      return { ok: true };
+    if (!supabase) {
+      return {
+        ok: false,
+        error: 'Supabase is not configured in this environment.',
+      };
     }
-    const demoStudent = DEMO_USERS.student;
-    setCurrentUser({
-      ...demoStudent,
-      phone: cleaned,
-      whatsappNumber: cleaned,
+
+    const { error: updErr } = await supabase.auth.updateUser({
+      password: newPassword,
     });
-    setAuthModalOpen(false);
-    setActivePage('student-dashboard');
-    showToast('success', 'Signed in to Student Account.');
+    if (updErr) {
+      return { ok: false, error: updErr.message };
+    }
+
+    const fnRes = await invokeSupabaseEdgeFunction<{
+      ok: boolean;
+      role: UserRole;
+      fullName: string;
+      email: string;
+      whatsappNumber: string;
+    }>('complete-agent-invite', {});
+
+    if (!fnRes.ok) {
+      return { ok: false, error: fnRes.error || 'Could not finalize agent invitation.' };
+    }
+
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+
+    if (user) {
+      const fullName =
+        fnRes.data?.fullName || (user.user_metadata?.full_name as string) || 'Verified Agent';
+      const wa =
+        fnRes.data?.whatsappNumber ||
+        (user.user_metadata?.whatsapp_number as string) ||
+        '';
+      setCurrentUser({
+        uid: user.id,
+        fullName,
+        email: fnRes.data?.email || user.email || '',
+        phone: wa,
+        whatsappNumber: wa,
+        role: 'agent',
+        isActive: true,
+        isDemo: false,
+        createdAt: user.created_at || new Date().toISOString(),
+      });
+    }
+
+    clearAuthFlow();
+    setActivePage('agent-dashboard');
+    showToast('success', 'Agent password set! Welcome to your ABSU Agent Dashboard.');
+    return { ok: true };
+  };
+
+  const completeAdminInviteOnboarding = async (
+    newPassword: string,
+    confirmPassword: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const pwCheck = validatePasswordStrength(newPassword);
+    if (!pwCheck.valid) return { ok: false, error: pwCheck.error };
+    const matchCheck = validatePasswordsMatch(newPassword, confirmPassword);
+    if (!matchCheck.valid) return { ok: false, error: matchCheck.error };
+
+    const supabase = getSupabaseClient();
+    if (!supabase) {
+      return {
+        ok: false,
+        error: 'Supabase is not configured in this environment.',
+      };
+    }
+
+    const { error: updErr } = await supabase.auth.updateUser({
+      password: newPassword,
+    });
+    if (updErr) {
+      return { ok: false, error: updErr.message };
+    }
+
+    const fnRes = await invokeSupabaseEdgeFunction<{
+      ok: boolean;
+      role: UserRole;
+      officeTitle?: string;
+      fullName: string;
+      email: string;
+      whatsappNumber: string;
+    }>('complete-admin-invite', {});
+
+    if (!fnRes.ok) {
+      return { ok: false, error: fnRes.error || 'Could not finalize official admin invitation.' };
+    }
+
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+
+    const serverRoleFallback = user ? await fetchServerControlledUserRole(user.id) : null;
+    const assignedRole = fnRes.data?.role || serverRoleFallback;
+    if (!assignedRole) {
+      return { ok: false, error: 'Unable to confirm your assigned administrative role from server.' };
+    }
+
+    if (user) {
+      const fullName =
+        fnRes.data?.fullName || (user.user_metadata?.full_name as string) || 'ABSU Administrator';
+      const wa =
+        fnRes.data?.whatsappNumber ||
+        (user.user_metadata?.whatsapp_number as string) ||
+        '';
+      setCurrentUser({
+        uid: user.id,
+        fullName,
+        email: fnRes.data?.email || user.email || '',
+        phone: wa,
+        whatsappNumber: wa,
+        role: assignedRole,
+        officeTitle: fnRes.data?.officeTitle,
+        isActive: true,
+        isDemo: false,
+        createdAt: user.created_at || new Date().toISOString(),
+      });
+    }
+
+    setAuthError(null);
+    clearAuthFlow();
+    routeToDashboardForRole(assignedRole);
+    showToast('success', 'Official account setup complete! Redirecting to your portal.');
+    return { ok: true };
+  };
+
+  const completePasswordRecovery = async (
+    newPassword: string,
+    confirmPassword: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const pwCheck = validatePasswordStrength(newPassword);
+    if (!pwCheck.valid) return { ok: false, error: pwCheck.error };
+    const matchCheck = validatePasswordsMatch(newPassword, confirmPassword);
+    if (!matchCheck.valid) return { ok: false, error: matchCheck.error };
+
+    const supabase = getSupabaseClient();
+    if (!supabase) {
+      return { ok: false, error: 'Supabase is not configured in this environment.' };
+    }
+
+    const { error } = await supabase.auth.updateUser({ password: newPassword });
+    if (error) return { ok: false, error: error.message };
+
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+
+    if (user) {
+      const identity = await fetchServerControlledAuthIdentity(user.id);
+      if (!identity.ok || !identity.role) {
+        const msg = identity.error || 'Unable to verify your account permissions.';
+        setAuthError(msg);
+        return { ok: false, error: msg };
+      }
+      if (!identity.isActive) {
+        await supabase.auth.signOut();
+        clearAuthFlow();
+        return {
+          ok: false,
+          error: identity.error || 'Your account is currently disabled by Platform Administration.',
+        };
+      }
+      const profileRow = await fetchUserProfileRow(user.id);
+      const wa =
+        profileRow?.whatsappNumber ||
+        (user.user_metadata?.whatsapp_number as string) ||
+        '';
+      setAuthError(null);
+      setCurrentUser({
+        uid: user.id,
+        fullName:
+          profileRow?.fullName ||
+          (user.user_metadata?.full_name as string) ||
+          user.email?.split('@')[0] ||
+          'ABSU Member',
+        email: user.email || profileRow?.email || '',
+        phone: wa,
+        whatsappNumber: wa,
+        role: identity.role,
+        officeTitle: identity.officeTitle || profileRow?.officeTitle,
+        isActive: true,
+        isDemo: false,
+        createdAt: user.created_at || new Date().toISOString(),
+      });
+      clearAuthFlow();
+      routeToDashboardForRole(identity.role);
+    } else {
+      clearAuthFlow();
+      setActivePage('home');
+    }
+
+    showToast('success', 'Password updated successfully.');
     return { ok: true };
   };
 
@@ -681,137 +2058,488 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     role: 'student' | 'agent' | 'sug_admin' | 'super_admin' | 'sug_president' | 'tech_manager'
   ) => {
     const user = DEMO_USERS[role] || DEMO_USERS.student;
+    try {
+      window.sessionStorage.setItem(SANDBOX_DEMO_ROLE_KEY, role);
+    } catch {
+      // Ignore storage access errors
+    }
+    setAuthError(null);
+    setSupportMessagesByTicket({});
     setCurrentUser(user);
     setAuthModalOpen(false);
-    if (user.role === 'student') setActivePage('student-dashboard');
-    else if (user.role === 'agent') setActivePage('agent-dashboard');
-    else if (isSuperAdminRole(user.role)) setActivePage('tech-dashboard');
-    else setActivePage('sug-dashboard');
+    routeToDashboardForRole(user.role);
     window.scrollTo(0, 0);
-    showToast('info', `Signed in as: ${user.fullName}`);
+    showToast('info', `Sandbox preview active: ${user.fullName}`);
   };
 
-  const registerStudentAccount = (input: {
+  const registerStudentAccount = async (input: {
     fullName: string;
-    email?: string;
-    phone: string;
-    whatsappNumber: string;
-    matricNumber?: string;
-    department?: string;
-    faculty?: string;
-  }) => {
-    const newStudent: UserProfile = {
-      uid: `stu_${Date.now()}`,
-      fullName: input.fullName.trim(),
-      email: input.email?.trim() || `${input.phone.replace(/\D/g, '')}@student.absulodgesafe.ng`,
-      phone: input.phone.trim(),
-      whatsappNumber: input.whatsappNumber.trim() || input.phone.trim(),
-      role: 'student',
-      matricNumber: input.matricNumber?.trim() || 'ABSU-2026',
-      department: input.department?.trim() || 'General Studies',
-      faculty: input.faculty?.trim() || 'ABSU Uturu',
-      isDemo: true,
-      createdAt: new Date().toISOString(),
-    };
-    setCurrentUser(newStudent);
-    setAuthModalOpen(false);
-    setActivePage('student-dashboard');
-    pushNotification(
-      newStudent.uid,
-      'student',
-      'Welcome to ABSU LodgeSafe',
-      `Your student account is active. Select any room, pay Platform Charges online, and transfer Annual Rent directly to the unlocked Verified Landlord Bank Account.`
-    );
-    showToast('success', 'Student account created and signed in.');
-  };
-
-  const registerAgentAccount = (input: {
-    fullName: string;
-    phone: string;
-    whatsappNumber: string;
     email: string;
-    absuId?: string;
-    ninNumber: string;
-    operatingArea: LocationArea;
-    idDocumentName: string;
-    idDocumentUrl?: string;
-    profilePhotoUrl?: string;
-    bankName: string;
-    accountNumber: string;
-    accountName: string;
-    emergencyContact: string;
-    experienceYears: number;
-  }) => {
-    const uid = `agt_usr_${Date.now()}`;
-    const ninClean = input.ninNumber.replace(/\D/g, '');
-    const newAgent: AgentProfile = {
-      agentId: `agt_${Date.now().toString().slice(-5)}`,
-      ownerUid: uid,
+    whatsappNumber: string;
+    password: string;
+    confirmPassword: string;
+  }): Promise<{
+    ok: boolean;
+    requiresEmailVerification?: boolean;
+    duplicateEmail?: boolean;
+    email?: string;
+    error?: string;
+  }> => {
+    const validation = validateStudentRegistrationInput(input);
+    if (!validation.valid || !validation.normalizedEmail || !validation.normalizedWhatsapp) {
+      return { ok: false, error: validation.error || 'Please check your registration details.' };
+    }
+
+    const supabase = getSupabaseClient();
+    if (!supabase) {
+      return {
+        ok: false,
+        error:
+          'Supabase environment variables (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY) are not configured. Real student registration requires live Supabase Auth.',
+      };
+    }
+
+    const { data, error } = await supabase.auth.signUp({
+      email: validation.normalizedEmail,
+      password: input.password,
+      options: {
+        emailRedirectTo: getAuthRedirectUrl('student-verify'),
+        data: {
+          full_name: input.fullName.trim(),
+          whatsapp_number: validation.normalizedWhatsapp,
+          phone: validation.normalizedWhatsapp,
+        },
+      },
+    });
+
+    if (error) {
+      const duplicate = /already registered|already exists/i.test(error.message);
+      return {
+        ok: false,
+        duplicateEmail: duplicate,
+        error: duplicate
+          ? 'An account with this email already exists. Please sign in or reset your password.'
+          : error.message,
+      };
+    }
+
+    // Supabase returns empty identities when email already exists and confirmation is enabled
+    if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+      return {
+        ok: false,
+        duplicateEmail: true,
+        error: 'An account with this email already exists. Please sign in or reset your password.',
+      };
+    }
+
+    if (data.user && data.session) {
+      const profileSync = await ensureUserProfileAndRole({
+        userId: data.user.id,
+        email: validation.normalizedEmail,
+        fullName: input.fullName.trim(),
+        whatsappNumber: validation.normalizedWhatsapp,
+      });
+      if (!profileSync.ok) {
+        setProfileSyncWarning(
+          'Your auth account was created, but profile sync needs retry. Click Retry Profile Sync in your dashboard.'
+        );
+      }
+
+      setCurrentUser({
+        uid: data.user.id,
+        fullName: input.fullName.trim(),
+        email: validation.normalizedEmail,
+        phone: validation.normalizedWhatsapp,
+        whatsappNumber: validation.normalizedWhatsapp,
+        role: 'student',
+        faculty: 'ABSU Uturu',
+        isDemo: false,
+        createdAt: data.user.created_at || new Date().toISOString(),
+      });
+      setPendingVerificationEmail(null);
+      setAuthModalOpen(false);
+      setActivePage('student-dashboard');
+      showToast('success', 'Student account created! Redirecting to your Student Dashboard.');
+      return { ok: true, requiresEmailVerification: false, email: validation.normalizedEmail };
+    }
+
+    setPendingVerificationEmail(validation.normalizedEmail);
+    showToast('info', `Verification email sent to ${validation.normalizedEmail}.`);
+    return { ok: true, requiresEmailVerification: true, email: validation.normalizedEmail };
+  };
+
+  const resendStudentVerificationEmail = async (
+    email: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const emailCheck = validateEmailAddress(email);
+    if (!emailCheck.valid) return { ok: false, error: emailCheck.error };
+    const supabase = getSupabaseClient();
+    if (!supabase) {
+      return { ok: false, error: 'Supabase is not configured in this environment.' };
+    }
+    const { error } = await supabase.auth.resend({
+      type: 'signup',
+      email: emailCheck.normalized,
+      options: { emailRedirectTo: getAuthRedirectUrl('student-verify') },
+    });
+    if (error) return { ok: false, error: error.message };
+    showToast('success', `Verification email resent to ${emailCheck.normalized}.`);
+    return { ok: true };
+  };
+
+  const fetchAgentInvitationsAsAdmin = async (): Promise<{ ok: boolean; error?: string }> => {
+    if (!currentUser || !canRoleInviteAgents(currentUser.role)) {
+      return { ok: false, error: 'Unauthorized.' };
+    }
+    if (currentUser.isDemo) {
+      return { ok: true };
+    }
+    setIsLoadingAgentInvitations(true);
+    const res = await invokeSupabaseEdgeFunction<{ invitations: AgentInvitationRecord[] }>(
+      'manage-agent-invitation',
+      { action: 'list' }
+    );
+    setIsLoadingAgentInvitations(false);
+    if (!res.ok) {
+      return { ok: false, error: res.error };
+    }
+    if (Array.isArray(res.data?.invitations)) {
+      setAgentInvitations(res.data.invitations);
+    }
+    return { ok: true };
+  };
+
+  const inviteAgentAsAdmin = async (input: {
+    fullName: string;
+    email: string;
+    whatsappNumber: string;
+    referenceNumber?: string;
+  }): Promise<{ ok: boolean; invitation?: AgentInvitationRecord; error?: string }> => {
+    if (!currentUser || !canRoleInviteAgents(currentUser.role)) {
+      return {
+        ok: false,
+        error: 'Only authorized ABSU SUG Admins or Super Admins can invite new agents.',
+      };
+    }
+    if (!input.fullName.trim() || input.fullName.trim().length < 2) {
+      return { ok: false, error: 'Agent Full Name is required.' };
+    }
+    const emailCheck = validateEmailAddress(input.email);
+    if (!emailCheck.valid) {
+      return { ok: false, error: emailCheck.error };
+    }
+    const waCheck = validateNigerianWhatsApp(input.whatsappNumber);
+    if (!waCheck.valid) {
+      return { ok: false, error: waCheck.error };
+    }
+
+    const dup = findDuplicateActiveInvitation(agentInvitations, emailCheck.normalized);
+    if (dup.duplicate) {
+      return {
+        ok: false,
+        error: `An active or ${dup.existingStatus} invitation already exists for ${emailCheck.normalized}.`,
+      };
+    }
+
+    if (currentUser.isDemo) {
+      return {
+        ok: false,
+        error:
+          'Sandbox Demo mode cannot send real Supabase Auth invitation emails. Sign in with a real authenticated SUG Admin Supabase account to invoke the invite-agent Edge Function.',
+      };
+    }
+
+    const res = await invokeSupabaseEdgeFunction<{
+      ok: boolean;
+      invitation: AgentInvitationRecord;
+    }>('invite-agent', {
       fullName: input.fullName.trim(),
-      phone: input.phone.trim(),
-      whatsappNumber: input.whatsappNumber.trim() || input.phone.trim(),
-      email: input.email.trim(),
-      absuId: input.absuId?.trim() || `ABSU-AGT-${Date.now().toString().slice(-4)}`,
-      ninLast4: ninClean.slice(-4) || '0000',
-      ninProtectedRef: `NIN_ENC_${Date.now().toString().slice(-6)}`,
-      operatingArea: input.operatingArea,
-      idDocumentName: input.idDocumentName || 'NIN_Slip_Upload.pdf',
-      idDocumentUrl: input.idDocumentUrl,
-      profilePhotoUrl: input.profilePhotoUrl || IMAGES.courtyard,
-      bankName: input.bankName.trim(),
-      accountNumber: input.accountNumber.trim(),
-      accountName: input.accountName.trim(),
-      emergencyContact: input.emergencyContact.trim(),
-      experienceYears: input.experienceYears,
-      status: 'Pending Approval',
-      rating: 0,
-      completedInspections: 0,
-      complaintsCount: 0,
-      createdAt: new Date().toISOString(),
-    };
+      email: emailCheck.normalized,
+      whatsappNumber: waCheck.normalized,
+      referenceNumber: input.referenceNumber?.trim() || undefined,
+    });
 
-    const user: UserProfile = {
-      uid,
-      fullName: newAgent.fullName,
-      email: newAgent.email,
-      phone: newAgent.phone,
-      whatsappNumber: newAgent.whatsappNumber,
-      role: 'agent',
-      isDemo: true,
-      createdAt: newAgent.createdAt,
-    };
+    if (!res.ok || !res.data?.invitation) {
+      return { ok: false, error: res.error || 'Failed to invite agent.' };
+    }
 
-    setAgents((prev) => [newAgent, ...prev]);
-    setCurrentUser(user);
-    setAuthModalOpen(false);
-    setActivePage('agent-dashboard');
+    const inv = res.data.invitation;
+    setAgentInvitations((prev) => [inv, ...prev.filter((i) => i.invitationId !== inv.invitationId)]);
+    appendAudit(
+      'AGENT_INVITED',
+      'agent',
+      inv.agentUserId || inv.invitationId,
+      `${currentUser.fullName} invited agent ${inv.fullName} (${inv.email}) via Supabase Auth.`
+    );
+    showToast('success', `Official Supabase invitation email sent to ${inv.email}.`);
+    return { ok: true, invitation: inv };
+  };
 
-    pushNotification(
-      'demo_tech_manager',
-      'super_admin',
-      'New Agent Registration Pending Super Admin Approval',
-      `${newAgent.fullName} (${newAgent.operatingArea}) submitted NIN & verification docs for Super Admin review.`
+  const manageAgentInvitationAsAdmin = async (
+    invitationId: string,
+    action: 'resend' | 'suspend' | 'reactivate' | 'revoke'
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!currentUser || !canRoleInviteAgents(currentUser.role)) {
+      return { ok: false, error: 'Unauthorized.' };
+    }
+    if (currentUser.isDemo) {
+      return {
+        ok: false,
+        error:
+          'Sandbox Demo mode cannot mutate live Supabase Auth invitations. Sign in with a real SUG Admin Supabase account.',
+      };
+    }
+
+    const res = await invokeSupabaseEdgeFunction<{
+      ok: boolean;
+      invitation: AgentInvitationRecord;
+    }>('manage-agent-invitation', { action, invitationId });
+
+    if (!res.ok || !res.data?.invitation) {
+      return { ok: false, error: res.error || `Unable to ${action} invitation.` };
+    }
+
+    const updated = res.data.invitation;
+    setAgentInvitations((prev) =>
+      prev.map((inv) => (inv.invitationId === invitationId ? updated : inv))
     );
     appendAudit(
-      'AGENT_REGISTERED',
+      `AGENT_INVITE_${action.toUpperCase()}`,
       'agent',
-      newAgent.agentId,
-      `New agent ${newAgent.fullName} entered Pending Approval (operating area: ${newAgent.operatingArea}).`,
-      user
+      updated.agentUserId || updated.invitationId,
+      `${currentUser.fullName} executed ${action} for agent ${updated.fullName} (${updated.email}).`
     );
-    showToast('info', 'Agent application submitted! Status: Pending Approval by Super Admin.');
+    showToast('success', `Agent invitation updated (${action}).`);
+    return { ok: true };
+  };
+
+  const fetchAdminDirectoryAsTech = async (): Promise<{ ok: boolean; error?: string }> => {
+    if (!currentUser || !canRoleInviteSugAdmins(currentUser.role, currentUser.isActive !== false)) {
+      return { ok: false, error: 'Unauthorized.' };
+    }
+    if (currentUser.isDemo) {
+      return { ok: true };
+    }
+    setIsLoadingAdminDirectory(true);
+    const res = await invokeSupabaseEdgeFunction<{
+      invitations: AdminInvitationRecord[];
+      bootstrappedAccounts?: BootstrappedAdminAccount[];
+    }>('manage-admin-access', { action: 'list' });
+    setIsLoadingAdminDirectory(false);
+    if (!res.ok) {
+      return { ok: false, error: res.error };
+    }
+    if (Array.isArray(res.data?.invitations)) {
+      setAdminInvitations(res.data.invitations);
+    }
+    if (Array.isArray(res.data?.bootstrappedAccounts)) {
+      setBootstrappedAdmins(res.data.bootstrappedAccounts);
+    }
+    return { ok: true };
+  };
+
+  const inviteSugAdminAsTech = async (input: {
+    fullName: string;
+    email: string;
+    whatsappNumber: string;
+    officeTitle: string;
+    targetRole: 'sug_admin' | 'sug_president';
+  }): Promise<{ ok: boolean; invitation?: AdminInvitationRecord; error?: string }> => {
+    if (!currentUser || !canRoleInviteSugAdmins(currentUser.role, currentUser.isActive !== false)) {
+      return {
+        ok: false,
+        error: 'Only active Technician / Super Admin accounts can invite SUG Officials.',
+      };
+    }
+    const validation = validateAdminInvitationInput({
+      ...input,
+      allowedRoles: ['sug_admin', 'sug_president'],
+    });
+    if (!validation.valid || !validation.normalizedEmail || !validation.normalizedWhatsapp) {
+      return { ok: false, error: validation.error || 'Please check invitation details.' };
+    }
+    const dup = findDuplicateActiveAdminInvitation(
+      adminInvitations,
+      validation.normalizedEmail,
+      input.targetRole
+    );
+    if (dup.duplicate) {
+      return { ok: false, error: dup.reason || 'Duplicate administrative invitation.' };
+    }
+
+    if (currentUser.isDemo) {
+      return {
+        ok: false,
+        error:
+          'Sandbox Demo mode cannot send real Supabase Auth invitation emails. Sign in with your live Technician / Super Admin Supabase account to invoke invite-sug-admin.',
+      };
+    }
+
+    const res = await invokeSupabaseEdgeFunction<{
+      ok: boolean;
+      invitation: AdminInvitationRecord;
+    }>('invite-sug-admin', {
+      fullName: input.fullName.trim(),
+      email: validation.normalizedEmail,
+      whatsappNumber: validation.normalizedWhatsapp,
+      officeTitle: input.officeTitle.trim(),
+      targetRole: input.targetRole as AdminInvitationRole,
+    });
+
+    if (!res.ok || !res.data?.invitation) {
+      return { ok: false, error: res.error || 'Failed to invite SUG official.' };
+    }
+
+    const inv = res.data.invitation;
+    setAdminInvitations((prev) => [inv, ...prev.filter((i) => i.invitationId !== inv.invitationId)]);
+    appendAudit(
+      'SUG_OFFICIAL_INVITED',
+      'user',
+      inv.targetUserId || inv.invitationId,
+      `${currentUser.fullName} invited ${inv.targetRole} ${inv.fullName} (${inv.email}) via Supabase Auth.`
+    );
+    showToast('success', `Official Supabase invitation email dispatched to ${inv.email}.`);
+    return { ok: true, invitation: inv };
+  };
+
+  const inviteTechAdminAsTech = async (input: {
+    fullName: string;
+    email: string;
+    whatsappNumber: string;
+    officeTitle: string;
+  }): Promise<{ ok: boolean; invitation?: AdminInvitationRecord; error?: string }> => {
+    if (!currentUser || !canRoleInviteTechAdmins(currentUser.role, currentUser.isActive !== false)) {
+      return {
+        ok: false,
+        error: 'Only active Technician / Super Admin accounts can invite additional Technicians.',
+      };
+    }
+    const validation = validateAdminInvitationInput({
+      ...input,
+      targetRole: 'tech_admin',
+      allowedRoles: ['tech_admin'],
+    });
+    if (!validation.valid || !validation.normalizedEmail || !validation.normalizedWhatsapp) {
+      return { ok: false, error: validation.error || 'Please check technician invitation details.' };
+    }
+    const dup = findDuplicateActiveAdminInvitation(
+      adminInvitations,
+      validation.normalizedEmail,
+      'tech_admin'
+    );
+    if (dup.duplicate) {
+      return { ok: false, error: dup.reason || 'Duplicate technician invitation.' };
+    }
+
+    if (currentUser.isDemo) {
+      return {
+        ok: false,
+        error:
+          'Sandbox Demo mode cannot provision live Technician accounts. Sign in with your live Technician / Super Admin Supabase account to invoke invite-tech-admin.',
+      };
+    }
+
+    const res = await invokeSupabaseEdgeFunction<{
+      ok: boolean;
+      invitation: AdminInvitationRecord;
+    }>('invite-tech-admin', {
+      fullName: input.fullName.trim(),
+      email: validation.normalizedEmail,
+      whatsappNumber: validation.normalizedWhatsapp,
+      officeTitle: input.officeTitle.trim(),
+    });
+
+    if (!res.ok || !res.data?.invitation) {
+      return { ok: false, error: res.error || 'Failed to invite Technician.' };
+    }
+
+    const inv = res.data.invitation;
+    setAdminInvitations((prev) => [inv, ...prev.filter((i) => i.invitationId !== inv.invitationId)]);
+    appendAudit(
+      'TECH_ADMIN_INVITED',
+      'user',
+      inv.targetUserId || inv.invitationId,
+      `${currentUser.fullName} invited Technician ${inv.fullName} (${inv.email}) via Supabase Auth.`
+    );
+    showToast('success', `Official Technician invitation email dispatched to ${inv.email}.`);
+    return { ok: true, invitation: inv };
+  };
+
+  const manageAdminAccessAsTech = async (params: {
+    action: 'resend' | 'disable' | 'enable' | 'revoke' | 'disable_user' | 'enable_user';
+    invitationId?: string;
+    userId?: string;
+  }): Promise<{ ok: boolean; error?: string }> => {
+    const authz = canRoleManageAdminAccount({
+      actorRole: currentUser?.role,
+      actorUid: currentUser?.uid,
+      actorActive: currentUser?.isActive !== false,
+      targetUid: params.userId,
+    });
+    if (!authz.allowed) {
+      return { ok: false, error: authz.reason || 'Unauthorized.' };
+    }
+    if (currentUser?.isDemo) {
+      return {
+        ok: false,
+        error:
+          'Sandbox Demo mode cannot mutate live Supabase Admin accounts. Sign in with a real Technician / Super Admin Supabase account.',
+      };
+    }
+
+    const res = await invokeSupabaseEdgeFunction<{
+      ok: boolean;
+      invitation?: AdminInvitationRecord;
+    }>('manage-admin-access', params);
+
+    if (!res.ok) {
+      return { ok: false, error: res.error || `Unable to execute ${params.action}.` };
+    }
+
+    if (res.data?.invitation) {
+      const updated = res.data.invitation;
+      setAdminInvitations((prev) =>
+        prev.map((inv) => (inv.invitationId === updated.invitationId ? updated : inv))
+      );
+    }
+    void fetchAdminDirectoryAsTech();
+    appendAudit(
+      `ADMIN_ACCESS_${params.action.toUpperCase()}`,
+      'user',
+      params.userId || params.invitationId || 'admin',
+      `${currentUser?.fullName} executed ${params.action} on administrative access.`
+    );
+    showToast('success', `Administrative access updated (${params.action.replace('_', ' ')}).`);
+    return { ok: true };
   };
 
   const logoutUser = async () => {
     try {
       const supabase = getSupabaseClient();
       if (supabase) {
-        await supabase.auth.signOut();
+        await Promise.race([
+          supabase.auth.signOut(),
+          new Promise((resolve) => window.setTimeout(resolve, 2500)),
+        ]);
       }
     } catch {
-      // Ignore signout error in sandbox mode
+      // Ignore signout error in sandbox or offline mode
     }
+    try {
+      window.sessionStorage.removeItem(SANDBOX_DEMO_ROLE_KEY);
+    } catch {
+      // Ignore storage access errors
+    }
+    setHomeScrollRequest(null);
     setCurrentUser(null);
+    setAdminInvitations([]);
+    setBootstrappedAdmins([]);
+    setSupportTickets([]);
+    setSupportMessagesByTicket({});
+    setSupportWidgetOpen(false);
+    setAuthError(null);
+    setPendingVerificationEmail(null);
+    setProfileSyncWarning(null);
     setAuthModalOpen(false);
     setCheckoutProperty(null);
     setCheckoutRoom(null);
@@ -834,7 +2562,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       return { ok: false, error: 'Agent + SUG + Technical Team split percentages must equal 100%.' };
     }
     if (merged.agentCommissionPct < 0 || merged.agentCommissionPct > 25) {
-      return { ok: false, error: 'Agent Commission percentage must be between 0% and 25%.' };
+      return { ok: false, error: 'Agent Fee percentage must be between 0% and 25%.' };
     }
     try {
       await fetch('/api/admin/settings', {
@@ -850,7 +2578,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       'SETTINGS_UPDATED',
       'settings',
       'global',
-      `Updated Commission: ${merged.agentCommissionPct}% (${merged.agentSharePct}/${merged.sugSharePct}/${merged.platformSharePct}), Infra Fee: ₦${(merged.infrastructureFeeKobo / 100).toLocaleString()}, Inspection Fee: ₦${(merged.inspectionFeeKobo / 100).toLocaleString()}.`
+      `Updated Agent Fee: ${merged.agentCommissionPct}% (${merged.agentSharePct}/${merged.sugSharePct}/${merged.platformSharePct}), Inspection Fee: ₦${((merged.infrastructureFeeKobo + merged.inspectionFeeKobo) / 100).toLocaleString()}.`
     );
     showToast('success', 'Platform pricing & settings updated.');
     return { ok: true };
@@ -1046,7 +2774,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
           allocationId: `alloc_${Date.now()}_inf`,
           bookingReference: bk.bookingReference,
           beneficiaryType: 'infrastructure',
-          beneficiaryName: 'Platform Infrastructure Fee Account',
+          beneficiaryName: 'Inspection Fee Account',
           percentageApplied: 100,
           amountKobo: bk.breakdown.infrastructureFeeKobo,
           payoutStatus: 'allocated',
@@ -1075,7 +2803,13 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
           studentMatric: currentUser.matricNumber || 'ABSU/PENDING',
           agentUid: input.property.agentUid,
           agentName: input.property.agentName,
-          agentPhone: agentObj?.phone || '+2348067743102',
+          agentPhone: agentObj?.phone || '',
+          landlordId: input.property.landlordId,
+          landlordName: landlordObj?.fullName || input.property.landlordName,
+          landlordPhone: landlordObj?.phone || input.property.landlordPhone,
+          landlordBankName: landlordObj?.bankName || '',
+          landlordAccountName: landlordObj?.accountName || input.property.landlordName,
+          landlordAccountNumber: landlordObj?.accountNumber || '',
           yearlyRentKobo: effectiveRentKobo,
           inspectionDate: input.inspectionDate,
           inspectionRequested: Boolean(input.inspectionRequested),
@@ -1099,18 +2833,22 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       const verifyData = await verifyRes.json();
       const verifiedBooking: BookingRecord = {
         ...verifyData.booking,
-        agentPhone: agentObj?.phone || '+2348067743102',
-        agentPhotoUrl: agentObj?.profilePhotoUrl || IMAGES.courtyard,
+        agentPhone: agentObj?.phone || '',
+        agentPhotoUrl: agentObj?.profilePhotoUrl || '',
         propertyRoomType: selectedRoom?.roomType || input.property.category,
-        landlordBankUnlocked: verifyData.booking?.landlordBankUnlocked || {
-          landlordId: landlordObj?.landlordId,
-          bankName: landlordObj?.bankName || 'First Bank of Nigeria',
-          accountName: landlordObj?.accountName || input.property.landlordName,
-          accountNumber: landlordObj?.accountNumber || '3048192044',
-          landlordName: landlordObj?.fullName || input.property.landlordName,
-          expectedRentKobo: effectiveRentKobo,
-          unlockedAt: new Date().toISOString(),
-        },
+        landlordBankUnlocked:
+          verifyData.booking?.landlordBankUnlocked ||
+          (landlordObj
+            ? {
+                landlordId: landlordObj.landlordId,
+                bankName: landlordObj.bankName,
+                accountName: landlordObj.accountName,
+                accountNumber: landlordObj.accountNumber,
+                landlordName: landlordObj.fullName,
+                expectedRentKobo: effectiveRentKobo,
+                unlockedAt: new Date().toISOString(),
+              }
+            : undefined),
       };
 
       if (input.outcome === 'fail' || !verifyData.verified) {
@@ -1141,6 +2879,13 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       }
 
       setBookings((prev) => [verifiedBooking, ...prev]);
+      if (verifyData.transaction) {
+        const txn = verifyData.transaction as TransactionRecord;
+        setTransactions((prev) => [
+          txn,
+          ...prev.filter((t) => t.paystackReference !== txn.paystackReference),
+        ]);
+      }
       recordAllocations(verifiedBooking, verifiedBooking.paidAt || new Date().toISOString());
       setPaymentEvents((prev) => [
         {
@@ -1183,10 +2928,43 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         'PLATFORM_CHARGES_VERIFIED',
         'booking',
         verifiedBooking.bookingReference,
-        `Verified 10% Commission + Infra Fee (${verifiedBooking.bookingReference}); unlocked landlord bank account.`
+        `Verified ${settings.agentCommissionPct}% Agent Fee + Inspection Fee (${verifiedBooking.bookingReference}); unlocked landlord bank account.`
       );
       return { ok: true, booking: verifiedBooking };
-    } catch {
+    } catch (err: unknown) {
+      if (!currentUser.isDemo && isSupabaseConfigured()) {
+        const edgeRes = await invokeSupabaseEdgeFunction<{
+          booking?: BookingRecord;
+          transaction?: TransactionRecord;
+          error?: string;
+        }>('verify-payment', {
+          reference: input.paystackReference || '',
+          propertyId: input.property.propertyId,
+          roomId: selectedRoom?.roomId,
+          studentUid: currentUser.uid,
+          agreedPolicy: input.agreedPolicy,
+        });
+        if (!edgeRes.ok || !edgeRes.data?.booking) {
+          return {
+            ok: false,
+            error:
+              edgeRes.error ||
+              (err instanceof Error ? err.message : 'Server payment verification failed.'),
+          };
+        }
+        const verifiedEdgeBk = edgeRes.data.booking;
+        setBookings((prev) => [verifiedEdgeBk, ...prev]);
+        if (edgeRes.data.transaction) {
+          const txn = edgeRes.data.transaction;
+          setTransactions((prev) => [
+            txn,
+            ...prev.filter((t) => t.paystackReference !== txn.paystackReference),
+          ]);
+        }
+        return { ok: true, booking: verifiedEdgeBk };
+      }
+
+      // Sandbox Demo-only static host fallback
       const breakdown = calculateDirectBookingBreakdown(effectiveRentKobo, settings);
       const ref = generateBookingReference(bookings.length + 1);
       if (input.outcome === 'fail') {
@@ -1206,8 +2984,8 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         studentMatric: currentUser.matricNumber || 'ABSU/PENDING',
         agentUid: input.property.agentUid,
         agentName: input.property.agentName,
-        agentPhone: agentObj?.phone || '+2348067743102',
-        agentPhotoUrl: agentObj?.profilePhotoUrl || IMAGES.courtyard,
+        agentPhone: agentObj?.phone || '',
+        agentPhotoUrl: agentObj?.profilePhotoUrl || '',
         propertyId: input.property.propertyId,
         propertyTitle: input.property.title,
         propertyRoomType: selectedRoom?.roomType || input.property.category,
@@ -1224,15 +3002,17 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         inspectionRequested: Boolean(input.inspectionRequested),
         inspectionStatus: input.inspectionRequested ? 'Pending Schedule' : 'Optional / Not Requested',
         inspectionDate: input.inspectionDate,
-        landlordBankUnlocked: {
-          landlordId: landlordObj?.landlordId,
-          bankName: landlordObj?.bankName || 'First Bank of Nigeria',
-          accountName: landlordObj?.accountName || input.property.landlordName,
-          accountNumber: landlordObj?.accountNumber || '3048192044',
-          landlordName: landlordObj?.fullName || input.property.landlordName,
-          expectedRentKobo: effectiveRentKobo,
-          unlockedAt: now,
-        },
+        landlordBankUnlocked: landlordObj
+          ? {
+              landlordId: landlordObj.landlordId,
+              bankName: landlordObj.bankName,
+              accountName: landlordObj.accountName,
+              accountNumber: landlordObj.accountNumber,
+              landlordName: landlordObj.fullName,
+              expectedRentKobo: effectiveRentKobo,
+              unlockedAt: now,
+            }
+          : undefined,
         paidAt: now,
         splitAt,
         paystackReference: input.paystackReference || ref,
@@ -1240,6 +3020,25 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         updatedAt: now,
       };
       setBookings((prev) => [bk, ...prev]);
+      setTransactions((prev) => [
+        {
+          transactionId: `txn_${bk.bookingId}`,
+          bookingId: bk.bookingId,
+          bookingReference: bk.bookingReference,
+          studentUid: bk.studentUid,
+          propertyId: bk.propertyId,
+          paystackReference: bk.paystackReference || bk.bookingReference,
+          paymentChannel: 'paystack',
+          amountKobo: bk.breakdown.totalPayableKobo,
+          currency: 'NGN',
+          status: 'held',
+          verifiedByServer: true,
+          paystackVerifiedAt: now,
+          createdAt: now,
+          updatedAt: now,
+        },
+        ...prev,
+      ]);
       recordAllocations(bk, now);
       setPaymentEvents((prev) => [
         {
@@ -1334,7 +3133,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         depositorName: input.depositorName.trim(),
         studentName: target.studentName,
         landlordName: target.landlordBankUnlocked?.landlordName || landlordObj?.fullName || 'Verified Landlord',
-        landlordPhone: landlordObj?.phone || '+2348039001122',
+        landlordPhone: landlordObj?.phone || '',
         expiresAt: new Date(Date.now() + 72 * 60 * 60 * 1000).toISOString(),
         createdAt: now,
       };
@@ -1662,11 +3461,13 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       )
     );
 
-    await smsProvider.sendSms({
-      toPhone: target.agentPhone || '+2348067743102',
-      message: `ABSU Lodge Alert: ${contactPayload.fullName} (${contactPayload.phoneNumber}) requested optional inspection for ${target.propertyTitle} on ${input.preferredDate} (${contactPayload.preferredTimeSlot}).`,
-      reference: target.bookingReference,
-    });
+    if (target.agentPhone) {
+      await smsProvider.sendSms({
+        toPhone: target.agentPhone,
+        message: `ABSU LodgeSafe Alert: ${contactPayload.fullName} (${contactPayload.phoneNumber}) requested optional inspection for ${target.propertyTitle} on ${input.preferredDate} (${contactPayload.preferredTimeSlot}).`,
+        reference: target.bookingReference,
+      });
+    }
 
     pushNotification(
       target.agentUid,
@@ -1733,6 +3534,11 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
           : b
       )
     );
+    setTransactions((prev) =>
+      prev.map((t) =>
+        t.bookingId === bookingId ? { ...t, status: 'settled', updatedAt: now } : t
+      )
+    );
 
     const newTransfers: SettlementTransferRecord[] = [
       {
@@ -1766,7 +3572,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         bookingId: target.bookingId,
         bookingReference: target.bookingReference,
         recipientType: 'platform',
-        recipientName: 'Technical Team (25% Commission Share)',
+        recipientName: 'Technical Team (25% Agent Fee Share)',
         amountKobo: target.breakdown.platformAgentShareKobo,
         transferCode: `${authCode}-TECH`,
         status: 'successful',
@@ -1779,7 +3585,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         bookingId: target.bookingId,
         bookingReference: target.bookingReference,
         recipientType: 'infrastructure',
-        recipientName: 'Platform Infrastructure Fee (100%)',
+        recipientName: 'Inspection Fee (100%)',
         amountKobo: target.breakdown.infrastructureFeeKobo,
         transferCode: `${authCode}-INF`,
         status: 'successful',
@@ -1813,9 +3619,9 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       'BOOKING_CONFIRMED_SETTLED',
       'booking',
       target.bookingReference,
-      `Finalized booking (${authCode}); 40/35/25 Commission + 100% Infra Fee settled.`
+      `Finalized booking (${authCode}); 40/35/25 Agent Fee + 100% Inspection Fee settled.`
     );
-    showToast('success', 'Booking finalized and 40/35/25 + Infra splits settled.');
+    showToast('success', 'Booking finalized and 40/35/25 Agent Fee + Inspection Fee splits settled.');
     return { ok: true };
   };
 
@@ -1896,6 +3702,11 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
               updatedAt: now,
             }
           : b
+      )
+    );
+    setTransactions((prev) =>
+      prev.map((t) =>
+        t.bookingId === target.bookingId ? { ...t, status: 'refund_pending', updatedAt: now } : t
       )
     );
 
@@ -2008,6 +3819,11 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
           : b
       )
     );
+    setTransactions((prev) =>
+      prev.map((t) =>
+        t.bookingId === bookingId ? { ...t, status: 'refunded', updatedAt: now } : t
+      )
+    );
     setRefunds((prev) =>
       prev.map((r) =>
         r.bookingId === bookingId
@@ -2078,7 +3894,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
           bookingId: bk.bookingId,
           bookingReference: bk.bookingReference,
           recipientType: 'platform',
-          recipientName: 'Technical Team (25% Commission Share)',
+          recipientName: 'Technical Team (25% Agent Fee Share)',
           amountKobo: bk.breakdown.platformAgentShareKobo,
           transferCode: `${code}-TECH`,
           status: 'successful',
@@ -2091,7 +3907,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
           bookingId: bk.bookingId,
           bookingReference: bk.bookingReference,
           recipientType: 'infrastructure',
-          recipientName: 'Platform Infrastructure Fee (100%)',
+          recipientName: 'Inspection Fee (100%)',
           amountKobo: bk.breakdown.infrastructureFeeKobo,
           transferCode: `${code}-INF`,
           status: 'successful',
@@ -2310,7 +4126,144 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     return { ok: true };
   };
 
-  const submitNewLodge = (input: {
+  const persistPropertyMediaAndDocsToSupabase = async (
+    property: PropertyListing
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const supabase = getSupabaseClient();
+    if (!supabase || !currentUser || currentUser.isDemo) {
+      return { ok: true };
+    }
+
+    try {
+      const { error: propErr } = await supabase.from('properties').upsert(
+        {
+          id: property.propertyId,
+          property_id: property.propertyId,
+          agent_uid: property.agentUid,
+          agent_id: property.agentId,
+          agent_name: property.agentName,
+          landlord_id: property.landlordId || null,
+          title: property.title,
+          category: property.category,
+          location_area: property.locationArea,
+          precise_address: property.preciseAddress,
+          latitude: property.coordinates.lat,
+          longitude: property.coordinates.lng,
+          entrance_verified: Boolean(property.entranceVerified),
+          starting_landmark: property.startingLandmark || settings.absuMainGateLabel,
+          yearly_rent_kobo: property.yearlyRentKobo,
+          agent_commission_kobo: property.agentCommissionKobo,
+          inspection_fee_kobo: property.inspectionFeeKobo,
+          available_rooms: property.availableRooms,
+          availability_status: property.availabilityStatus,
+          lodge_status: property.lodgeStatus,
+          verification_status: property.verificationStatus,
+          cover_image_url: property.coverImageUrl,
+          video_tour_url: property.videoTourUrl || null,
+          description: property.description,
+          amenities: property.amenities,
+          electricity_info: property.electricityInfo || null,
+          water_info: property.waterInfo || null,
+          security_info: property.securityInfo || null,
+          landlord_name: property.landlordName,
+          landlord_phone: property.landlordPhone,
+          caretaker_name: property.caretakerName,
+          caretaker_phone: property.caretakerPhone,
+          landlord_authorization_doc: property.landlordAuthorizationDoc,
+          last_confirmed_at: property.lastConfirmedAt,
+        },
+        { onConflict: 'property_id' }
+      );
+      if (propErr) {
+        return { ok: false, error: propErr.message };
+      }
+
+      if (property.rooms.length > 0) {
+        await supabase.from('rooms').upsert(
+          property.rooms.map((rm) => ({
+            room_id: rm.roomId,
+            property_id: property.propertyId,
+            room_number: rm.roomNumber,
+            room_type: rm.roomType,
+            floor_label: rm.floorLabel,
+            yearly_rent_kobo: rm.yearlyRentKobo,
+            status: rm.status,
+            amenities: rm.amenities,
+            updated_at: rm.updatedAt,
+          })),
+          { onConflict: 'room_id' }
+        );
+      }
+
+      const persistedMedia = property.media.filter((m) => m.storagePath);
+      if (persistedMedia.length > 0) {
+        await supabase.from('property_media').upsert(
+          persistedMedia.map((m, idx) => ({
+            property_id: property.propertyId,
+            room_id: m.roomId || null,
+            uploaded_by: currentUser.uid,
+            media_type: m.type,
+            media_category: m.category || 'room',
+            storage_bucket:
+              m.storageBucket ||
+              (m.category === 'road'
+                ? STORAGE_BUCKETS.ROAD_MEDIA
+                : m.type === 'video'
+                ? STORAGE_BUCKETS.LODGE_VIDEOS
+                : m.category === 'exterior'
+                ? STORAGE_BUCKETS.LODGE_IMAGES
+                : STORAGE_BUCKETS.ROOM_IMAGES),
+            storage_path: m.storagePath!,
+            public_url: m.url,
+            file_name: m.fileName,
+            mime_type: m.mimeType || null,
+            file_size_bytes: m.sizeBytes,
+            caption: m.caption,
+            display_order: m.displayOrder ?? idx,
+            is_private: false,
+          })),
+          { onConflict: 'storage_path' }
+        );
+      }
+
+      const persistedDocs = (property.propertyDocuments || []).filter((d) => d.storagePath);
+      if (persistedDocs.length > 0) {
+        await supabase.from('property_documents').upsert(
+          persistedDocs.map((d) => ({
+            property_id: property.propertyId,
+            agent_uid: currentUser.uid,
+            document_type: d.documentType,
+            storage_bucket: STORAGE_BUCKETS.PROPERTY_DOCUMENTS,
+            storage_path: d.storagePath,
+            file_name: d.fileName,
+            mime_type: d.mimeType || null,
+            file_size_bytes: d.fileSizeBytes,
+            is_private: true,
+            verification_status: d.verificationStatus || 'pending',
+          })),
+          { onConflict: 'storage_path' }
+        );
+      }
+      return { ok: true };
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to save lodge media metadata to Supabase.',
+      };
+    }
+  };
+
+  const getPrivateDocumentSignedUrl = async (
+    storagePath: string
+  ): Promise<{ signedUrl?: string; error?: string }> => {
+    if (!currentUser || (currentUser.role !== 'agent' && !isAnyAdminRole(currentUser.role))) {
+      return { error: 'Unauthorized: property documents are strictly private to agents and admins.' };
+    }
+    return createPrivateDocumentSignedUrl(storagePath, 120);
+  };
+
+  const submitNewLodge = async (input: {
+    propertyId?: string;
     title: string;
     category: PropertyListing['category'];
     locationArea: PropertyListing['locationArea'];
@@ -2332,14 +4285,27 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     landlordAuthorizationDoc: string;
     saveAsDraft?: boolean;
     mediaNames: {
+      id?: string;
       type: 'image' | 'video';
       category?: MediaCategory;
       name: string;
       previewUrl?: string;
-      cloudinaryPublicId?: string;
+      storageBucket?: StorageBucketName;
+      storagePath?: string;
+      mimeType?: string;
+      roomId?: string;
+      roomNumber?: string;
       sizeBytes: number;
     }[];
-  }): { ok: boolean; error?: string } => {
+    propertyDocuments?: {
+      id?: string;
+      documentType: PropertyDocumentType;
+      storagePath: string;
+      fileName: string;
+      mimeType?: string;
+      fileSizeBytes: number;
+    }[];
+  }): Promise<{ ok: boolean; propertyId?: string; error?: string }> => {
     if (!currentUser || currentUser.role !== 'agent') {
       return { ok: false, error: 'Only registered agents can submit lodges.' };
     }
@@ -2358,42 +4324,87 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     if (!input.saveAsDraft && !mediaCheck.valid) {
       return { ok: false, error: mediaCheck.error };
     }
-    if (!input.landlordName.trim() || !input.landlordPhone.trim() || !input.caretakerName.trim() || !input.caretakerPhone.trim()) {
+    if (
+      !input.landlordName.trim() ||
+      !input.landlordPhone.trim() ||
+      !input.caretakerName.trim() ||
+      !input.caretakerPhone.trim()
+    ) {
       return { ok: false, error: 'Landlord & Caretaker contact details are mandatory.' };
     }
 
     const yearlyRentKobo = nairaToKobo(input.yearlyRentNaira);
     const breakdown = calculateDirectBookingBreakdown(yearlyRentKobo, settings);
     const now = new Date().toISOString();
-    const propertyId = `prop_${Date.now().toString().slice(-6)}`;
+    const propertyId = input.propertyId || `prop_${Date.now().toString().slice(-6)}`;
     const imageItems = input.mediaNames.filter((m) => m.type === 'image');
-    const videoItem = input.mediaNames.find((m) => m.type === 'video');
+    const videoItem = input.mediaNames.find((m) => m.type === 'video' && m.category !== 'road') || input.mediaNames.find((m) => m.type === 'video');
     const coords = input.coordinates || { lat: 5.8266, lng: 7.3958 };
 
-    const countRooms = Math.max(1, Math.min(20, input.availableRooms || 1));
-    const generatedRooms: RoomUnit[] = Array.from({ length: countRooms }).map((_, idx) => ({
-      roomId: `${propertyId}_r${idx + 1}`,
+    const mediaMapped: PropertyMediaItem[] = input.mediaNames.map((m, idx) => {
+      const cat = m.category || 'room';
+      const resolvedKind = resolveUploadKindFromMedia(m.type, cat);
+      const fallbackBucket: StorageBucketName =
+        resolvedKind === 'lodge_photo'
+          ? STORAGE_BUCKETS.LODGE_IMAGES
+          : resolvedKind === 'room_photo'
+          ? STORAGE_BUCKETS.ROOM_IMAGES
+          : resolvedKind === 'walkthrough_video'
+          ? STORAGE_BUCKETS.LODGE_VIDEOS
+          : STORAGE_BUCKETS.ROAD_MEDIA;
+      return {
+        id: m.id || `med_${Date.now()}_${idx}`,
+        type: m.type,
+        category: cat,
+        url: m.previewUrl || '',
+        storageBucket: m.storageBucket || fallbackBucket,
+        storagePath: m.storagePath,
+        mimeType: m.mimeType,
+        roomId: m.roomId,
+        roomNumber: m.roomNumber,
+        uploadedBy: currentUser.uid,
+        isPrivate: false,
+        displayOrder: idx,
+        caption: m.roomNumber ? `${m.roomNumber} · ${m.name}` : m.name,
+        fileName: m.name,
+        sizeBytes: m.sizeBytes,
+      };
+    });
+
+    const docsMapped: PropertyDocumentItem[] = (input.propertyDocuments || []).map((d, idx) => ({
+      id: d.id || `pdoc_${Date.now()}_${idx}`,
       propertyId,
-      roomNumber: `Room ${101 + idx}`,
-      roomType: input.category,
-      floorLabel: idx < 2 ? 'Ground Floor' : 'First Floor',
-      yearlyRentKobo,
-      status: 'Available',
-      media: [],
-      amenities: input.amenities.slice(0, 4),
-      updatedAt: now,
+      agentUid: currentUser.uid,
+      documentType: d.documentType,
+      storageBucket: 'property-documents',
+      storagePath: d.storagePath,
+      fileName: d.fileName,
+      mimeType: d.mimeType,
+      fileSizeBytes: d.fileSizeBytes,
+      isPrivate: true,
+      verificationStatus: 'pending',
+      createdAt: now,
     }));
 
-    const mediaMapped = input.mediaNames.map((m, idx) => ({
-      id: `med_${Date.now()}_${idx}`,
-      type: m.type,
-      category: m.category || 'room',
-      url: m.previewUrl || IMAGES.selfContain,
-      cloudinaryPublicId: m.cloudinaryPublicId,
-      caption: m.name,
-      fileName: m.name,
-      sizeBytes: m.sizeBytes,
-    }));
+    const countRooms = Math.max(1, Math.min(20, input.availableRooms || 1));
+    const generatedRooms: RoomUnit[] = Array.from({ length: countRooms }).map((_, idx) => {
+      const rmId = `${propertyId}_r${idx + 1}`;
+      const rmNumber = `Room ${101 + idx}`;
+      return {
+        roomId: rmId,
+        propertyId,
+        roomNumber: rmNumber,
+        roomType: input.category,
+        floorLabel: idx < 2 ? 'Ground Floor' : 'First Floor',
+        yearlyRentKobo,
+        status: 'Available',
+        media: mediaMapped.filter(
+          (m) => m.roomId === rmId || m.roomNumber === rmNumber
+        ),
+        amenities: input.amenities.slice(0, 4),
+        updatedAt: now,
+      };
+    });
 
     const newLodge: PropertyListing = {
       propertyId,
@@ -2420,9 +4431,13 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       flaggedSuspiciousReason: safetyCheck.flagged ? safetyCheck.reason : undefined,
       landlordVerified: Boolean(input.landlordId),
       featured: false,
-      coverImageUrl: imageItems[0]?.previewUrl || IMAGES.selfContain,
+      coverImageUrl:
+        imageItems.find((m) => m.category !== 'road')?.previewUrl ||
+        imageItems[0]?.previewUrl ||
+        '',
       media: mediaMapped,
       roadMedia: mediaMapped.filter((m) => m.category === 'road'),
+      propertyDocuments: docsMapped,
       videoTourUrl: videoItem?.previewUrl,
       description: input.description.trim(),
       amenities: input.amenities,
@@ -2433,10 +4448,16 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       landlordPhone: input.landlordPhone.trim(),
       caretakerName: input.caretakerName.trim(),
       caretakerPhone: input.caretakerPhone.trim(),
-      landlordAuthorizationDoc: input.landlordAuthorizationDoc.trim() || 'Signed_Authorization.pdf',
+      landlordAuthorizationDoc:
+        docsMapped[0]?.fileName || input.landlordAuthorizationDoc.trim() || 'Signed_Authorization.pdf',
       lastConfirmedAt: now,
       createdAt: now,
     };
+
+    const syncRes = await persistPropertyMediaAndDocsToSupabase(newLodge);
+    if (!syncRes.ok) {
+      return { ok: false, error: syncRes.error };
+    }
 
     setProperties((prev) => [newLodge, ...prev]);
 
@@ -2459,6 +4480,212 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       'success',
       input.saveAsDraft ? 'Lodge saved as Draft.' : 'Lodge submitted! Pending SUG Admin approval.'
     );
+    return { ok: true, propertyId };
+  };
+
+  const updateLodge = async (
+    propertyId: string,
+    input: {
+      title: string;
+      category: PropertyListing['category'];
+      locationArea: PropertyListing['locationArea'];
+      preciseAddress: string;
+      coordinates?: { lat: number; lng: number };
+      landlordId?: string;
+      yearlyRentNaira: number;
+      availableRooms: number;
+      description: string;
+      amenities: string[];
+      electricityInfo?: string;
+      waterInfo?: string;
+      securityInfo?: string;
+      landlordName: string;
+      landlordPhone: string;
+      caretakerName: string;
+      caretakerPhone: string;
+      landlordAuthorizationDoc: string;
+      saveAsDraft?: boolean;
+      mediaNames: {
+        id?: string;
+        type: 'image' | 'video';
+        category?: MediaCategory;
+        name: string;
+        previewUrl?: string;
+        storageBucket?: StorageBucketName;
+        storagePath?: string;
+        mimeType?: string;
+        roomId?: string;
+        roomNumber?: string;
+        sizeBytes: number;
+      }[];
+      propertyDocuments?: {
+        id?: string;
+        documentType: PropertyDocumentType;
+        storagePath: string;
+        fileName: string;
+        mimeType?: string;
+        fileSizeBytes: number;
+      }[];
+    }
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!currentUser || (currentUser.role !== 'agent' && !isAnyAdminRole(currentUser.role))) {
+      return { ok: false, error: 'Unauthorized: only the assigned agent or admin can edit a lodge.' };
+    }
+    const existing = properties.find((p) => p.propertyId === propertyId);
+    if (!existing) {
+      return { ok: false, error: 'Lodge not found.' };
+    }
+    if (currentUser.role === 'agent' && existing.agentUid !== currentUser.uid) {
+      return { ok: false, error: 'You cannot edit another agent’s lodge listing or media.' };
+    }
+
+    const safetyCheck = detectSuspiciousListingDescription(input.description);
+    if (safetyCheck.flagged && !input.saveAsDraft) {
+      return {
+        ok: false,
+        error: `Blocked by Student Rent Protection: ${safetyCheck.reason}. Do not include payment links or bank account numbers.`,
+      };
+    }
+    const mediaCheck = validateLodgeMediaRequirements(input.mediaNames);
+    if (!input.saveAsDraft && !mediaCheck.valid) {
+      return { ok: false, error: mediaCheck.error };
+    }
+    if (
+      !input.landlordName.trim() ||
+      !input.landlordPhone.trim() ||
+      !input.caretakerName.trim() ||
+      !input.caretakerPhone.trim()
+    ) {
+      return { ok: false, error: 'Landlord & Caretaker contact details are mandatory.' };
+    }
+
+    const now = new Date().toISOString();
+    const yearlyRentKobo = nairaToKobo(input.yearlyRentNaira);
+    const breakdown = calculateDirectBookingBreakdown(yearlyRentKobo, settings);
+    const imageItems = input.mediaNames.filter((m) => m.type === 'image');
+    const videoItem =
+      input.mediaNames.find((m) => m.type === 'video' && m.category !== 'road') ||
+      input.mediaNames.find((m) => m.type === 'video');
+
+    const mediaMapped: PropertyMediaItem[] = input.mediaNames.map((m, idx) => {
+      const cat = m.category || 'room';
+      const resolvedKind = resolveUploadKindFromMedia(m.type, cat);
+      const fallbackBucket: StorageBucketName =
+        resolvedKind === 'lodge_photo'
+          ? STORAGE_BUCKETS.LODGE_IMAGES
+          : resolvedKind === 'room_photo'
+          ? STORAGE_BUCKETS.ROOM_IMAGES
+          : resolvedKind === 'walkthrough_video'
+          ? STORAGE_BUCKETS.LODGE_VIDEOS
+          : STORAGE_BUCKETS.ROAD_MEDIA;
+      return {
+        id: m.id || `med_${Date.now()}_${idx}`,
+        type: m.type,
+        category: cat,
+        url: m.previewUrl || existing.coverImageUrl,
+        storageBucket: m.storageBucket || fallbackBucket,
+        storagePath: m.storagePath,
+        mimeType: m.mimeType,
+        roomId: m.roomId,
+        roomNumber: m.roomNumber,
+        uploadedBy: currentUser.uid,
+        isPrivate: false,
+        displayOrder: idx,
+        caption: m.roomNumber ? `${m.roomNumber} · ${m.name}` : m.name,
+        fileName: m.name,
+        sizeBytes: m.sizeBytes,
+      };
+    });
+
+    // Clean up removed storage objects on live Supabase when edited
+    const nextPathSet = new Set(mediaMapped.map((m) => m.storagePath).filter(Boolean));
+    for (const prevItem of existing.media) {
+      if (prevItem.storagePath && prevItem.storageBucket && !nextPathSet.has(prevItem.storagePath)) {
+        void deleteStorageObject(prevItem.storageBucket, prevItem.storagePath);
+      }
+    }
+
+    const docsMapped: PropertyDocumentItem[] = (input.propertyDocuments || []).map((d, idx) => ({
+      id: d.id || `pdoc_${Date.now()}_${idx}`,
+      propertyId,
+      agentUid: currentUser.uid,
+      documentType: d.documentType,
+      storageBucket: 'property-documents',
+      storagePath: d.storagePath,
+      fileName: d.fileName,
+      mimeType: d.mimeType,
+      fileSizeBytes: d.fileSizeBytes,
+      isPrivate: true,
+      verificationStatus: 'pending',
+      createdAt: now,
+    }));
+
+    const nextDocPaths = new Set(docsMapped.map((d) => d.storagePath));
+    for (const prevDoc of existing.propertyDocuments || []) {
+      if (prevDoc.storagePath && !nextDocPaths.has(prevDoc.storagePath)) {
+        void deleteStorageObject('property-documents', prevDoc.storagePath);
+      }
+    }
+
+    const updatedRooms = existing.rooms.map((rm) => ({
+      ...rm,
+      media: mediaMapped.filter((m) => m.roomId === rm.roomId || m.roomNumber === rm.roomNumber),
+      updatedAt: now,
+    }));
+
+    const updatedProperty: PropertyListing = {
+      ...existing,
+      landlordId: input.landlordId ?? existing.landlordId,
+      title: input.title.trim(),
+      category: input.category,
+      locationArea: input.locationArea,
+      preciseAddress: input.preciseAddress.trim(),
+      coordinates: input.coordinates || existing.coordinates,
+      entranceVerified: Boolean(input.coordinates || existing.entranceVerified),
+      yearlyRentKobo,
+      agentCommissionKobo: breakdown.agentCommissionKobo,
+      rooms: updatedRooms,
+      availableRooms:
+        updatedRooms.length > 0
+          ? updatedRooms.filter((r) => r.status === 'Available').length
+          : Math.max(0, input.availableRooms),
+      coverImageUrl:
+        imageItems.find((m) => m.category !== 'road')?.previewUrl ||
+        imageItems[0]?.previewUrl ||
+        existing.coverImageUrl,
+      media: mediaMapped,
+      roadMedia: mediaMapped.filter((m) => m.category === 'road'),
+      propertyDocuments: docsMapped,
+      videoTourUrl: videoItem?.previewUrl,
+      description: input.description.trim(),
+      amenities: input.amenities,
+      electricityInfo: input.electricityInfo?.trim() || existing.electricityInfo,
+      waterInfo: input.waterInfo?.trim() || existing.waterInfo,
+      securityInfo: input.securityInfo?.trim() || existing.securityInfo,
+      landlordName: input.landlordName.trim(),
+      landlordPhone: input.landlordPhone.trim(),
+      caretakerName: input.caretakerName.trim(),
+      caretakerPhone: input.caretakerPhone.trim(),
+      landlordAuthorizationDoc:
+        docsMapped[0]?.fileName || input.landlordAuthorizationDoc.trim() || existing.landlordAuthorizationDoc,
+      lastConfirmedAt: now,
+    };
+
+    const syncRes = await persistPropertyMediaAndDocsToSupabase(updatedProperty);
+    if (!syncRes.ok) {
+      return { ok: false, error: syncRes.error };
+    }
+
+    setProperties((prev) =>
+      prev.map((p) => (p.propertyId === propertyId ? updatedProperty : p))
+    );
+    appendAudit(
+      'PROPERTY_UPDATED',
+      'property',
+      propertyId,
+      `${currentUser.fullName} updated ${updatedProperty.title} media, rooms, and details.`
+    );
+    showToast('success', `${updatedProperty.title} updated successfully.`);
     return { ok: true };
   };
 
@@ -2622,12 +4849,38 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
 
   const deleteLodgeAsSuperAdmin = (propertyId: string) => reviewLodgeAsSug(propertyId, 'Removed');
 
-  const reviewAgentAsSuperAdmin = (agentId: string, status: AgentStatus): { ok: boolean; error?: string } => {
+  const reviewAgentAsSuperAdmin = async (
+    agentId: string,
+    status: AgentStatus,
+    reason?: string
+  ): Promise<{ ok: boolean; error?: string }> => {
     if (!currentUser || !isSuperAdminRole(currentUser.role)) {
-      return { ok: false, error: 'Only Super Admin can approve, suspend, or ban agents.' };
+      return { ok: false, error: 'Only Technician / Super Admin can approve, suspend, or ban agents.' };
+    }
+    if (!currentUser.isDemo) {
+      const decisionMap: Record<AgentStatus, 'approved' | 'rejected' | 'suspended' | 'banned'> = {
+        Approved: 'approved',
+        'Pending Approval': 'rejected',
+        Rejected: 'rejected',
+        Suspended: 'suspended',
+        Banned: 'banned',
+      };
+      const fnRes = await invokeSupabaseEdgeFunction<{ agent?: Record<string, unknown> }>(
+        'manage-agent-approval',
+        {
+          agent_id: agentId,
+          decision: decisionMap[status],
+          reason: reason?.trim() || undefined,
+        }
+      );
+      if (!fnRes.ok) {
+        showToast('error', fnRes.error || 'Could not update agent status.');
+        return { ok: false, error: fnRes.error || 'Could not update agent status.' };
+      }
+      void fetchAgentInvitationsAsAdmin();
     }
     setAgents((prev) => prev.map((a) => (a.agentId === agentId ? { ...a, status } : a)));
-    appendAudit('AGENT_STATUS_UPDATED', 'agent', agentId, `Super Admin changed agent ${agentId} to ${status}.`);
+    appendAudit('AGENT_STATUS_UPDATED', 'agent', agentId, `Technician / Super Admin changed agent ${agentId} to ${status}.`);
     showToast('success', `Agent status updated to ${status}.`);
     return { ok: true };
   };
@@ -2791,19 +5044,669 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     showToast('info', `Role audit verified for ${uid}.`);
   };
 
+  // --- AI CUSTOMER CARE & HUMAN SUPPORT SYSTEM ---
+  const buildSupportHeaders = async (
+    actorOverride?: UserProfile | null,
+    guestOverride?: { guestName?: string; guestEmail?: string }
+  ): Promise<Record<string, string>> => {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    const actor = actorOverride ?? currentUserRef.current;
+    if (actor?.isDemo) {
+      headers['x-absu-demo-uid'] = actor.uid;
+      headers['x-absu-demo-role'] = actor.role;
+      headers['x-absu-demo-name'] = actor.fullName;
+      headers['x-absu-demo-email'] = actor.email;
+      return headers;
+    }
+    if (actor && !actor.isDemo && supabaseConfigured) {
+      const supabase = getSupabaseClient();
+      if (supabase) {
+        const {
+          data: { session },
+        } = await supabase.auth.getSession();
+        if (session?.access_token) {
+          headers.Authorization = `Bearer ${session.access_token}`;
+        }
+      }
+      return headers;
+    }
+    if (guestOverride?.guestName) {
+      headers['x-absu-guest-name'] = guestOverride.guestName;
+    }
+    if (guestOverride?.guestEmail) {
+      headers['x-absu-guest-email'] = guestOverride.guestEmail;
+    }
+    return headers;
+  };
+
+  const mergeTicketAndMessages = (
+    rawTicket: Record<string, any> | SupportTicket,
+    rawMessages: (Record<string, any> | SupportMessage)[] = [],
+    viewerOverride?: UserProfile | null
+  ): { ticket: SupportTicket; messages: SupportMessage[] } => {
+    const ticket = mapSupportTicketRow(rawTicket as Record<string, any>);
+    const viewer = viewerOverride ?? currentUserRef.current;
+    const mappedMsgs = rawMessages.map((m) => mapSupportMessageRow(m as Record<string, any>));
+    const safeMsgs = viewer
+      ? filterVisibleTicketMessages(mappedMsgs, ticket, viewer.role, viewer.uid)
+      : mappedMsgs.filter((m) => !m.isInternal);
+
+    setSupportTickets((prev) => [ticket, ...prev.filter((t) => t.ticketId !== ticket.ticketId)]);
+    if (safeMsgs.length > 0) {
+      setSupportMessagesByTicket((prev) => {
+        const existing = prev[ticket.ticketId] || [];
+        const byId = new Map<string, SupportMessage>();
+        for (const item of existing) byId.set(item.messageId, item);
+        for (const item of safeMsgs) byId.set(item.messageId, item);
+        const merged = Array.from(byId.values()).sort((a, b) =>
+          a.createdAt.localeCompare(b.createdAt)
+        );
+        return {
+          ...prev,
+          [ticket.ticketId]: viewer
+            ? filterVisibleTicketMessages(merged, ticket, viewer.role, viewer.uid)
+            : merged.filter((m) => !m.isInternal),
+        };
+      });
+    }
+    return { ticket, messages: safeMsgs };
+  };
+
+  const notifyLocalSupportCreated = (ticket: SupportTicket) => {
+    if (ticket.userId) {
+      pushNotification(
+        ticket.userId,
+        ticket.userRole === 'guest' ? 'student' : (ticket.userRole as UserRole),
+        `Support Ticket Created — ${ticket.ticketNumber}`,
+        `Your request "${ticket.subject}" has been logged with Customer Care.`,
+        { category: 'support', relatedTicketId: ticket.ticketId }
+      );
+    }
+    pushNotification(
+      'demo_tech_manager',
+      'super_admin',
+      `New Support Ticket ${ticket.ticketNumber}`,
+      `${ticket.userName} (${ticket.userRole}) submitted: ${ticket.subject}`,
+      { category: 'support', relatedTicketId: ticket.ticketId }
+    );
+    if (ticket.assignedQueue === 'sug_support') {
+      pushNotification(
+        'demo_sug_president',
+        'sug_admin',
+        `New SUG Support Ticket ${ticket.ticketNumber}`,
+        `${ticket.userName} submitted: ${ticket.subject}`,
+        { category: 'support', relatedTicketId: ticket.ticketId }
+      );
+    }
+  };
+
+  const refreshSupportTickets = async (): Promise<void> => {
+    const actor = currentUserRef.current;
+    if (!actor) {
+      setSupportTickets([]);
+      setSupportMessagesByTicket({});
+      return;
+    }
+
+    setIsLoadingSupportTickets(true);
+    try {
+      if (!actor.isDemo && supabaseConfigured) {
+        const edgeRes = await invokeSupabaseEdgeFunction<{
+          tickets?: Record<string, any>[];
+          messages?: Record<string, any>[];
+        }>('support-tickets', { action: 'list' });
+        if (edgeRes.ok && edgeRes.data) {
+          const tickets = (edgeRes.data.tickets || []).map(mapSupportTicketRow);
+          const grouped: Record<string, SupportMessage[]> = {};
+          const byId = new Map(tickets.map((t) => [t.ticketId, t]));
+          for (const rawMsg of edgeRes.data.messages || []) {
+            const msg = mapSupportMessageRow(rawMsg);
+            const parent = byId.get(msg.ticketId);
+            if (!parent) continue;
+            if (msg.isInternal && !canViewerManageTicket(parent, actor.role)) continue;
+            grouped[msg.ticketId] = grouped[msg.ticketId] || [];
+            grouped[msg.ticketId].push(msg);
+          }
+          setSupportTickets(tickets);
+          setSupportMessagesByTicket(grouped);
+          setIsLoadingSupportTickets(false);
+          return;
+        }
+        if (edgeRes.status && edgeRes.status !== 404) {
+          setIsLoadingSupportTickets(false);
+          return;
+        }
+      }
+
+      const headers = await buildSupportHeaders(actor);
+      const res = await fetch('/api/support/tickets', { method: 'GET', headers });
+      if (!res.ok) {
+        setIsLoadingSupportTickets(false);
+        return;
+      }
+      const data = (await res.json()) as {
+        tickets?: Record<string, any>[];
+        messagesByTicket?: Record<string, Record<string, any>[]>;
+      };
+      const tickets = (data.tickets || []).map(mapSupportTicketRow);
+      const nextMsgs: Record<string, SupportMessage[]> = {};
+      for (const t of tickets) {
+        const rawList = data.messagesByTicket?.[t.ticketId] || [];
+        const mapped = rawList.map(mapSupportMessageRow);
+        nextMsgs[t.ticketId] = filterVisibleTicketMessages(mapped, t, actor.role, actor.uid);
+      }
+      setSupportTickets(tickets);
+      setSupportMessagesByTicket(nextMsgs);
+    } catch {
+      // Preserve UI state when offline
+    } finally {
+      setIsLoadingSupportTickets(false);
+    }
+  };
+
+  useEffect(() => {
+    void fetch('/api/support/status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data && typeof data.aiConfigured === 'boolean') {
+          setSupportAiConfigured(data.aiConfigured);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (currentUser) {
+      void refreshSupportTickets();
+    } else {
+      setSupportTickets([]);
+      setSupportMessagesByTicket({});
+    }
+  }, [currentUser?.uid, currentUser?.role]);
+
+  const sendSupportChatMessage = async (input: {
+    message: string;
+    history: { role: 'user' | 'assistant'; content: string }[];
+    sessionKey: string;
+    guestName?: string;
+    guestEmail?: string;
+  }) => {
+    const actor = currentUserRef.current;
+    const unreadNotifCount = actor
+      ? notifications.filter(
+          (n) => !n.read && (n.recipientUid === actor.uid || n.recipientRole === actor.role)
+        ).length
+      : 0;
+    const scoped = sanitizeUserContextForAi({
+      currentUser: actor,
+      bookings,
+      disputes,
+      transactions,
+      properties,
+      unreadNotificationsCount: unreadNotifCount,
+    });
+
+    if (actor && !actor.isDemo && supabaseConfigured) {
+      const edgeRes = await invokeSupabaseEdgeFunction<{
+        reply?: string;
+        escalated?: boolean;
+        ticket?: Record<string, any>;
+        ticketNumber?: string;
+        error?: string;
+        aiConfigured?: boolean;
+      }>('support-chat', {
+        message: input.message,
+        history: input.history,
+        sessionKey: input.sessionKey,
+        scopedContext: scoped.summaryText,
+        guestName: input.guestName,
+        guestEmail: input.guestEmail,
+      });
+
+      if (edgeRes.ok && edgeRes.data?.reply) {
+        let mappedTicket: SupportTicket | undefined;
+        if (edgeRes.data.ticket) {
+          const merged = mergeTicketAndMessages(edgeRes.data.ticket, [], actor);
+          mappedTicket = merged.ticket;
+          void refreshSupportTickets();
+          appendAudit(
+            'SUPPORT_TICKET_ESCALATED',
+            'support_ticket',
+            mappedTicket.ticketNumber,
+            `AI escalated support ticket ${mappedTicket.ticketNumber}: ${mappedTicket.subject}`
+          );
+        }
+        return {
+          ok: true,
+          reply: edgeRes.data.reply,
+          escalated: Boolean(edgeRes.data.escalated),
+          ticket: mappedTicket,
+          ticketNumber: edgeRes.data.ticketNumber || mappedTicket?.ticketNumber,
+          aiConfigured: true,
+        };
+      }
+
+      if (edgeRes.status === 503) {
+        setSupportAiConfigured(false);
+        return {
+          ok: false,
+          aiConfigured: false,
+          error:
+            edgeRes.error ||
+            'AI Customer Care requires GEMINI_API_KEY configured on the server. Please use Speak to Support to send your request to our human team.',
+        };
+      }
+
+      if (edgeRes.status && edgeRes.status !== 404) {
+        return {
+          ok: false,
+          error: edgeRes.error || 'Unable to reach AI Customer Care.',
+        };
+      }
+    }
+
+    try {
+      const headers = await buildSupportHeaders(actor, {
+        guestName: input.guestName,
+        guestEmail: input.guestEmail,
+      });
+      const res = await fetch('/api/support/chat', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          message: input.message,
+          history: input.history,
+          sessionKey: input.sessionKey,
+          scopedContext: scoped.summaryText,
+          guestName: input.guestName,
+          guestEmail: input.guestEmail,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (res.status === 503) {
+          setSupportAiConfigured(false);
+        }
+        return {
+          ok: false,
+          aiConfigured: data?.aiConfigured,
+          error:
+            data?.error ||
+            'ABSU LodgeSafe AI Assistant is currently unavailable. Please use Speak to Support.',
+        };
+      }
+
+      setSupportAiConfigured(true);
+      let mappedTicket: SupportTicket | undefined;
+      if (data.ticket) {
+        const merged = mergeTicketAndMessages(data.ticket, data.messages || [], actor);
+        mappedTicket = merged.ticket;
+        notifyLocalSupportCreated(mappedTicket);
+        appendAudit(
+          'SUPPORT_TICKET_ESCALATED',
+          'support_ticket',
+          mappedTicket.ticketNumber,
+          `AI escalated ticket ${mappedTicket.ticketNumber} (${mappedTicket.assignedQueue}).`
+        );
+      }
+
+      return {
+        ok: true,
+        reply: String(data.reply || ''),
+        escalated: Boolean(data.escalated),
+        ticket: mappedTicket,
+        ticketNumber: data.ticketNumber || mappedTicket?.ticketNumber,
+        aiConfigured: true,
+      };
+    } catch {
+      return {
+        ok: false,
+        error:
+          'Unable to reach the Customer Care server right now. Please try again or use Speak to Support.',
+      };
+    }
+  };
+
+  const createHumanSupportTicket = async (input: {
+    subject: string;
+    question: string;
+    category: SupportCategory;
+    aiConversationSummary?: string;
+    relatedBookingRef?: string;
+    relatedPropertyId?: string;
+    guestName?: string;
+    guestEmail?: string;
+  }) => {
+    const actor = currentUserRef.current;
+
+    if (actor && !actor.isDemo && supabaseConfigured) {
+      const edgeRes = await invokeSupabaseEdgeFunction<{
+        ok?: boolean;
+        ticket?: Record<string, any>;
+        confirmationMessage?: string;
+        error?: string;
+      }>('support-tickets', {
+        action: 'create',
+        subject: input.subject,
+        question: input.question,
+        category: input.category,
+        aiConversationSummary: input.aiConversationSummary,
+        relatedBookingRef: input.relatedBookingRef,
+        relatedPropertyId: input.relatedPropertyId,
+      });
+
+      if (edgeRes.ok && edgeRes.data?.ticket) {
+        const merged = mergeTicketAndMessages(edgeRes.data.ticket, [], actor);
+        const confirmationMessage =
+          edgeRes.data.confirmationMessage ||
+          formatTicketEscalationMessage(merged.ticket.ticketNumber);
+        appendAudit(
+          'SUPPORT_TICKET_CREATED',
+          'support_ticket',
+          merged.ticket.ticketNumber,
+          `Created support ticket ${merged.ticket.ticketNumber}: ${merged.ticket.subject}`
+        );
+        void refreshSupportTickets();
+        showToast('success', `Support ticket ${merged.ticket.ticketNumber} created.`);
+        return { ok: true, ticket: merged.ticket, confirmationMessage };
+      }
+
+      if (edgeRes.status && edgeRes.status !== 404) {
+        return {
+          ok: false,
+          error: edgeRes.error || 'Could not submit your support request.',
+        };
+      }
+    }
+
+    try {
+      const headers = await buildSupportHeaders(actor, {
+        guestName: input.guestName,
+        guestEmail: input.guestEmail,
+      });
+      const res = await fetch('/api/support/tickets', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(input),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ticket) {
+        return {
+          ok: false,
+          error: data?.error || 'Could not create your support ticket. Please try again.',
+        };
+      }
+      const merged = mergeTicketAndMessages(data.ticket, data.messages || [], actor);
+      notifyLocalSupportCreated(merged.ticket);
+      appendAudit(
+        'SUPPORT_TICKET_CREATED',
+        'support_ticket',
+        merged.ticket.ticketNumber,
+        `Created support ticket ${merged.ticket.ticketNumber} (${merged.ticket.assignedQueue}).`
+      );
+      showToast('success', `Support ticket ${merged.ticket.ticketNumber} created.`);
+      return {
+        ok: true,
+        ticket: merged.ticket,
+        confirmationMessage:
+          data.confirmationMessage || formatTicketEscalationMessage(merged.ticket.ticketNumber),
+      };
+    } catch {
+      return {
+        ok: false,
+        error: 'Network error while submitting your support ticket. Your ticket was not saved.',
+      };
+    }
+  };
+
+  const replyToSupportTicket = async (input: {
+    ticketId: string;
+    message: string;
+    isInternal?: boolean;
+    nextStatus?: SupportStatus;
+  }): Promise<{ ok: boolean; error?: string }> => {
+    const actor = currentUserRef.current;
+    if (!actor) {
+      return { ok: false, error: 'Please sign in to reply to a support ticket.' };
+    }
+    const targetTicket = supportTickets.find((t) => t.ticketId === input.ticketId);
+    const isStaffAction =
+      Boolean(input.isInternal) ||
+      (targetTicket ? canViewerManageTicket(targetTicket, actor.role) : false);
+
+    if (!actor.isDemo && supabaseConfigured) {
+      const fnName = isStaffAction ? 'support-ticket-manage' : 'support-tickets';
+      const payload = isStaffAction
+        ? {
+            action: input.isInternal ? 'internal_note' : 'reply',
+            ticketId: input.ticketId,
+            message: input.message,
+            isInternal: Boolean(input.isInternal),
+            nextStatus: input.nextStatus,
+          }
+        : {
+            action: 'reply',
+            ticketId: input.ticketId,
+            message: input.message,
+          };
+
+      const edgeRes = await invokeSupabaseEdgeFunction<{
+        ok?: boolean;
+        ticket?: Record<string, any>;
+        message?: Record<string, any>;
+        error?: string;
+      }>(fnName, payload);
+
+      if (edgeRes.ok) {
+        if (edgeRes.data?.ticket && edgeRes.data?.message) {
+          mergeTicketAndMessages(edgeRes.data.ticket, [edgeRes.data.message], actor);
+        } else {
+          void refreshSupportTickets();
+        }
+        appendAudit(
+          input.isInternal ? 'SUPPORT_INTERNAL_NOTE_ADDED' : 'SUPPORT_REPLY_POSTED',
+          'support_ticket',
+          targetTicket?.ticketNumber || input.ticketId,
+          `${actor.fullName} posted ${input.isInternal ? 'an internal note' : 'a reply'}.`
+        );
+        showToast('success', input.isInternal ? 'Internal staff note saved.' : 'Reply sent.');
+        return { ok: true };
+      }
+
+      if (edgeRes.status && edgeRes.status !== 404) {
+        return { ok: false, error: edgeRes.error || 'Could not send reply.' };
+      }
+    }
+
+    try {
+      const headers = await buildSupportHeaders(actor);
+      const res = await fetch(
+        `/api/support/tickets/${encodeURIComponent(input.ticketId)}/reply`,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            message: input.message,
+            isInternal: Boolean(input.isInternal),
+            nextStatus: input.nextStatus,
+          }),
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ticket || !data?.message) {
+        return { ok: false, error: data?.error || 'Could not send reply.' };
+      }
+      const merged = mergeTicketAndMessages(data.ticket, [data.message], actor);
+      if (isStaffAction && !input.isInternal && merged.ticket.userId) {
+        pushNotification(
+          merged.ticket.userId,
+          merged.ticket.userRole === 'guest'
+            ? 'student'
+            : (merged.ticket.userRole as UserRole),
+          `Support Reply — ${merged.ticket.ticketNumber}`,
+          `${actor.fullName} replied to "${merged.ticket.subject}".`,
+          { category: 'support', relatedTicketId: merged.ticket.ticketId }
+        );
+      }
+      appendAudit(
+        input.isInternal ? 'SUPPORT_INTERNAL_NOTE_ADDED' : 'SUPPORT_REPLY_POSTED',
+        'support_ticket',
+        merged.ticket.ticketNumber,
+        `${actor.fullName} posted ${input.isInternal ? 'an internal note' : 'a reply'}.`
+      );
+      showToast('success', input.isInternal ? 'Internal staff note saved.' : 'Reply sent.');
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Network error sending support reply.' };
+    }
+  };
+
+  const manageSupportTicketAsStaff = async (input: {
+    ticketId: string;
+    status?: SupportStatus;
+    priority?: SupportPriority;
+    assignedQueue?: SupportQueue;
+    assignToSelf?: boolean;
+    unassign?: boolean;
+    markStaffRead?: boolean;
+  }): Promise<{ ok: boolean; error?: string }> => {
+    const actor = currentUserRef.current;
+    if (!actor) return { ok: false, error: 'Authentication required.' };
+
+    if (!actor.isDemo && supabaseConfigured) {
+      const edgeRes = await invokeSupabaseEdgeFunction<{
+        ok?: boolean;
+        ticket?: Record<string, any>;
+        error?: string;
+      }>('support-ticket-manage', {
+        action: input.markStaffRead ? 'mark_staff_read' : 'update_meta',
+        ticketId: input.ticketId,
+        status: input.status,
+        priority: input.priority,
+        assignedQueue: input.assignedQueue,
+        assignToSelf: input.assignToSelf,
+        unassign: input.unassign,
+      });
+
+      if (edgeRes.ok) {
+        if (edgeRes.data?.ticket) {
+          mergeTicketAndMessages(edgeRes.data.ticket, [], actor);
+        } else if (input.markStaffRead) {
+          setSupportTickets((prev) =>
+            prev.map((t) => (t.ticketId === input.ticketId ? { ...t, unreadByStaff: false } : t))
+          );
+        }
+        if (!input.markStaffRead) {
+          appendAudit(
+            'SUPPORT_TICKET_UPDATED',
+            'support_ticket',
+            input.ticketId,
+            `Updated ticket workflow (${input.status || input.priority || input.assignedQueue || 'assignment'}).`
+          );
+          showToast('success', 'Support ticket updated.');
+        }
+        return { ok: true };
+      }
+
+      if (edgeRes.status && edgeRes.status !== 404) {
+        return { ok: false, error: edgeRes.error || 'Could not update support ticket.' };
+      }
+    }
+
+    try {
+      const headers = await buildSupportHeaders(actor);
+      const res = await fetch(`/api/support/tickets/${encodeURIComponent(input.ticketId)}`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify(input),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ticket) {
+        return { ok: false, error: data?.error || 'Could not update ticket.' };
+      }
+      const merged = mergeTicketAndMessages(data.ticket, [], actor);
+      if (input.status && merged.ticket.userId) {
+        pushNotification(
+          merged.ticket.userId,
+          merged.ticket.userRole === 'guest'
+            ? 'student'
+            : (merged.ticket.userRole as UserRole),
+          `Ticket ${merged.ticket.ticketNumber} — ${input.status}`,
+          `Your support request "${merged.ticket.subject}" is now ${input.status}.`,
+          { category: 'support', relatedTicketId: merged.ticket.ticketId }
+        );
+      }
+      if (!input.markStaffRead) {
+        appendAudit(
+          'SUPPORT_TICKET_UPDATED',
+          'support_ticket',
+          merged.ticket.ticketNumber,
+          `Updated ticket ${merged.ticket.ticketNumber} (${input.status || input.priority || input.assignedQueue || 'assignment'}).`
+        );
+        showToast('success', `Ticket ${merged.ticket.ticketNumber} updated.`);
+      }
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Network error updating support ticket.' };
+    }
+  };
+
+  const markSupportTicketRead = async (ticketId: string): Promise<void> => {
+    const actor = currentUserRef.current;
+    setSupportTickets((prev) =>
+      prev.map((t) => (t.ticketId === ticketId ? { ...t, unreadByUser: false } : t))
+    );
+    if (!actor) return;
+
+    if (!actor.isDemo && supabaseConfigured) {
+      const edgeRes = await invokeSupabaseEdgeFunction('support-tickets', {
+        action: 'mark_read',
+        ticketId,
+      });
+      if (edgeRes.ok || (edgeRes.status && edgeRes.status !== 404)) return;
+    }
+
+    try {
+      const headers = await buildSupportHeaders(actor);
+      await fetch(`/api/support/tickets/${encodeURIComponent(ticketId)}`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ markUserRead: true }),
+      });
+    } catch {
+      // Non-fatal
+    }
+  };
+
   return (
     <MarketplaceContext.Provider
       value={{
         activePage,
         setActivePage,
+        studentSection,
+        setStudentSection,
+        agentSection,
+        setAgentSection,
+        agentSectionResetTick,
+        sugSection,
+        setSugSection,
+        techSection,
+        setTechSection,
+        navigateToDashboardSection,
+        homeScrollRequest,
+        clearHomeScrollRequest,
+        navigateToHomeSection,
         selectedPropertyId,
         openPropertyDetails,
         currentUser,
         authReady,
+        authError,
+        clearAuthError,
         isLoadingData,
         dataError,
         retryDataSync,
-        firebaseConnected: false,
         supabaseConfigured,
         supabaseConnected,
         realtimeConnected,
@@ -2814,12 +5717,34 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         checkoutRoom,
         setCheckoutRoom,
         activeReservation,
+        activeAuthFlow,
+        authLinkError,
+        clearAuthFlow,
+        pendingVerificationEmail,
+        setPendingVerificationEmail,
+        profileSyncWarning,
+        retryStudentProfileSync,
         signInWithGoogle,
         signInWithSupabaseEmail,
-        signInStudentWithPhonePassword,
+        requestPasswordReset,
+        completeAgentInviteOnboarding,
+        completeAdminInviteOnboarding,
+        completePasswordRecovery,
         switchDemoRole,
         registerStudentAccount,
-        registerAgentAccount,
+        resendStudentVerificationEmail,
+        agentInvitations,
+        isLoadingAgentInvitations,
+        fetchAgentInvitationsAsAdmin,
+        inviteAgentAsAdmin,
+        manageAgentInvitationAsAdmin,
+        adminInvitations,
+        bootstrappedAdmins,
+        isLoadingAdminDirectory,
+        fetchAdminDirectoryAsTech,
+        inviteSugAdminAsTech,
+        inviteTechAdminAsTech,
+        manageAdminAccessAsTech,
         logoutUser,
         settings,
         updatePlatformSettings,
@@ -2833,6 +5758,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         reservations,
         properties,
         bookings,
+        transactions,
         disputes,
         settlements,
         refunds,
@@ -2864,6 +5790,8 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         reviewBankChangeRequestAsAdmin,
         retryNotificationLogAsAdmin,
         submitNewLodge,
+        updateLodge,
+        getPrivateDocumentSignedUrl,
         addOrUpdateRoomUnit,
         updateLodgeLocationPin,
         toggleLodgeAvailability,
@@ -2880,6 +5808,18 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         createBackupSnapshot,
         publishAnnouncement,
         updateUserRoleAsTech,
+        supportTickets,
+        supportMessagesByTicket,
+        isLoadingSupportTickets,
+        supportAiConfigured,
+        supportWidgetOpen,
+        setSupportWidgetOpen,
+        refreshSupportTickets,
+        sendSupportChatMessage,
+        createHumanSupportTicket,
+        replyToSupportTicket,
+        manageSupportTicketAsStaff,
+        markSupportTicketRead,
       }}
     >
       {children}

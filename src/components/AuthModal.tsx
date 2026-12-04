@@ -1,95 +1,214 @@
 import React, { useState } from 'react';
-import { LogOut, Phone, Shield, UserCheck, UserPlus, X } from 'lucide-react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Lock,
+  LogOut,
+  MailCheck,
+  RefreshCw,
+  Shield,
+  UserCheck,
+  UserPlus,
+  X,
+} from 'lucide-react';
 import { useMarketplace } from '../context/MarketplaceContext';
-import { LocationArea } from '../domain/types';
-
-const OPERATING_AREAS: LocationArea[] = ['Uturu', 'School Gate', 'ABSU Gate', 'Okigwe Road'];
+import {
+  validateEmailAddress,
+  validateNigerianWhatsApp,
+  validatePasswordStrength,
+  validatePasswordsMatch,
+} from '../domain/validation';
 
 export function AuthModal() {
   const {
     authModalOpen,
     setAuthModalOpen,
     currentUser,
+    authError,
+    clearAuthError,
     supabaseConfigured,
+    pendingVerificationEmail,
+    setPendingVerificationEmail,
     signInWithGoogle,
     signInWithSupabaseEmail,
-    signInStudentWithPhonePassword,
+    requestPasswordReset,
     switchDemoRole,
     registerStudentAccount,
-    registerAgentAccount,
+    resendStudentVerificationEmail,
     logoutUser,
   } = useMarketplace();
 
-  const [tab, setTab] = useState<'signin' | 'student-reg' | 'agent-reg'>('signin');
-  const [loginMode, setLoginMode] = useState<'phone' | 'email'>('phone');
-  const [stuLoginPhone, setStuLoginPhone] = useState('');
-  const [stuLoginPass, setStuLoginPass] = useState('');
-  const [sbEmail, setSbEmail] = useState('');
-  const [sbPassword, setSbPassword] = useState('');
-  const [sbError, setSbError] = useState<string | null>(null);
+  const [tab, setTab] = useState<'signin' | 'student-reg' | 'agent-signin'>('signin');
 
-  // Student Registration Form
-  const [stuName, setStuName] = useState('');
-  const [stuPhone, setStuPhone] = useState('');
-  const [stuWhatsapp, setStuWhatsapp] = useState('');
+  // General Sign In state
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [showLoginPw, setShowLoginPw] = useState(false);
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const [loginLoading, setLoginLoading] = useState(false);
+
+  // Forgot Password inline state (shared for Sign In & Agent Sign In)
+  const [forgotMode, setForgotMode] = useState(false);
+  const [resetEmail, setResetEmail] = useState('');
+  const [resetMessage, setResetMessage] = useState<string | null>(null);
+  const [resetError, setResetError] = useState<string | null>(null);
+  const [resetLoading, setResetLoading] = useState(false);
+
+  // Student Registration Form (Exact 5 required fields, WhatsApp as primary contact)
+  const [stuFullName, setStuFullName] = useState('');
   const [stuEmail, setStuEmail] = useState('');
-  const [stuMatric, setStuMatric] = useState('');
+  const [stuWhatsapp, setStuWhatsapp] = useState('');
+  const [stuPassword, setStuPassword] = useState('');
+  const [stuConfirmPassword, setStuConfirmPassword] = useState('');
+  const [showStuPw, setShowStuPw] = useState(false);
+  const [stuRegError, setStuRegError] = useState<string | null>(null);
+  const [stuRegLoading, setStuRegLoading] = useState(false);
+  const [resendLoading, setResendLoading] = useState(false);
+  const [resendInfo, setResendInfo] = useState<string | null>(null);
 
-  // Agent Registration Form
-  const [agtName, setAgtName] = useState('');
-  const [agtPhone, setAgtPhone] = useState('');
-  const [agtWhatsapp, setAgtWhatsapp] = useState('');
-  const [agtEmail, setAgtEmail] = useState('');
-  const [agtNin, setAgtNin] = useState('');
-  const [agtArea, setAgtArea] = useState<LocationArea>('School Gate');
-  const [agtDoc, setAgtDoc] = useState('NIN_Slip_Verification.pdf');
-  const [agtBank, setAgtBank] = useState('');
-  const [agtAcctNum, setAgtAcctNum] = useState('');
-  const [agtAcctName, setAgtAcctName] = useState('');
-  const [agtEmergency, setAgtEmergency] = useState('');
-  const [agtYears, setAgtYears] = useState('2');
+  // Agent Sign In Form (Invitation Only)
+  const [agentEmail, setAgentEmail] = useState('');
+  const [agentPassword, setAgentPassword] = useState('');
+  const [showAgentPw, setShowAgentPw] = useState(false);
+  const [agentForgotMode, setAgentForgotMode] = useState(false);
+  const [agentError, setAgentError] = useState<string | null>(null);
+  const [agentLoading, setAgentLoading] = useState(false);
+  const [agentResetMessage, setAgentResetMessage] = useState<string | null>(null);
 
   if (!authModalOpen) return null;
 
-  const handleStudentSubmit = (e: React.FormEvent) => {
+  const passwordStrength = validatePasswordStrength(stuPassword);
+
+  const handleGeneralSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!stuName || !stuPhone) return;
-    registerStudentAccount({
-      fullName: stuName,
-      phone: stuPhone,
-      whatsappNumber: stuWhatsapp || stuPhone,
-      email: stuEmail || undefined,
-      matricNumber: stuMatric || undefined,
-    });
+    setLoginError(null);
+    clearAuthError();
+    setLoginLoading(true);
+    const res = await signInWithSupabaseEmail(loginEmail, loginPassword, 'any');
+    setLoginLoading(false);
+    if (!res.ok) {
+      setLoginError(res.error || 'Sign-in failed.');
+    }
   };
 
-  const handleAgentSubmit = (e: React.FormEvent) => {
+  const handleStudentRegister = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!agtName || !agtEmail || !agtPhone || !agtNin || !agtBank || !agtAcctNum) return;
-    registerAgentAccount({
-      fullName: agtName,
-      phone: agtPhone,
-      whatsappNumber: agtWhatsapp || agtPhone,
-      email: agtEmail,
-      ninNumber: agtNin,
-      operatingArea: agtArea,
-      idDocumentName: agtDoc,
-      bankName: agtBank,
-      accountNumber: agtAcctNum,
-      accountName: agtAcctName || agtName,
-      emergencyContact: agtEmergency,
-      experienceYears: Number(agtYears) || 1,
+    setStuRegError(null);
+    setResendInfo(null);
+
+    if (stuFullName.trim().length < 2) {
+      setStuRegError('Full Name is required (minimum 2 characters).');
+      return;
+    }
+    const emailCheck = validateEmailAddress(stuEmail);
+    if (!emailCheck.valid) {
+      setStuRegError(emailCheck.error || 'Invalid email address.');
+      return;
+    }
+    const waCheck = validateNigerianWhatsApp(stuWhatsapp);
+    if (!waCheck.valid) {
+      setStuRegError(waCheck.error || 'Invalid Nigerian WhatsApp number.');
+      return;
+    }
+    const pwCheck = validatePasswordStrength(stuPassword);
+    if (!pwCheck.valid) {
+      setStuRegError(pwCheck.error || 'Password is too weak.');
+      return;
+    }
+    const matchCheck = validatePasswordsMatch(stuPassword, stuConfirmPassword);
+    if (!matchCheck.valid) {
+      setStuRegError(matchCheck.error || 'Passwords do not match.');
+      return;
+    }
+
+    setStuRegLoading(true);
+    const res = await registerStudentAccount({
+      fullName: stuFullName,
+      email: stuEmail,
+      whatsappNumber: stuWhatsapp,
+      password: stuPassword,
+      confirmPassword: stuConfirmPassword,
     });
+    setStuRegLoading(false);
+
+    if (!res.ok) {
+      setStuRegError(res.error || 'Unable to create student account.');
+      return;
+    }
+
+    if (!res.requiresEmailVerification) {
+      setStuFullName('');
+      setStuEmail('');
+      setStuWhatsapp('');
+      setStuPassword('');
+      setStuConfirmPassword('');
+    }
+  };
+
+  const handleResendVerification = async () => {
+    if (!pendingVerificationEmail) return;
+    setResendLoading(true);
+    setResendInfo(null);
+    const res = await resendStudentVerificationEmail(pendingVerificationEmail);
+    setResendLoading(false);
+    if (res.ok) {
+      setResendInfo(`A fresh verification link was sent to ${pendingVerificationEmail}.`);
+    } else {
+      setResendInfo(res.error || 'Could not resend verification email.');
+    }
+  };
+
+  const handleAgentSignIn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAgentError(null);
+    setAgentResetMessage(null);
+    setAgentLoading(true);
+    const res = await signInWithSupabaseEmail(agentEmail, agentPassword, 'agent');
+    setAgentLoading(false);
+    if (!res.ok) {
+      setAgentError(res.error || 'Agent sign-in failed.');
+    }
+  };
+
+  const handleForgotSubmit = async (target: 'general' | 'agent') => {
+    const targetEmail = target === 'agent' ? agentEmail : resetEmail || loginEmail;
+    if (target === 'agent') {
+      setAgentError(null);
+      setAgentResetMessage(null);
+      setAgentLoading(true);
+      const res = await requestPasswordReset(targetEmail);
+      setAgentLoading(false);
+      if (!res.ok) {
+        setAgentError(res.error || 'Could not send reset email.');
+      } else {
+        setAgentResetMessage(`Password reset link sent to ${targetEmail.trim().toLowerCase()}.`);
+      }
+      return;
+    }
+
+    setResetError(null);
+    setResetMessage(null);
+    setResetLoading(true);
+    const res = await requestPasswordReset(targetEmail);
+    setResetLoading(false);
+    if (!res.ok) {
+      setResetError(res.error || 'Could not send reset email.');
+    } else {
+      setResetMessage(`Password reset link sent to ${targetEmail.trim().toLowerCase()}.`);
+    }
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4 overflow-y-auto text-[#111827]">
-      <div className="bg-white rounded-2xl max-w-xl w-full border border-slate-200 overflow-hidden my-8 shadow-xl">
+    <div className="fixed inset-0 z-50 bg-black/60 flex items-start sm:items-center justify-center p-4 overflow-y-auto text-[#111827]">
+      <div className="bg-white rounded-2xl max-w-xl w-full border border-slate-200 overflow-hidden my-auto shadow-xl">
         <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
           <div>
-            <p className="text-xs font-semibold text-[#16A34A]">ABSU Lodge Access</p>
+            <p className="text-xs font-semibold text-[#16A34A]">ABSU LodgeSafe Access</p>
             <h2 className="text-lg font-display font-bold text-[#111827]">
-              Sign In or Register Account
+              Sign In or Student Registration
             </h2>
           </div>
           <button
@@ -108,9 +227,12 @@ export function AuthModal() {
               <div>
                 <p className="text-xs font-semibold text-[#15803D]">
                   Signed in as {currentUser.role.replace('_', ' ')}
+                  {currentUser.isDemo ? ' (Sandbox Demo)' : ''}
                 </p>
                 <p className="text-sm font-bold text-[#111827]">{currentUser.fullName}</p>
-                <p className="text-xs text-slate-600">{currentUser.phone || currentUser.email}</p>
+                <p className="text-xs text-slate-600">
+                  {currentUser.email || currentUser.whatsappNumber || currentUser.phone}
+                </p>
               </div>
               <button
                 type="button"
@@ -123,11 +245,14 @@ export function AuthModal() {
             </div>
           )}
 
-          {/* Segmented Mode Tabs */}
+          {/* Segmented Mode Tabs: Sign In / Student Register / Agent Sign In (Invitation Only) */}
           <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-xl text-xs font-semibold">
             <button
               type="button"
-              onClick={() => setTab('signin')}
+              onClick={() => {
+                setTab('signin');
+                setLoginError(null);
+              }}
               className={`py-2.5 px-2 rounded-lg transition-colors ${
                 tab === 'signin' ? 'bg-white text-[#111827] shadow-sm' : 'text-slate-600'
               }`}
@@ -136,7 +261,10 @@ export function AuthModal() {
             </button>
             <button
               type="button"
-              onClick={() => setTab('student-reg')}
+              onClick={() => {
+                setTab('student-reg');
+                setStuRegError(null);
+              }}
               className={`py-2.5 px-2 rounded-lg transition-colors ${
                 tab === 'student-reg' ? 'bg-white text-[#111827] shadow-sm' : 'text-slate-600'
               }`}
@@ -145,83 +273,108 @@ export function AuthModal() {
             </button>
             <button
               type="button"
-              onClick={() => setTab('agent-reg')}
+              onClick={() => {
+                setTab('agent-signin');
+                setAgentError(null);
+              }}
               className={`py-2.5 px-2 rounded-lg transition-colors ${
-                tab === 'agent-reg' ? 'bg-white text-[#111827] shadow-sm' : 'text-slate-600'
+                tab === 'agent-signin' ? 'bg-white text-[#111827] shadow-sm' : 'text-slate-600'
               }`}
             >
-              Agent Apply
+              Agent Sign In
             </button>
           </div>
 
+          {/* TAB 1: SIGN IN & PRESERVED SANDBOX ROLE SWITCHER */}
           {tab === 'signin' && (
             <div className="space-y-5">
-              <div className="flex gap-2 text-xs">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setLoginMode('phone');
-                    setSbError(null);
-                  }}
-                  className={`px-3 py-1.5 rounded-lg font-semibold ${
-                    loginMode === 'phone'
-                      ? 'bg-[#16A34A] text-white'
-                      : 'bg-slate-100 text-slate-700'
-                  }`}
-                >
-                  Student Phone + Password
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setLoginMode('email');
-                    setSbError(null);
-                  }}
-                  className={`px-3 py-1.5 rounded-lg font-semibold ${
-                    loginMode === 'email'
-                      ? 'bg-[#16A34A] text-white'
-                      : 'bg-slate-100 text-slate-700'
-                  }`}
-                >
-                  Admin / Agent Email Login
-                </button>
+              <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 text-xs text-slate-600 leading-relaxed">
+                Sign in with your Supabase email and password for{' '}
+                <strong className="text-[#111827]">
+                  Students, Agents, SUG President, SUG Admins, or Technicians / Super Admins
+                </strong>
+                . Your dashboard is assigned securely from server-controlled role records.
               </div>
 
-              {loginMode === 'phone' ? (
-                <form
-                  onSubmit={async (e) => {
-                    e.preventDefault();
-                    setSbError(null);
-                    const res = await signInStudentWithPhonePassword(stuLoginPhone, stuLoginPass);
-                    if (!res.ok) setSbError(res.error || 'Sign-in failed.');
-                  }}
-                  className="space-y-3"
-                >
-                  <div className="grid sm:grid-cols-2 gap-2.5">
+              {!forgotMode ? (
+                <form onSubmit={handleGeneralSignIn} className="space-y-3">
+                  <div>
+                    <label
+                      htmlFor="signin-email"
+                      className="block text-xs font-medium text-slate-700 mb-1"
+                    >
+                      Email Address
+                    </label>
                     <input
+                      id="signin-email"
+                      type="email"
                       required
-                      value={stuLoginPhone}
-                      onChange={(e) => setStuLoginPhone(e.target.value)}
-                      placeholder="Phone (+234 80...)"
-                      className="px-3 py-2.5 text-sm font-mono border border-slate-200 rounded-xl"
-                    />
-                    <input
-                      type="password"
-                      required
-                      value={stuLoginPass}
-                      onChange={(e) => setStuLoginPass(e.target.value)}
-                      placeholder="Password"
-                      className="px-3 py-2.5 text-sm border border-slate-200 rounded-xl"
+                      value={loginEmail}
+                      onChange={(e) => setLoginEmail(e.target.value)}
+                      placeholder="you@absu.edu.ng"
+                      className="w-full px-3 py-2.5 text-sm border border-slate-200 rounded-xl"
                     />
                   </div>
-                  {sbError && <p className="text-xs text-rose-700">{sbError}</p>}
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label
+                        htmlFor="signin-password"
+                        className="block text-xs font-medium text-slate-700"
+                      >
+                        Password
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setForgotMode(true);
+                          setResetEmail(loginEmail);
+                          setResetError(null);
+                          setResetMessage(null);
+                        }}
+                        className="text-xs font-semibold text-[#16A34A] hover:underline"
+                      >
+                        Forgot Password?
+                      </button>
+                    </div>
+                    <div className="relative">
+                      <input
+                        id="signin-password"
+                        type={showLoginPw ? 'text' : 'password'}
+                        required
+                        value={loginPassword}
+                        onChange={(e) => setLoginPassword(e.target.value)}
+                        placeholder="Enter your password"
+                        className="w-full px-3 py-2.5 pr-10 text-sm border border-slate-200 rounded-xl"
+                      />
+                      <button
+                        type="button"
+                        aria-label={showLoginPw ? 'Hide password' : 'Show password'}
+                        onClick={() => setShowLoginPw((v) => !v)}
+                        className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                      >
+                        {showLoginPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  {(loginError || authError) && (
+                    <div className="bg-rose-50 border border-rose-200 rounded-xl p-3 text-xs text-rose-800 flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <span>{loginError || authError}</span>
+                    </div>
+                  )}
+
                   <div className="grid sm:grid-cols-2 gap-2.5">
                     <button
                       type="submit"
-                      className="min-h-[48px] inline-flex items-center justify-center gap-2 py-2.5 px-4 bg-[#16A34A] hover:bg-[#15803D] text-white text-sm font-bold rounded-xl"
+                      disabled={loginLoading}
+                      className="min-h-[48px] py-2.5 px-4 bg-[#16A34A] hover:bg-[#15803D] text-white text-sm font-bold rounded-xl disabled:opacity-60"
                     >
-                      <Phone className="w-4 h-4" />
-                      <span>Sign In with Phone</span>
+                      {loginLoading
+                        ? 'Signing In...'
+                        : supabaseConfigured
+                        ? 'Sign In with Supabase'
+                        : 'Sign In'}
                     </button>
                     <button
                       type="button"
@@ -233,59 +386,57 @@ export function AuthModal() {
                   </div>
                 </form>
               ) : (
-                <form
-                  onSubmit={async (e) => {
-                    e.preventDefault();
-                    setSbError(null);
-                    const res = await signInWithSupabaseEmail(sbEmail, sbPassword);
-                    if (!res.ok) setSbError(res.error || 'Sign-in failed.');
-                  }}
-                  className="space-y-3"
-                >
-                  <div className="grid sm:grid-cols-2 gap-2.5">
-                    <input
-                      type="email"
-                      required
-                      value={sbEmail}
-                      onChange={(e) => setSbEmail(e.target.value)}
-                      placeholder="Email address"
-                      className="px-3 py-2.5 text-sm border border-slate-200 rounded-xl"
-                    />
-                    <input
-                      type="password"
-                      required
-                      value={sbPassword}
-                      onChange={(e) => setSbPassword(e.target.value)}
-                      placeholder="Password"
-                      className="px-3 py-2.5 text-sm border border-slate-200 rounded-xl"
-                    />
-                  </div>
-                  {sbError && <p className="text-xs text-rose-700">{sbError}</p>}
-                  <div className="grid sm:grid-cols-2 gap-2.5">
-                    <button
-                      type="submit"
-                      className="min-h-[48px] py-2.5 px-4 bg-[#16A34A] hover:bg-[#15803D] text-white text-sm font-bold rounded-xl"
-                    >
-                      {supabaseConfigured ? 'Sign In with Supabase' : 'Sign In with Email'}
-                    </button>
+                <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-sm font-bold text-[#111827] flex items-center gap-1.5">
+                      <KeyRound className="w-4 h-4 text-[#16A34A]" />
+                      <span>Reset Account Password</span>
+                    </h3>
                     <button
                       type="button"
-                      onClick={signInWithGoogle}
-                      className="min-h-[48px] py-2.5 px-4 bg-[#111827] text-white text-sm font-bold rounded-xl hover:bg-slate-800"
+                      onClick={() => setForgotMode(false)}
+                      className="text-xs font-semibold text-slate-600 hover:text-[#111827]"
                     >
-                      Continue with Google
+                      Back to Sign In
                     </button>
                   </div>
-                </form>
+                  <p className="text-xs text-slate-600">
+                    Enter your registered email address and Supabase Auth will send a password reset link.
+                  </p>
+                  <input
+                    type="email"
+                    required
+                    value={resetEmail}
+                    onChange={(e) => setResetEmail(e.target.value)}
+                    placeholder="you@absu.edu.ng"
+                    className="w-full px-3 py-2.5 text-sm border border-slate-200 rounded-xl bg-white"
+                  />
+                  {resetError && <p className="text-xs text-rose-700">{resetError}</p>}
+                  {resetMessage && (
+                    <p className="text-xs text-[#15803D] font-medium flex items-center gap-1.5">
+                      <CheckCircle2 className="w-4 h-4 shrink-0" />
+                      <span>{resetMessage}</span>
+                    </p>
+                  )}
+                  <button
+                    type="button"
+                    disabled={resetLoading}
+                    onClick={() => handleForgotSubmit('general')}
+                    className="w-full min-h-[44px] py-2.5 px-4 bg-[#16A34A] hover:bg-[#15803D] text-white text-xs font-bold rounded-xl disabled:opacity-60"
+                  >
+                    {resetLoading ? 'Sending Reset Link...' : 'Send Password Reset Email'}
+                  </button>
+                </div>
               )}
 
+              {/* Preserved Sandbox Role Switcher (Strictly isolated from real Supabase Auth) */}
               <div className="border-t border-slate-200 pt-4 space-y-3">
                 <div>
                   <p className="text-xs font-bold text-[#15803D]">
                     Sandbox Role Switcher (ABSU Testing)
                   </p>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Preview Student, Verified Agent, SUG Admin, or Super Admin dashboards immediately.
+                    Preview Student, Verified Agent, SUG Admin, or Super Admin dashboards in local sandbox mode (separate from real Supabase Auth).
                   </p>
                 </div>
 
@@ -297,7 +448,7 @@ export function AuthModal() {
                   >
                     <p className="text-xs font-bold text-[#111827] flex items-center gap-1.5">
                       <UserCheck className="w-3.5 h-3.5 text-[#16A34A]" />
-                      <span>Student (Chinedu Okafor)</span>
+                      <span>Student Demo Account</span>
                     </p>
                     <p className="text-xs text-slate-500 mt-0.5">
                       Lock rooms, pay direct rent, receipts &amp; invoices
@@ -311,10 +462,10 @@ export function AuthModal() {
                   >
                     <p className="text-xs font-bold text-[#111827] flex items-center gap-1.5">
                       <UserPlus className="w-3.5 h-3.5 text-[#16A34A]" />
-                      <span>Verified Agent (Emeka Nwosu)</span>
+                      <span>Verified Agent Demo Account</span>
                     </p>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      Lodges &amp; rooms, landlords, 40% commission
+                      Lodges &amp; rooms, landlords, 40% Agent Fee share
                     </p>
                   </button>
 
@@ -325,10 +476,10 @@ export function AuthModal() {
                   >
                     <p className="text-xs font-bold text-[#111827] flex items-center gap-1.5">
                       <Shield className="w-3.5 h-3.5 text-[#16A34A]" />
-                      <span>SUG Admin (Comr. Kelechi)</span>
+                      <span>SUG Admin Demo Account</span>
                     </p>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      Approve/reject lodges, view 35% SUG earnings
+                      Invite agents, approve lodges, view 35% SUG share
                     </p>
                   </button>
 
@@ -339,7 +490,7 @@ export function AuthModal() {
                   >
                     <p className="text-xs font-bold text-[#111827] flex items-center gap-1.5">
                       <Shield className="w-3.5 h-3.5 text-[#111827]" />
-                      <span>Super Admin (Engr. Somto)</span>
+                      <span>Super Admin Demo Account</span>
                     </p>
                     <p className="text-xs text-slate-500 mt-0.5">
                       Settings, Bank Changes, 48h Splits &amp; Confirmations
@@ -350,215 +501,337 @@ export function AuthModal() {
             </div>
           )}
 
+          {/* TAB 2: STUDENT REGISTRATION (5 REQUIRED FIELDS ONLY, WHATSAPP AS PRIMARY CONTACT) */}
           {tab === 'student-reg' && (
-            <form onSubmit={handleStudentSubmit} className="space-y-3">
-              <div className="grid sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Full Name</label>
-                  <input
-                    required
-                    value={stuName}
-                    onChange={(e) => setStuName(e.target.value)}
-                    placeholder="e.g. Ngozi Eze"
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl"
-                  />
+            <div className="space-y-4">
+              {pendingVerificationEmail ? (
+                <div className="bg-green-50 border border-green-200 rounded-2xl p-5 space-y-4 text-center">
+                  <div className="w-12 h-12 rounded-2xl bg-[#16A34A] text-white flex items-center justify-center mx-auto">
+                    <MailCheck className="w-6 h-6" />
+                  </div>
+                  <div className="space-y-1">
+                    <h3 className="text-base font-display font-bold text-[#111827]">
+                      Check Your Email to Verify Account
+                    </h3>
+                    <p className="text-xs text-slate-600 leading-relaxed">
+                      We sent a Supabase verification link to{' '}
+                      <strong className="text-[#111827]">{pendingVerificationEmail}</strong>. Click
+                      the link in your inbox to activate your account and open your Student Dashboard.
+                    </p>
+                  </div>
+
+                  {resendInfo && (
+                    <p className="text-xs font-medium text-[#15803D]">{resendInfo}</p>
+                  )}
+
+                  <div className="flex flex-col sm:flex-row gap-2.5 justify-center">
+                    <button
+                      type="button"
+                      disabled={resendLoading}
+                      onClick={handleResendVerification}
+                      className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-bold bg-[#16A34A] hover:bg-[#15803D] text-white rounded-xl disabled:opacity-60"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>{resendLoading ? 'Resending...' : 'Resend Verification Email'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPendingVerificationEmail(null);
+                        setTab('signin');
+                      }}
+                      className="px-4 py-2.5 text-xs font-semibold text-slate-700 bg-white border border-slate-200 rounded-xl hover:bg-slate-50"
+                    >
+                      Go to Sign In
+                    </button>
+                  </div>
                 </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Phone Number</label>
-                  <input
-                    required
-                    value={stuPhone}
-                    onChange={(e) => setStuPhone(e.target.value)}
-                    placeholder="+234 80..."
-                    className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-xl"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">WhatsApp Number</label>
-                  <input
-                    required
-                    value={stuWhatsapp}
-                    onChange={(e) => setStuWhatsapp(e.target.value)}
-                    placeholder="+234 80..."
-                    className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-xl"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Email (Optional)
-                  </label>
-                  <input
-                    type="email"
-                    value={stuEmail}
-                    onChange={(e) => setStuEmail(e.target.value)}
-                    placeholder="student@absu.edu.ng"
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl"
-                  />
-                </div>
-                <div className="sm:col-span-2">
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    ABSU Matriculation No. (Optional)
-                  </label>
-                  <input
-                    value={stuMatric}
-                    onChange={(e) => setStuMatric(e.target.value)}
-                    placeholder="e.g. 2023/158210"
-                    className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-xl"
-                  />
-                </div>
-              </div>
-              <button
-                type="submit"
-                className="w-full min-h-[48px] py-3 bg-[#16A34A] hover:bg-[#15803D] text-white text-sm font-bold rounded-xl"
-              >
-                Create Student Account
-              </button>
-            </form>
+              ) : (
+                <form onSubmit={handleStudentRegister} className="space-y-3.5">
+                  <p className="text-xs text-slate-600">
+                    Create your verified ABSU student account. Your WhatsApp number is used as your
+                    primary contact for booking updates and optional lodge inspections.
+                  </p>
+
+                  <div>
+                    <label
+                      htmlFor="stu-reg-name"
+                      className="block text-xs font-medium text-slate-700 mb-1"
+                    >
+                      Full Name <span className="text-rose-600">*</span>
+                    </label>
+                    <input
+                      id="stu-reg-name"
+                      required
+                      value={stuFullName}
+                      onChange={(e) => setStuFullName(e.target.value)}
+                      placeholder="e.g. Ngozi Chidinma Eze"
+                      className="w-full px-3 py-2.5 text-sm border border-slate-200 rounded-xl"
+                    />
+                  </div>
+
+                  <div className="grid sm:grid-cols-2 gap-3">
+                    <div>
+                      <label
+                        htmlFor="stu-reg-email"
+                        className="block text-xs font-medium text-slate-700 mb-1"
+                      >
+                        Email Address <span className="text-rose-600">*</span>
+                      </label>
+                      <input
+                        id="stu-reg-email"
+                        type="email"
+                        required
+                        value={stuEmail}
+                        onChange={(e) => setStuEmail(e.target.value)}
+                        placeholder="ngozi.eze@absu.edu.ng"
+                        className="w-full px-3 py-2.5 text-sm border border-slate-200 rounded-xl"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="stu-reg-whatsapp"
+                        className="block text-xs font-medium text-slate-700 mb-1"
+                      >
+                        WhatsApp Number <span className="text-rose-600">*</span>
+                      </label>
+                      <input
+                        id="stu-reg-whatsapp"
+                        type="tel"
+                        required
+                        value={stuWhatsapp}
+                        onChange={(e) => setStuWhatsapp(e.target.value)}
+                        placeholder="0803 123 4567 or +234..."
+                        className="w-full px-3 py-2.5 text-sm font-mono border border-slate-200 rounded-xl"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid sm:grid-cols-2 gap-3">
+                    <div>
+                      <label
+                        htmlFor="stu-reg-password"
+                        className="block text-xs font-medium text-slate-700 mb-1"
+                      >
+                        Password <span className="text-rose-600">*</span>
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="stu-reg-password"
+                          type={showStuPw ? 'text' : 'password'}
+                          required
+                          value={stuPassword}
+                          onChange={(e) => setStuPassword(e.target.value)}
+                          placeholder="Min. 8 chars (letter + digit)"
+                          className="w-full px-3 py-2.5 pr-10 text-sm border border-slate-200 rounded-xl"
+                        />
+                        <button
+                          type="button"
+                          aria-label={showStuPw ? 'Hide password' : 'Show password'}
+                          onClick={() => setShowStuPw((v) => !v)}
+                          className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                        >
+                          {showStuPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                      {stuPassword && (
+                        <p
+                          className={`text-[11px] mt-1 font-medium ${
+                            passwordStrength.score === 'strong'
+                              ? 'text-[#15803D]'
+                              : passwordStrength.valid
+                              ? 'text-amber-700'
+                              : 'text-rose-700'
+                          }`}
+                        >
+                          {passwordStrength.valid
+                            ? `Password strength: ${passwordStrength.score.toUpperCase()}`
+                            : passwordStrength.error}
+                        </p>
+                      )}
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="stu-reg-confirm-password"
+                        className="block text-xs font-medium text-slate-700 mb-1"
+                      >
+                        Confirm Password <span className="text-rose-600">*</span>
+                      </label>
+                      <input
+                        id="stu-reg-confirm-password"
+                        type={showStuPw ? 'text' : 'password'}
+                        required
+                        value={stuConfirmPassword}
+                        onChange={(e) => setStuConfirmPassword(e.target.value)}
+                        placeholder="Re-enter password"
+                        className="w-full px-3 py-2.5 text-sm border border-slate-200 rounded-xl"
+                      />
+                    </div>
+                  </div>
+
+                  {stuRegError && (
+                    <div className="bg-rose-50 border border-rose-200 rounded-xl p-3 text-xs text-rose-800 flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <div className="space-y-1">
+                        <p>{stuRegError}</p>
+                        {/already exists/i.test(stuRegError) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setLoginEmail(stuEmail);
+                              setTab('signin');
+                            }}
+                            className="font-bold underline text-rose-900"
+                          >
+                            Switch to Sign In
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={stuRegLoading}
+                    className="w-full min-h-[48px] py-3 bg-[#16A34A] hover:bg-[#15803D] text-white text-sm font-bold rounded-xl disabled:opacity-60"
+                  >
+                    {stuRegLoading ? 'Creating Student Account...' : 'Create Student Account'}
+                  </button>
+                </form>
+              )}
+            </div>
           )}
 
-          {tab === 'agent-reg' && (
-            <form onSubmit={handleAgentSubmit} className="space-y-3">
-              <p className="text-xs text-slate-600">
-                Agent applications enter <strong>Pending Approval</strong> status until NIN &amp; payout bank details are verified by Super Admin.
-              </p>
-              <div className="grid sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Full Name</label>
-                  <input
-                    required
-                    value={agtName}
-                    onChange={(e) => setAgtName(e.target.value)}
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl"
-                  />
+          {/* TAB 3: AGENT SIGN IN (INVITATION ONLY — NO PUBLIC REGISTRATION) */}
+          {tab === 'agent-signin' && (
+            <div className="space-y-4">
+              <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 flex items-start gap-3">
+                <Lock className="w-5 h-5 text-[#16A34A] shrink-0 mt-0.5" />
+                <div className="text-xs text-slate-700 space-y-1">
+                  <p className="font-bold text-[#111827]">Invitation-Only Agent Portal</p>
+                  <p>
+                    Lodge Agents cannot self-register publicly. Access is granted exclusively via an
+                    official email invitation sent by an authorized ABSU SUG Administrator.
+                  </p>
                 </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Phone Number</label>
-                  <input
-                    required
-                    value={agtPhone}
-                    onChange={(e) => setAgtPhone(e.target.value)}
-                    className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-xl"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">WhatsApp Number</label>
-                  <input
-                    required
-                    value={agtWhatsapp}
-                    onChange={(e) => setAgtWhatsapp(e.target.value)}
-                    className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-xl"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Email</label>
+              </div>
+
+              {!agentForgotMode ? (
+                <form onSubmit={handleAgentSignIn} className="space-y-3">
+                  <div>
+                    <label
+                      htmlFor="agent-signin-email"
+                      className="block text-xs font-medium text-slate-700 mb-1"
+                    >
+                      Email Address
+                    </label>
+                    <input
+                      id="agent-signin-email"
+                      type="email"
+                      required
+                      value={agentEmail}
+                      onChange={(e) => setAgentEmail(e.target.value)}
+                      placeholder="agent@uturulodges.ng"
+                      className="w-full px-3 py-2.5 text-sm border border-slate-200 rounded-xl"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label
+                        htmlFor="agent-signin-password"
+                        className="block text-xs font-medium text-slate-700"
+                      >
+                        Password
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAgentForgotMode(true);
+                          setAgentError(null);
+                          setAgentResetMessage(null);
+                        }}
+                        className="text-xs font-semibold text-[#16A34A] hover:underline"
+                      >
+                        Forgot Password?
+                      </button>
+                    </div>
+                    <div className="relative">
+                      <input
+                        id="agent-signin-password"
+                        type={showAgentPw ? 'text' : 'password'}
+                        required
+                        value={agentPassword}
+                        onChange={(e) => setAgentPassword(e.target.value)}
+                        placeholder="Enter your agent password"
+                        className="w-full px-3 py-2.5 pr-10 text-sm border border-slate-200 rounded-xl"
+                      />
+                      <button
+                        type="button"
+                        aria-label={showAgentPw ? 'Hide agent password' : 'Show agent password'}
+                        onClick={() => setShowAgentPw((v) => !v)}
+                        className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                      >
+                        {showAgentPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  {agentError && (
+                    <div className="bg-rose-50 border border-rose-200 rounded-xl p-3 text-xs text-rose-800 flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <span>{agentError}</span>
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={agentLoading}
+                    className="w-full min-h-[48px] py-3 bg-[#16A34A] hover:bg-[#15803D] text-white text-sm font-bold rounded-xl disabled:opacity-60"
+                  >
+                    {agentLoading ? 'Signing In...' : 'Sign In as Invited Agent'}
+                  </button>
+                </form>
+              ) : (
+                <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-sm font-bold text-[#111827]">Reset Agent Password</h3>
+                    <button
+                      type="button"
+                      onClick={() => setAgentForgotMode(false)}
+                      className="text-xs font-semibold text-slate-600 hover:text-[#111827]"
+                    >
+                      Back to Agent Sign In
+                    </button>
+                  </div>
+                  <p className="text-xs text-slate-600">
+                    Enter your invited agent email address to receive a password reset link.
+                  </p>
                   <input
                     type="email"
                     required
-                    value={agtEmail}
-                    onChange={(e) => setAgtEmail(e.target.value)}
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl"
+                    value={agentEmail}
+                    onChange={(e) => setAgentEmail(e.target.value)}
+                    placeholder="agent@uturulodges.ng"
+                    className="w-full px-3 py-2.5 text-sm border border-slate-200 rounded-xl bg-white"
                   />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    NIN Number (11 Digits)
-                  </label>
-                  <input
-                    required
-                    value={agtNin}
-                    onChange={(e) => setAgtNin(e.target.value)}
-                    placeholder="11-digit NIN"
-                    className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-xl"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Operating Area
-                  </label>
-                  <select
-                    value={agtArea}
-                    onChange={(e) => setAgtArea(e.target.value as LocationArea)}
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl bg-white"
+                  {agentError && <p className="text-xs text-rose-700">{agentError}</p>}
+                  {agentResetMessage && (
+                    <p className="text-xs text-[#15803D] font-medium">{agentResetMessage}</p>
+                  )}
+                  <button
+                    type="button"
+                    disabled={agentLoading}
+                    onClick={() => handleForgotSubmit('agent')}
+                    className="w-full min-h-[44px] py-2.5 px-4 bg-[#16A34A] hover:bg-[#15803D] text-white text-xs font-bold rounded-xl disabled:opacity-60"
                   >
-                    {OPERATING_AREAS.map((area) => (
-                      <option key={area} value={area}>
-                        {area}
-                      </option>
-                    ))}
-                  </select>
+                    {agentLoading ? 'Sending Reset Link...' : 'Send Password Reset Link'}
+                  </button>
                 </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Bank Name</label>
-                  <input
-                    required
-                    value={agtBank}
-                    onChange={(e) => setAgtBank(e.target.value)}
-                    placeholder="e.g. Zenith Bank"
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Account Number</label>
-                  <input
-                    required
-                    value={agtAcctNum}
-                    onChange={(e) => setAgtAcctNum(e.target.value)}
-                    placeholder="10-digit NUBAN"
-                    className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-xl"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Account Name</label>
-                  <input
-                    required
-                    value={agtAcctName}
-                    onChange={(e) => setAgtAcctName(e.target.value)}
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Emergency Contact
-                  </label>
-                  <input
-                    required
-                    value={agtEmergency}
-                    onChange={(e) => setAgtEmergency(e.target.value)}
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    ID Document Ref
-                  </label>
-                  <input
-                    required
-                    value={agtDoc}
-                    onChange={(e) => setAgtDoc(e.target.value)}
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Experience (Years)
-                  </label>
-                  <input
-                    type="number"
-                    min={0}
-                    max={50}
-                    value={agtYears}
-                    onChange={(e) => setAgtYears(e.target.value)}
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl"
-                  />
-                </div>
-              </div>
-              <button
-                type="submit"
-                className="w-full min-h-[48px] py-3 bg-[#16A34A] hover:bg-[#15803D] text-white text-sm font-bold rounded-xl"
-              >
-                Submit Agent Application (Pending Super Admin Approval)
-              </button>
-            </form>
+              )}
+            </div>
           )}
         </div>
       </div>

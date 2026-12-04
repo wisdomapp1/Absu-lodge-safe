@@ -73,6 +73,23 @@ Deno.serve(async (req) => {
           },
           { onConflict: 'paystack_reference' }
         );
+
+        await supabase.from('transactions').upsert(
+          {
+            booking_id: String(booking.id),
+            booking_reference: ref,
+            student_uid: booking.student_id,
+            property_id: String(booking.property_id),
+            paystack_reference: ref,
+            payment_channel: 'paystack',
+            amount_kobo: Number(event?.data?.amount || booking.total_booking_fee_kobo),
+            currency: 'NGN',
+            status: 'held',
+            verified_by_server: true,
+            paystack_verified_at: paidAt,
+          },
+          { onConflict: 'paystack_reference' }
+        );
         await supabase
           .from('bookings')
           .update({

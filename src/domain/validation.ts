@@ -17,7 +17,7 @@ export const INSPECTION_TIME_SLOTS: InspectionTimeSlot[] = [
 ];
 
 export const MANDATORY_BOOKING_POLICY_TEXT =
-  'Step 1: Pay ONLY Platform Charges (10% Commission + Platform Infrastructure Fee + optional Inspection Fee) online to lock your selected room for 30 minutes. Step 2: Verified Landlord Bank Details unlock immediately so you transfer your Annual Rent DIRECTLY to the landlord’s verified bank account and submit your transfer reference. Never pay rent to an agent.';
+  'Step 1: Pay ONLY Platform Charges (10% Agent Fee + ₦3,000 Inspection Fee) online to lock your selected room for 30 minutes. Step 2: Verified Landlord Bank Details unlock immediately so you transfer your Annual Rent DIRECTLY to the landlord’s verified bank account and submit your transfer reference. Never pay rent to an agent.';
 
 export const RENT_PROTECTION_BANNER_TEXT =
   'Direct Online Booking: Pay platform charges online, unlock verified landlord bank details, and pay annual rent directly to the landlord.';
@@ -96,7 +96,7 @@ export function validateAgentCommissionWithinLimit(
     return {
       valid: false,
       maxAllowedKobo,
-      error: `Commission cannot exceed ${maxCommissionPctOfRent}% of annual rent.`,
+      error: `Agent Fee cannot exceed ${maxCommissionPctOfRent}% of annual rent.`,
     };
   }
   return { valid: true, maxAllowedKobo };
@@ -339,3 +339,256 @@ export function buildGoogleMapsDirectionsUrl(params: {
   const mode = params.travelMode === 'walking' ? 'walking' : 'driving';
   return `https://www.google.com/maps/dir/?api=1&origin=${params.originLat},${params.originLng}&destination=${params.destLat},${params.destLng}&travelmode=${mode}`;
 }
+
+export function validateEmailAddress(email: string): {
+  valid: boolean;
+  normalized: string;
+  error?: string;
+} {
+  const normalized = email.trim().toLowerCase();
+  if (!normalized) {
+    return { valid: false, normalized: '', error: 'Email address is required.' };
+  }
+  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+  if (!emailRegex.test(normalized)) {
+    return { valid: false, normalized, error: 'Please enter a valid email address.' };
+  }
+  return { valid: true, normalized };
+}
+
+export function validateNigerianWhatsApp(input: string): {
+  valid: boolean;
+  normalized: string;
+  error?: string;
+} {
+  const trimmed = input.trim();
+  if (!trimmed) {
+    return { valid: false, normalized: '', error: 'WhatsApp number is required.' };
+  }
+  const digits = trimmed.replace(/\D/g, '');
+
+  // Local Nigerian format: 070..., 080..., 081..., 090..., 091... (11 digits)
+  if (/^0[789][01]\d{8}$/.test(digits)) {
+    return { valid: true, normalized: `+234${digits.slice(1)}` };
+  }
+  // International Nigerian format: 23470..., 23480..., 23481..., 23490..., 23491... (13 digits)
+  if (/^234[789][01]\d{8}$/.test(digits)) {
+    return { valid: true, normalized: `+${digits}` };
+  }
+  // 10-digit without leading zero: 70..., 80..., 81..., 90..., 91...
+  if (/^[789][01]\d{8}$/.test(digits)) {
+    return { valid: true, normalized: `+234${digits}` };
+  }
+
+  return {
+    valid: false,
+    normalized: '',
+    error: 'Enter a valid Nigerian WhatsApp number (e.g. 0803 123 4567 or +234 803 123 4567).',
+  };
+}
+
+export function validatePasswordStrength(password: string): {
+  valid: boolean;
+  score: 'weak' | 'fair' | 'strong';
+  error?: string;
+} {
+  if (!password || password.length < 8) {
+    return {
+      valid: false,
+      score: 'weak',
+      error: 'Password must be at least 8 characters long.',
+    };
+  }
+  const hasLetter = /[A-Za-z]/.test(password);
+  const hasDigit = /\d/.test(password);
+  if (!hasLetter || !hasDigit) {
+    return {
+      valid: false,
+      score: 'weak',
+      error: 'Password must include both letters and at least one number.',
+    };
+  }
+  const hasUpperAndLower = /[A-Z]/.test(password) && /[a-z]/.test(password);
+  const hasSymbol = /[^A-Za-z0-9]/.test(password);
+  const score = password.length >= 10 && (hasUpperAndLower || hasSymbol) ? 'strong' : 'fair';
+  return { valid: true, score };
+}
+
+export function validatePasswordsMatch(password: string, confirmPassword: string): {
+  valid: boolean;
+  error?: string;
+} {
+  if (!confirmPassword) {
+    return { valid: false, error: 'Please confirm your password.' };
+  }
+  if (password !== confirmPassword) {
+    return { valid: false, error: 'Passwords do not match.' };
+  }
+  return { valid: true };
+}
+
+export function validateStudentRegistrationInput(input: {
+  fullName: string;
+  email: string;
+  whatsappNumber: string;
+  password: string;
+  confirmPassword: string;
+}): {
+  valid: boolean;
+  normalizedEmail?: string;
+  normalizedWhatsapp?: string;
+  error?: string;
+} {
+  if (!input.fullName.trim() || input.fullName.trim().length < 2) {
+    return { valid: false, error: 'Full Name is required (minimum 2 characters).' };
+  }
+  const emailCheck = validateEmailAddress(input.email);
+  if (!emailCheck.valid) return { valid: false, error: emailCheck.error };
+
+  const waCheck = validateNigerianWhatsApp(input.whatsappNumber);
+  if (!waCheck.valid) return { valid: false, error: waCheck.error };
+
+  const pwCheck = validatePasswordStrength(input.password);
+  if (!pwCheck.valid) return { valid: false, error: pwCheck.error };
+
+  const matchCheck = validatePasswordsMatch(input.password, input.confirmPassword);
+  if (!matchCheck.valid) return { valid: false, error: matchCheck.error };
+
+  return {
+    valid: true,
+    normalizedEmail: emailCheck.normalized,
+    normalizedWhatsapp: waCheck.normalized,
+  };
+}
+
+export function canRoleInviteAgents(role?: string | null): boolean {
+  return (
+    role === 'sug_admin' ||
+    role === 'sug_president' ||
+    role === 'super_admin' ||
+    role === 'tech_admin' ||
+    role === 'tech_manager'
+  );
+}
+
+export function findDuplicateActiveInvitation(
+  invitations: { email: string; status: string }[],
+  candidateEmail: string
+): { duplicate: boolean; existingStatus?: string } {
+  const normalized = candidateEmail.trim().toLowerCase();
+  const match = invitations.find(
+    (inv) =>
+      inv.email.trim().toLowerCase() === normalized &&
+      (inv.status === 'pending' || inv.status === 'accepted' || inv.status === 'suspended')
+  );
+  if (match) {
+    return { duplicate: true, existingStatus: match.status };
+  }
+  return { duplicate: false };
+}
+
+export function canRoleInviteSugAdmins(role?: string | null, isActive = true): boolean {
+  if (!isActive) return false;
+  return role === 'super_admin' || role === 'tech_admin' || role === 'tech_manager';
+}
+
+export function canRoleInviteTechAdmins(role?: string | null, isActive = true): boolean {
+  if (!isActive) return false;
+  return role === 'super_admin' || role === 'tech_admin' || role === 'tech_manager';
+}
+
+export function canRoleManageAdminAccount(params: {
+  actorRole?: string | null;
+  actorUid?: string | null;
+  actorActive?: boolean;
+  targetUid?: string | null;
+}): { allowed: boolean; reason?: string } {
+  if (params.actorActive === false) {
+    return { allowed: false, reason: 'Disabled accounts cannot manage administrative access.' };
+  }
+  if (!canRoleInviteSugAdmins(params.actorRole, true)) {
+    return {
+      allowed: false,
+      reason: 'Only an active Technician / Super Admin can manage SUG or Technician accounts.',
+    };
+  }
+  if (params.actorUid && params.targetUid && params.actorUid === params.targetUid) {
+    return { allowed: false, reason: 'You cannot disable or revoke your own active Technician account.' };
+  }
+  return { allowed: true };
+}
+
+export function validateAdminInvitationInput(input: {
+  fullName: string;
+  email: string;
+  whatsappNumber: string;
+  officeTitle: string;
+  targetRole: string;
+  allowedRoles: ('sug_admin' | 'sug_president' | 'tech_admin')[];
+}): {
+  valid: boolean;
+  normalizedEmail?: string;
+  normalizedWhatsapp?: string;
+  error?: string;
+} {
+  if (!input.fullName.trim() || input.fullName.trim().length < 2) {
+    return { valid: false, error: 'Full Name is required (minimum 2 characters).' };
+  }
+  const emailCheck = validateEmailAddress(input.email);
+  if (!emailCheck.valid) return { valid: false, error: emailCheck.error };
+
+  const waCheck = validateNigerianWhatsApp(input.whatsappNumber);
+  if (!waCheck.valid) return { valid: false, error: waCheck.error };
+
+  if (!input.officeTitle.trim() || input.officeTitle.trim().length < 2) {
+    return { valid: false, error: 'Office Title is required.' };
+  }
+  if (
+    !input.allowedRoles.includes(
+      input.targetRole as 'sug_admin' | 'sug_president' | 'tech_admin'
+    )
+  ) {
+    return { valid: false, error: 'Selected role is not permitted for this invitation flow.' };
+  }
+  return {
+    valid: true,
+    normalizedEmail: emailCheck.normalized,
+    normalizedWhatsapp: waCheck.normalized,
+  };
+}
+
+export function findDuplicateActiveAdminInvitation(
+  invitations: { email: string; status: string; targetRole: string; accountActive?: boolean }[],
+  candidateEmail: string,
+  targetRole: 'sug_admin' | 'sug_president' | 'tech_admin'
+): { duplicate: boolean; reason?: string } {
+  const emailDup = findDuplicateActiveInvitation(invitations, candidateEmail);
+  if (emailDup.duplicate) {
+    return {
+      duplicate: true,
+      reason: `An active or ${emailDup.existingStatus} invitation already exists for ${candidateEmail.trim().toLowerCase()}.`,
+    };
+  }
+  if (targetRole === 'sug_president') {
+    const activePresident = invitations.find(
+      (i) =>
+        i.targetRole === 'sug_president' &&
+        (i.status === 'pending' || i.status === 'accepted') &&
+        i.accountActive !== false
+    );
+    if (activePresident) {
+      return {
+        duplicate: true,
+        reason: `An active or pending SUG President already exists (${activePresident.email}). Disable or revoke the current SUG President before inviting a replacement.`,
+      };
+    }
+  }
+  return { duplicate: false };
+}
+
+export function isInvitationExpired(expiresAtIso: string, nowMs = Date.now()): boolean {
+  const ts = new Date(expiresAtIso).getTime();
+  return Number.isFinite(ts) && ts <= nowMs;
+}
+
+

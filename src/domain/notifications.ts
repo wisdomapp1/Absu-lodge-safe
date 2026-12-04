@@ -66,7 +66,9 @@ export function resolveNotificationDetails(
 
   let categoryLabel = 'Platform Alert';
   const cat = notification.category;
-  if (cat === 'inspection' || /inspection/i.test(combinedText)) {
+  if (cat === 'support' || /SUP-\d{8}-\d{4}/i.test(combinedText) || /support ticket|support reply/i.test(combinedText)) {
+    categoryLabel = 'Customer Support';
+  } else if (cat === 'inspection' || /inspection/i.test(combinedText)) {
     categoryLabel = 'Inspection & Meetup';
   } else if (cat === 'dispute' || /dispute|refund/i.test(combinedText)) {
     categoryLabel = 'Dispute & Refund';

@@ -8,7 +8,46 @@ export const corsHeaders = {
 
 export const DEFAULT_AGENT_COMMISSION_PCT = 10;
 export const DEFAULT_INSPECTION_FEE_KOBO = 0; // Configurable by Super Admin; platform infra fee is ₦3,000
-export const DEFAULT_INFRASTRUCTURE_FEE_KOBO = 300000; // ₦3,000 = 300,000 kobo (100% Platform Infrastructure)
+export const DEFAULT_INFRASTRUCTURE_FEE_KOBO = 300000; // ₦3,000 = 300,000 kobo (100% Platform)
+
+export function isSuperAdminRole(role?: string | null): boolean {
+  return role === 'super_admin' || role === 'tech_manager' || role === 'tech_admin';
+}
+
+export function isSugAdminRole(role?: string | null): boolean {
+  return role === 'sug_admin' || role === 'sug_president';
+}
+
+export function normalizeNigerianWhatsApp(input: string): string | null {
+  const digits = (input || '').replace(/\D/g, '');
+  if (/^0[789][01]\d{8}$/.test(digits)) return `+234${digits.slice(1)}`;
+  if (/^234[789][01]\d{8}$/.test(digits)) return `+${digits}`;
+  if (/^[789][01]\d{8}$/.test(digits)) return `+234${digits}`;
+  return null;
+}
+
+export function resolveSafeRedirectUrl(
+  requestedOrigin: string | undefined,
+  flow: 'agent-invite' | 'admin-invite' | 'recovery' | 'student-verify'
+): string {
+  const fallbackOrigin =
+    Deno.env.get('APP_URL') ||
+    'https://ais-dev-cumxkfeni7saksgkfwnx27-20510772715.europe-west2.run.app';
+  const candidate = (requestedOrigin || '').trim();
+  try {
+    if (candidate) {
+      const parsed = new URL(candidate);
+      const isLocal =
+        parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+      if (parsed.protocol === 'https:' || (isLocal && parsed.protocol === 'http:')) {
+        return `${parsed.origin}/?authFlow=${flow}`;
+      }
+    }
+  } catch {
+    // Fallback to configured APP_URL
+  }
+  return `${fallbackOrigin.replace(/\/$/, '')}/?authFlow=${flow}`;
+}
 
 export function getServiceClient() {
   const url = Deno.env.get('SUPABASE_URL') || 'https://jjidjcnyknoavmefrrpi.supabase.co';
@@ -37,15 +76,93 @@ export async function getAuthenticatedUser(req: Request) {
   return data?.user || null;
 }
 
-export async function getServerRole(supabase: ReturnType<typeof getServiceClient>, userId: string): Promise<string> {
-  const { data } = await supabase
-    .from('user_roles')
-    .select('role')
-    .eq('user_id', userId)
-    .limit(1);
-  const role = data?.[0]?.role || 'student';
-  if (role === 'tech_admin' || role === 'tech_manager') return 'super_admin';
-  return role;
+const EDGE_ROLE_PRIORITY: Record<string, number> = {
+  tech_admin: 700,
+  tech_manager: 600,
+  super_admin: 500,
+  sug_president: 400,
+  sug_admin: 300,
+  agent: 200,
+  student: 100,
+};
+
+export async function getServerRoleWithStatus(
+  supabase: ReturnType<typeof getServiceClient>,
+  userId: string
+): Promise<{ role: string; rawRole: string; isActive: boolean; error?: string }> {
+  const [rolesRes, profileRes] = await Promise.all([
+    supabase
+      .from('user_roles')
+      .select('role, is_active')
+      .eq('user_id', userId),
+    supabase
+      .from('profiles')
+      .select('is_active')
+      .eq('id', userId)
+      .maybeSingle(),
+  ]);
+
+  if (rolesRes.error || profileRes.error) {
+    const errMsg = rolesRes.error?.message || profileRes.error?.message || 'Role lookup failed';
+    console.error('[Edge Auth] Failed to verify server role:', { userId, errMsg });
+    return {
+      role: 'error',
+      rawRole: 'error',
+      isActive: false,
+      error: errMsg,
+    };
+  }
+
+  const validRows = (rolesRes.data || []).filter(
+    (r: { role?: string | null; is_active?: boolean | null }) =>
+      typeof r.role === 'string' && r.role in EDGE_ROLE_PRIORITY
+  );
+
+  const activeRows = validRows
+    .filter((r: { is_active?: boolean | null }) => r.is_active !== false)
+    .sort(
+      (a: { role: string }, b: { role: string }) =>
+        (EDGE_ROLE_PRIORITY[b.role] ?? 0) - (EDGE_ROLE_PRIORITY[a.role] ?? 0)
+    );
+
+  const inactiveRows = validRows
+    .filter((r: { is_active?: boolean | null }) => r.is_active === false)
+    .sort(
+      (a: { role: string }, b: { role: string }) =>
+        (EDGE_ROLE_PRIORITY[b.role] ?? 0) - (EDGE_ROLE_PRIORITY[a.role] ?? 0)
+    );
+
+  const profileActive = profileRes.data?.is_active !== false;
+  const hasInactiveTechRow = inactiveRows.some((r: { role: string }) =>
+    isSuperAdminRole(r.role)
+  );
+
+  if (!profileActive || hasInactiveTechRow || (validRows.length > 0 && activeRows.length === 0)) {
+    const topBlocked = activeRows[0]?.role || inactiveRows[0]?.role || 'student';
+    return {
+      role: 'disabled',
+      rawRole: String(topBlocked),
+      isActive: false,
+    };
+  }
+
+  const rawRole = String(activeRows[0]?.role || 'student');
+  const normalizedRole =
+    rawRole === 'tech_admin' || rawRole === 'tech_manager' ? 'super_admin' : rawRole;
+
+  return {
+    role: normalizedRole,
+    rawRole,
+    isActive: true,
+  };
+}
+
+export async function getServerRole(
+  supabase: ReturnType<typeof getServiceClient>,
+  userId: string
+): Promise<string> {
+  const status = await getServerRoleWithStatus(supabase, userId);
+  return status.role;
 }
 
 export function computeDirectPlatformCharges(

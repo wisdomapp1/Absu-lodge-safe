@@ -1,56 +1,93 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
-  Bell,
   Building2,
   CheckCircle2,
   Clock,
-  DollarSign,
   DoorOpen,
+  ExternalLink,
+  FileText,
   Film,
   ImagePlus,
   Landmark,
   Lock,
   LogOut,
   MessageCircle,
+  Pencil,
   PhoneCall,
   PlusCircle,
   RefreshCw,
   Upload,
-  User,
   X,
 } from 'lucide-react';
 import { useMarketplace } from '../context/MarketplaceContext';
 import { calculateDirectBookingBreakdown, formatNairaFromKobo } from '../domain/finance';
-import { getUnreadNotificationsCount } from '../domain/notifications';
+import { AGENT_SECTION_LABELS } from '../domain/navigation';
+import {
+  BUCKET_LIMITS,
+  STORAGE_BUCKETS,
+  UploadTargetKind,
+  formatStorageBytes,
+  resolveUploadKindFromMedia,
+  validateStorageFile,
+} from '../domain/storage';
 import {
   LandlordRecord,
   LocationArea,
   LodgeStatus,
   MediaCategory,
   PropertyCategory,
+  PropertyDocumentType,
+  PropertyListing,
   RoomStatus,
+  StorageBucketName,
 } from '../domain/types';
 import {
   buildAgentWhatsAppLink,
   detectSuspiciousListingDescription,
-  validateMediaUpload,
 } from '../domain/validation';
-import { isCloudinaryConfigured, uploadFileToCloudinary } from '../lib/cloudinary';
+import {
+  deleteStorageObject,
+  isLiveSupabaseStorageAvailable,
+  uploadFileToSupabaseStorage,
+} from '../lib/supabaseStorage';
 import { AgentLocationMapPicker } from './GoogleMapsLodgeExperience';
-
-type AgentTab = 'lodges' | 'landlords' | 'alerts' | 'earnings' | 'profile';
+import { MySupportRequestsPanel } from './MySupportRequestsPanel';
 
 interface UploadedMediaDraft {
+  id: string;
   type: 'image' | 'video';
   category: MediaCategory;
   name: string;
   previewUrl?: string;
-  cloudinaryPublicId?: string;
+  storageBucket: StorageBucketName;
+  storagePath?: string;
+  mimeType?: string;
+  roomId?: string;
+  roomNumber?: string;
   sizeBytes: number;
+  progress: number;
   status: 'uploading' | 'ready' | 'failed';
   error?: string;
   rawFile?: File;
+  newlyUploaded?: boolean;
+}
+
+interface UploadedDocDraft {
+  id: string;
+  documentType: PropertyDocumentType;
+  storageBucket: 'property-documents';
+  storagePath: string;
+  fileName: string;
+  mimeType?: string;
+  fileSizeBytes: number;
+  isPrivate: true;
+  progress: number;
+  status: 'uploading' | 'ready' | 'failed';
+  error?: string;
+  rawFile?: File;
+  localObjectUrl?: string;
+  newlyUploaded?: boolean;
 }
 
 const LOCATION_OPTIONS: LocationArea[] = [
@@ -89,8 +126,12 @@ export function AgentDashboard() {
     settlements,
     notifications,
     settings,
+    agentSection: tab,
+    agentSectionResetTick,
     setActivePage,
     submitNewLodge,
+    updateLodge,
+    getPrivateDocumentSignedUrl,
     addOrUpdateRoomUnit,
     createLandlordRecord,
     submitLandlordBankChangeRequest,
@@ -99,8 +140,17 @@ export function AgentDashboard() {
     showToast,
   } = useMarketplace();
 
-  const [tab, setTab] = useState<AgentTab>('lodges');
   const [showAddForm, setShowAddForm] = useState(false);
+  const [editingPropertyId, setEditingPropertyId] = useState<string | null>(null);
+  const [draftPropertyId, setDraftPropertyId] = useState(
+    () => `prop_${Date.now().toString().slice(-6)}`
+  );
+  const [submittingLodge, setSubmittingLodge] = useState(false);
+
+  useEffect(() => {
+    setShowAddForm(false);
+    setEditingPropertyId(null);
+  }, [agentSectionResetTick]);
 
   // Add Lodge Form state
   const [title, setTitle] = useState('');
@@ -123,9 +173,16 @@ export function AgentDashboard() {
   const [caretakerName, setCaretakerName] = useState('');
   const [caretakerPhone, setCaretakerPhone] = useState('');
   const [landlordDoc, setLandlordDoc] = useState('Signed_Landlord_Authorization.pdf');
-  const [activeUploadCategory, setActiveUploadCategory] = useState<MediaCategory>('room');
+  const [roomPhotoSubCategory, setRoomPhotoSubCategory] = useState<'room' | 'bathroom' | 'kitchen'>('room');
+  const [selectedRoomNumberTag, setSelectedRoomNumberTag] = useState('');
+  const [selectedDocType, setSelectedDocType] = useState<PropertyDocumentType>('landlord_authorization');
   const [uploadedMedia, setUploadedMedia] = useState<UploadedMediaDraft[]>([]);
-  const [uploadProgress, setUploadProgress] = useState(0);
+  const [uploadedDocs, setUploadedDocs] = useState<UploadedDocDraft[]>([]);
+  const [signedDocPreview, setSignedDocPreview] = useState<{
+    fileName: string;
+    url: string;
+    isFallbackLocal?: boolean;
+  } | null>(null);
 
   // Room Unit Quick-Add Modal/State per Lodge
   const [roomDraftPropId, setRoomDraftPropId] = useState<string | null>(null);
@@ -150,31 +207,14 @@ export function AgentDashboard() {
   const [bcAcctName, setBcAcctName] = useState('');
   const [bcReason, setBcReason] = useState('');
 
-  if (!currentUser || currentUser.role !== 'agent') {
-    return (
-      <div className="max-w-3xl mx-auto px-4 py-16 text-center space-y-4">
-        <h1 className="text-2xl font-display font-bold text-[#111827]">Agent Portal Access</h1>
-        <p className="text-sm text-slate-600">
-          Sign in as a verified ABSU Lodge agent to manage lodges, room inventory, landlords, booking alerts, and 40% share earnings.
-        </p>
-        <button
-          type="button"
-          onClick={() => setActivePage('home')}
-          className="px-5 py-3 min-h-[48px] text-sm font-semibold text-white bg-[#16A34A] hover:bg-[#15803D] rounded-xl"
-        >
-          Return to Marketplace
-        </button>
-      </div>
-    );
-  }
-
-  const agentProfile = agents.find((a) => a.ownerUid === currentUser.uid) || {
+  const agentUid = currentUser?.uid ?? '';
+  const agentProfile = agents.find((a) => a.ownerUid === agentUid) || {
     agentId: 'pending',
-    ownerUid: currentUser.uid,
-    fullName: currentUser.fullName,
-    phone: currentUser.phone,
-    whatsappNumber: currentUser.whatsappNumber || currentUser.phone,
-    email: currentUser.email,
+    ownerUid: agentUid,
+    fullName: currentUser?.fullName || '',
+    phone: currentUser?.phone || '',
+    whatsappNumber: currentUser?.whatsappNumber || currentUser?.phone || '',
+    email: currentUser?.email || '',
     absuId: 'Pending',
     ninLast4: '----',
     operatingArea: 'Uturu' as LocationArea,
@@ -182,36 +222,35 @@ export function AgentDashboard() {
     profilePhotoUrl: '',
     bankName: 'Pending',
     accountNumber: 'Pending',
-    accountName: currentUser.fullName,
+    accountName: currentUser?.fullName || '',
     emergencyContact: 'Pending',
     experienceYears: 1,
     status: 'Pending Approval' as const,
     rating: 0,
     completedInspections: 0,
     complaintsCount: 0,
-    createdAt: currentUser.createdAt,
+    createdAt: currentUser?.createdAt || '',
   };
 
   const myLodges = useMemo(
-    () => properties.filter((p) => p.agentUid === currentUser.uid),
-    [properties, currentUser.uid]
+    () => (agentUid ? properties.filter((p) => p.agentUid === agentUid) : []),
+    [properties, agentUid]
   );
   const myLandlords = useMemo(
-    () => landlords.filter((l) => l.agentUid === currentUser.uid || l.agentId === agentProfile.agentId),
-    [landlords, currentUser.uid, agentProfile.agentId]
+    () =>
+      agentUid
+        ? landlords.filter((l) => l.agentUid === agentUid || l.agentId === agentProfile.agentId)
+        : [],
+    [landlords, agentUid, agentProfile.agentId]
   );
   const myBookings = useMemo(
-    () => bookings.filter((b) => b.agentUid === currentUser.uid),
-    [bookings, currentUser.uid]
+    () => (agentUid ? bookings.filter((b) => b.agentUid === agentUid) : []),
+    [bookings, agentUid]
   );
   const myBookingIds = useMemo(() => new Set(myBookings.map((b) => b.bookingId)), [myBookings]);
   const myAgentTransfers = useMemo(
     () => settlements.filter((s) => s.recipientType === 'agent' && myBookingIds.has(s.bookingId)),
     [settlements, myBookingIds]
-  );
-  const unreadAlertsCount = useMemo(
-    () => getUnreadNotificationsCount(notifications, currentUser.uid),
-    [notifications, currentUser.uid]
   );
 
   const earningsStats = useMemo(() => {
@@ -267,117 +306,479 @@ export function AgentDashboard() {
     }
   }, [liveRentKobo, settings]);
 
-  const cloudinaryEnabled = isCloudinaryConfigured();
+  if (!currentUser || currentUser.role !== 'agent') {
+    return (
+      <div className="max-w-3xl mx-auto px-4 py-16 text-center space-y-4">
+        <h1 className="text-2xl font-display font-bold text-[#111827]">Agent Portal Access</h1>
+        <p className="text-sm text-slate-600">
+          Sign in as a verified ABSU Lodge agent to manage lodges, room inventory, landlords, booking alerts, and 40% share earnings.
+        </p>
+        <button
+          type="button"
+          onClick={() => setActivePage('home')}
+          className="px-5 py-3 min-h-[48px] text-sm font-semibold text-white bg-[#16A34A] hover:bg-[#15803D] rounded-xl"
+        >
+          Return to Marketplace
+        </button>
+      </div>
+    );
+  }
 
-  const processSingleMediaUpload = async (
+  const supabaseStorageLive = isLiveSupabaseStorageAvailable() && !currentUser.isDemo;
+  const activeFormPropertyId = editingPropertyId || draftPropertyId;
+
+  const validateUploadOnServer = async (
     file: File,
-    kind: 'image' | 'video',
-    targetName: string
-  ) => {
-    if (!cloudinaryEnabled) return;
+    kind: UploadTargetKind
+  ): Promise<{ ok: boolean; error?: string }> => {
     try {
-      const result = await uploadFileToCloudinary(file, kind, (pct) => setUploadProgress(pct));
+      const res = await fetch('/api/storage/validate-upload', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fileName: file.name,
+          mimeType: file.type,
+          sizeBytes: file.size,
+          kind,
+        }),
+      });
+      if (!res.ok) {
+        const payload = await res.json().catch(() => null);
+        return { ok: false, error: payload?.error || 'Backend upload validation failed.' };
+      }
+      return { ok: true };
+    } catch {
+      // Allow client validation when backend endpoint is unreachable in isolated offline state
+      return { ok: true };
+    }
+  };
+
+  const resetLodgeForm = () => {
+    setEditingPropertyId(null);
+    setDraftPropertyId(`prop_${Date.now().toString().slice(-6)}`);
+    setTitle('');
+    setCategory('Self Contain');
+    setLocationArea('Uturu');
+    setPreciseAddress('');
+    setMapCoords({ lat: 5.8266, lng: 7.3958 });
+    setSelectedLandlordId('');
+    setYearlyRentNaira('150000');
+    setAvailableRooms('3');
+    setDescription('');
+    setAmenitiesText('24/7 Borehole Water, Gated Compound, Prepaid Meter');
+    setElectricityInfo('Prepaid meter installed; steady Uturu feeder.');
+    setWaterInfo('Overhead tank with dedicated borehole pump.');
+    setSecurityInfo('Fenced compound with lockable steel gate.');
+    setLandlordName('');
+    setLandlordPhone('');
+    setCaretakerName('');
+    setCaretakerPhone('');
+    setLandlordDoc('Signed_Landlord_Authorization.pdf');
+    setSelectedRoomNumberTag('');
+    setUploadedMedia([]);
+    setUploadedDocs([]);
+    setSignedDocPreview(null);
+  };
+
+  const startCreatingLodge = () => {
+    resetLodgeForm();
+    setShowAddForm(true);
+  };
+
+  const startEditingLodge = (prop: PropertyListing) => {
+    setEditingPropertyId(prop.propertyId);
+    setDraftPropertyId(prop.propertyId);
+    setTitle(prop.title);
+    setCategory(prop.category);
+    setLocationArea(prop.locationArea);
+    setPreciseAddress(prop.preciseAddress);
+    setMapCoords(prop.coordinates || { lat: 5.8266, lng: 7.3958 });
+    setSelectedLandlordId(prop.landlordId || '');
+    setYearlyRentNaira(String(Math.round(prop.yearlyRentKobo / 100)));
+    setAvailableRooms(String(prop.rooms?.length || prop.availableRooms || 1));
+    setDescription(prop.description);
+    setAmenitiesText(prop.amenities.join(', '));
+    setElectricityInfo(prop.electricityInfo || '');
+    setWaterInfo(prop.waterInfo || '');
+    setSecurityInfo(prop.securityInfo || '');
+    setLandlordName(prop.landlordName);
+    setLandlordPhone(prop.landlordPhone);
+    setCaretakerName(prop.caretakerName);
+    setCaretakerPhone(prop.caretakerPhone);
+    setLandlordDoc(prop.landlordAuthorizationDoc || 'Signed_Landlord_Authorization.pdf');
+
+    const combinedMedia = [...(prop.media || [])];
+    for (const rm of prop.roadMedia || []) {
+      if (!combinedMedia.some((m) => m.id === rm.id)) {
+        combinedMedia.push(rm);
+      }
+    }
+    if (prop.videoTourUrl && !combinedMedia.some((m) => m.type === 'video')) {
+      combinedMedia.push({
+        id: `vid_${prop.propertyId}`,
+        type: 'video',
+        category: 'room',
+        url: prop.videoTourUrl,
+        storageBucket: STORAGE_BUCKETS.LODGE_VIDEOS,
+        caption: `${prop.title} Walkthrough Video`,
+        fileName: `${prop.title.replace(/\s+/g, '_')}_Walkthrough.mp4`,
+        sizeBytes: 1200000,
+      });
+    }
+
+    setUploadedMedia(
+      combinedMedia.map((m) => {
+        const cat = m.category || 'room';
+        const uploadKind = resolveUploadKindFromMedia(m.type, cat);
+        const bucket =
+          m.storageBucket ||
+          (uploadKind === 'lodge_photo'
+            ? STORAGE_BUCKETS.LODGE_IMAGES
+            : uploadKind === 'room_photo'
+            ? STORAGE_BUCKETS.ROOM_IMAGES
+            : uploadKind === 'walkthrough_video'
+            ? STORAGE_BUCKETS.LODGE_VIDEOS
+            : STORAGE_BUCKETS.ROAD_MEDIA);
+        return {
+          id: m.id,
+          type: m.type,
+          category: cat,
+          name: m.fileName || m.caption || 'media',
+          previewUrl: m.url,
+          storageBucket: bucket,
+          storagePath: m.storagePath,
+          mimeType: m.mimeType,
+          roomId: m.roomId,
+          roomNumber: m.roomNumber,
+          sizeBytes: m.sizeBytes || 350000,
+          progress: 100,
+          status: 'ready',
+          newlyUploaded: false,
+        };
+      })
+    );
+
+    setUploadedDocs(
+      (prop.propertyDocuments || []).map((d) => ({
+        id: d.id,
+        documentType: d.documentType,
+        storageBucket: 'property-documents',
+        storagePath: d.storagePath,
+        fileName: d.fileName,
+        mimeType: d.mimeType,
+        fileSizeBytes: d.fileSizeBytes,
+        isPrivate: true,
+        progress: 100,
+        status: 'ready',
+        newlyUploaded: false,
+      }))
+    );
+
+    setSignedDocPreview(null);
+    setShowAddForm(true);
+  };
+
+  const processStorageMediaUpload = async (
+    file: File,
+    kind: UploadTargetKind,
+    targetId: string,
+    roomNumber?: string
+  ) => {
+    const serverCheck = await validateUploadOnServer(file, kind);
+    if (!serverCheck.ok) {
       setUploadedMedia((prev) =>
         prev.map((m) =>
-          m.name === targetName
+          m.id === targetId
+            ? { ...m, status: 'failed', progress: 0, error: serverCheck.error }
+            : m
+        )
+      );
+      showToast('error', serverCheck.error || `Validation failed for ${file.name}.`);
+      return;
+    }
+
+    try {
+      const result = await uploadFileToSupabaseStorage({
+        file,
+        kind,
+        ownerUid: currentUser.uid,
+        propertyId: activeFormPropertyId,
+        roomId: roomNumber || undefined,
+        isDemoMode: Boolean(currentUser.isDemo),
+        onProgress: (pct) => {
+          setUploadedMedia((prev) =>
+            prev.map((m) => (m.id === targetId ? { ...m, progress: pct } : m))
+          );
+        },
+      });
+
+      setUploadedMedia((prev) =>
+        prev.map((m) =>
+          m.id === targetId
             ? {
                 ...m,
-                previewUrl: result.secureUrl,
-                cloudinaryPublicId: result.publicId,
+                previewUrl: result.publicUrl || m.previewUrl,
+                storageBucket: result.bucket,
+                storagePath: result.storagePath,
+                mimeType: result.mimeType,
+                progress: 100,
                 status: 'ready',
                 error: undefined,
+                newlyUploaded: result.liveUploaded,
               }
             : m
         )
       );
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Cloudinary upload failed.';
+      const msg = err instanceof Error ? err.message : 'Supabase Storage upload failed.';
       setUploadedMedia((prev) =>
         prev.map((m) =>
-          m.name === targetName ? { ...m, status: 'failed', error: msg } : m
+          m.id === targetId ? { ...m, status: 'failed', progress: 0, error: msg } : m
         )
       );
-      showToast('error', `Upload failed for ${targetName}. Click Retry to re-upload.`);
+      showToast('error', `Upload failed for ${file.name}: ${msg}`);
     }
   };
 
-  const handleImagesChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const processPrivateDocUpload = async (file: File, targetId: string) => {
+    const serverCheck = await validateUploadOnServer(file, 'property_document');
+    if (!serverCheck.ok) {
+      setUploadedDocs((prev) =>
+        prev.map((d) =>
+          d.id === targetId
+            ? { ...d, status: 'failed', progress: 0, error: serverCheck.error }
+            : d
+        )
+      );
+      showToast('error', serverCheck.error || `Validation failed for ${file.name}.`);
+      return;
+    }
+
+    try {
+      const result = await uploadFileToSupabaseStorage({
+        file,
+        kind: 'property_document',
+        ownerUid: currentUser.uid,
+        propertyId: activeFormPropertyId,
+        isDemoMode: Boolean(currentUser.isDemo),
+        onProgress: (pct) => {
+          setUploadedDocs((prev) =>
+            prev.map((d) => (d.id === targetId ? { ...d, progress: pct } : d))
+          );
+        },
+      });
+
+      setUploadedDocs((prev) =>
+        prev.map((d) =>
+          d.id === targetId
+            ? {
+                ...d,
+                storagePath: result.storagePath,
+                mimeType: result.mimeType,
+                progress: 100,
+                status: 'ready',
+                error: undefined,
+                newlyUploaded: result.liveUploaded,
+              }
+            : d
+        )
+      );
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Private document upload failed.';
+      setUploadedDocs((prev) =>
+        prev.map((d) =>
+          d.id === targetId ? { ...d, status: 'failed', progress: 0, error: msg } : d
+        )
+      );
+      showToast('error', `Private document upload failed: ${msg}`);
+    }
+  };
+
+  const handleBucketImagesUpload = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+    kind: 'lodge_photo' | 'room_photo' | 'road_photo',
+    categoryTag: MediaCategory,
+    roomNumTag?: string
+  ) => {
     const files = Array.from(e.target.files || []);
     if (files.length === 0) return;
 
-    const currentImages = uploadedMedia.filter((m) => m.type === 'image');
-    const currentVideos = uploadedMedia.filter((m) => m.type === 'video');
-    const nextImages = [...currentImages];
+    const existingImagesCount = uploadedMedia.filter((m) => m.type === 'image').length;
+    let remainingSlots = Math.max(0, 18 - existingImagesCount);
 
     for (const file of files) {
-      const check = validateMediaUpload({ name: file.name, type: file.type, size: file.size });
-      if (!check.valid || check.kind !== 'image') {
-        showToast('error', check.error || `${file.name} must be JPG/PNG/WebP (≤ 5MB).`);
-        continue;
-      }
-      if (nextImages.length >= 12) {
-        showToast('info', 'Maximum 12 photos allowed per lodge.');
+      if (remainingSlots <= 0) {
+        showToast('info', 'Maximum 18 total photographs allowed per lodge listing.');
         break;
       }
-      const item: UploadedMediaDraft = {
+      const check = validateStorageFile({ name: file.name, type: file.type, size: file.size }, kind);
+      if (!check.valid) {
+        showToast('error', check.error || `${file.name} failed image validation.`);
+        continue;
+      }
+      remainingSlots -= 1;
+      const draftId = `med_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const draft: UploadedMediaDraft = {
+        id: draftId,
         type: 'image',
-        category: activeUploadCategory,
+        category: categoryTag,
         name: file.name,
         previewUrl: URL.createObjectURL(file),
+        storageBucket: check.bucket,
+        mimeType: file.type || 'image/jpeg',
+        roomNumber: kind === 'room_photo' && roomNumTag ? roomNumTag : undefined,
         sizeBytes: file.size,
-        status: cloudinaryEnabled ? 'uploading' : 'ready',
+        progress: 10,
+        status: 'uploading',
         rawFile: file,
       };
-      nextImages.push(item);
-      if (cloudinaryEnabled) {
-        processSingleMediaUpload(file, 'image', file.name);
-      }
+      setUploadedMedia((prev) => [...prev, draft]);
+      void processStorageMediaUpload(file, kind, draftId, draft.roomNumber);
     }
 
-    setUploadedMedia([...nextImages.slice(0, 12), ...currentVideos]);
-    setUploadProgress(100);
     e.target.value = '';
   };
 
-  const handleVideoChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleBucketVideoUpload = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+    kind: 'walkthrough_video' | 'road_video',
+    categoryTag: MediaCategory
+  ) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const check = validateMediaUpload({ name: file.name, type: file.type, size: file.size });
-    if (!check.valid || check.kind !== 'video') {
-      showToast('error', check.error || `${file.name} must be MP4/MOV/WebM (≤ 25MB).`);
+
+    const check = validateStorageFile({ name: file.name, type: file.type, size: file.size }, kind);
+    if (!check.valid) {
+      showToast('error', check.error || `${file.name} failed video validation.`);
       e.target.value = '';
       return;
     }
-    const currentImages = uploadedMedia.filter((m) => m.type === 'image');
-    const currentVideos = uploadedMedia.filter((m) => m.type === 'video').slice(0, 1);
-    const videoItem: UploadedMediaDraft = {
+
+    const currentVideos = uploadedMedia.filter((m) => m.type === 'video');
+    if (currentVideos.length >= 4) {
+      showToast('info', 'Maximum 4 videos (walkthrough + road approach) allowed per lodge.');
+      e.target.value = '';
+      return;
+    }
+
+    const draftId = `vid_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const draft: UploadedMediaDraft = {
+      id: draftId,
       type: 'video',
-      category: activeUploadCategory === 'road' ? 'road' : 'room',
+      category: categoryTag,
       name: file.name,
       previewUrl: URL.createObjectURL(file),
+      storageBucket: check.bucket,
+      mimeType: file.type || 'video/mp4',
       sizeBytes: file.size,
-      status: cloudinaryEnabled ? 'uploading' : 'ready',
+      progress: 10,
+      status: 'uploading',
       rawFile: file,
     };
-    setUploadedMedia([...currentImages, ...currentVideos, videoItem]);
-    if (cloudinaryEnabled) {
-      processSingleMediaUpload(file, 'video', file.name);
-    } else {
-      setUploadProgress(100);
+
+    setUploadedMedia((prev) => [...prev, draft]);
+    void processStorageMediaUpload(file, kind, draftId);
+    e.target.value = '';
+  };
+
+  const handlePrivateDocUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const check = validateStorageFile(
+      { name: file.name, type: file.type, size: file.size },
+      'property_document'
+    );
+    if (!check.valid) {
+      showToast('error', check.error || `${file.name} failed document validation.`);
+      e.target.value = '';
+      return;
     }
+
+    const draftId = `pdoc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const localUrl = URL.createObjectURL(file);
+    const docDraft: UploadedDocDraft = {
+      id: draftId,
+      documentType: selectedDocType,
+      storageBucket: STORAGE_BUCKETS.PROPERTY_DOCUMENTS,
+      storagePath: `${currentUser.uid}/${activeFormPropertyId}/property_document/${file.name}`,
+      fileName: file.name,
+      mimeType: file.type || 'application/pdf',
+      fileSizeBytes: file.size,
+      isPrivate: true,
+      progress: 10,
+      status: 'uploading',
+      rawFile: file,
+      localObjectUrl: localUrl,
+    };
+
+    setUploadedDocs((prev) => [...prev, docDraft]);
+    if (!landlordDoc.trim() || landlordDoc === 'Signed_Landlord_Authorization.pdf') {
+      setLandlordDoc(file.name);
+    }
+    void processPrivateDocUpload(file, draftId);
     e.target.value = '';
   };
 
   const retryFailedMedia = (item: UploadedMediaDraft) => {
     if (!item.rawFile) return;
+    const kind = resolveUploadKindFromMedia(item.type, item.category);
     setUploadedMedia((prev) =>
-      prev.map((m) => (m.name === item.name ? { ...m, status: 'uploading', error: undefined } : m))
+      prev.map((m) =>
+        m.id === item.id ? { ...m, status: 'uploading', progress: 10, error: undefined } : m
+      )
     );
-    processSingleMediaUpload(item.rawFile, item.type, item.name);
+    void processStorageMediaUpload(item.rawFile, kind, item.id, item.roomNumber);
   };
 
-  const removeMediaByName = (name: string) => {
-    setUploadedMedia((prev) => prev.filter((m) => m.name !== name));
+  const retryFailedDoc = (docItem: UploadedDocDraft) => {
+    if (!docItem.rawFile) return;
+    setUploadedDocs((prev) =>
+      prev.map((d) =>
+        d.id === docItem.id ? { ...d, status: 'uploading', progress: 10, error: undefined } : d
+      )
+    );
+    void processPrivateDocUpload(docItem.rawFile, docItem.id);
+  };
+
+  const removeMediaById = async (item: UploadedMediaDraft) => {
+    setUploadedMedia((prev) => prev.filter((m) => m.id !== item.id));
+    if (item.newlyUploaded && item.storagePath) {
+      await deleteStorageObject(item.storageBucket, item.storagePath);
+    }
+  };
+
+  const removeDocById = async (docItem: UploadedDocDraft) => {
+    setUploadedDocs((prev) => prev.filter((d) => d.id !== docItem.id));
+    if (docItem.newlyUploaded && docItem.storagePath) {
+      await deleteStorageObject(STORAGE_BUCKETS.PROPERTY_DOCUMENTS, docItem.storagePath);
+    }
+  };
+
+  const handlePreviewPrivateDoc = async (docItem: UploadedDocDraft) => {
+    if (docItem.storagePath && supabaseStorageLive) {
+      const res = await getPrivateDocumentSignedUrl(docItem.storagePath);
+      if (res.signedUrl) {
+        setSignedDocPreview({ fileName: docItem.fileName, url: res.signedUrl });
+        return;
+      }
+      if (!docItem.localObjectUrl) {
+        showToast('error', res.error || 'Unable to fetch signed URL.');
+        return;
+      }
+    }
+    if (docItem.localObjectUrl) {
+      setSignedDocPreview({
+        fileName: docItem.fileName,
+        url: docItem.localObjectUrl,
+        isFallbackLocal: true,
+      });
+      return;
+    }
+    showToast(
+      'info',
+      `Private document stored at property-documents/${docItem.storagePath}. Connect live Supabase credentials to mint signed preview URLs.`
+    );
   };
 
   const handleSelectRegisteredLandlord = (id: string) => {
@@ -390,8 +791,26 @@ export function AgentDashboard() {
     }
   };
 
-  const submitLodgeForm = (saveAsDraft: boolean) => {
-    const res = submitNewLodge({
+  const submitLodgeForm = async (saveAsDraft: boolean) => {
+    const stillUploading =
+      uploadedMedia.some((m) => m.status === 'uploading') ||
+      uploadedDocs.some((d) => d.status === 'uploading');
+    if (stillUploading) {
+      showToast('error', 'Wait for all Supabase Storage file uploads to complete first.');
+      return;
+    }
+
+    const hasFailed =
+      uploadedMedia.some((m) => m.status === 'failed') ||
+      uploadedDocs.some((d) => d.status === 'failed');
+    if (hasFailed) {
+      showToast('error', 'Retry or remove failed uploads before submitting.');
+      return;
+    }
+
+    setSubmittingLodge(true);
+    const payload = {
+      propertyId: activeFormPropertyId,
       title,
       category,
       locationArea,
@@ -412,33 +831,43 @@ export function AgentDashboard() {
       landlordPhone,
       caretakerName,
       caretakerPhone,
-      landlordAuthorizationDoc: landlordDoc,
+      landlordAuthorizationDoc: uploadedDocs[0]?.fileName || landlordDoc,
       saveAsDraft,
       mediaNames: uploadedMedia.map((m) => ({
+        id: m.id,
         type: m.type,
         category: m.category,
         name: m.name,
         previewUrl: m.previewUrl,
-        cloudinaryPublicId: m.cloudinaryPublicId,
+        storageBucket: m.storageBucket,
+        storagePath: m.storagePath,
+        mimeType: m.mimeType,
+        roomId: m.roomId,
+        roomNumber: m.roomNumber,
         sizeBytes: m.sizeBytes,
       })),
-    });
+      propertyDocuments: uploadedDocs.map((d) => ({
+        id: d.id,
+        documentType: d.documentType,
+        storagePath: d.storagePath,
+        fileName: d.fileName,
+        mimeType: d.mimeType,
+        fileSizeBytes: d.fileSizeBytes,
+      })),
+    };
+
+    const res = editingPropertyId
+      ? await updateLodge(editingPropertyId, payload)
+      : await submitNewLodge(payload);
+
+    setSubmittingLodge(false);
 
     if (!res.ok) {
-      showToast('error', res.error || 'Failed to submit lodge.');
+      showToast('error', res.error || 'Failed to save lodge.');
       return;
     }
 
-    setTitle('');
-    setPreciseAddress('');
-    setDescription('');
-    setSelectedLandlordId('');
-    setLandlordName('');
-    setLandlordPhone('');
-    setCaretakerName('');
-    setCaretakerPhone('');
-    setUploadedMedia([]);
-    setUploadProgress(0);
+    resetLodgeForm();
     setShowAddForm(false);
   };
 
@@ -506,72 +935,29 @@ export function AgentDashboard() {
   const images = uploadedMedia.filter((m) => m.type === 'image');
   const videos = uploadedMedia.filter((m) => m.type === 'video');
 
-  const navTabs: { id: AgentTab; label: string; icon: React.ReactNode }[] = [
-    { id: 'lodges', label: 'Lodges & Rooms', icon: <Building2 className="w-4 h-4" /> },
-    { id: 'landlords', label: 'Landlords', icon: <Landmark className="w-4 h-4" /> },
-    {
-      id: 'alerts',
-      label: unreadAlertsCount > 0 ? `Booking Alerts (${unreadAlertsCount})` : 'Booking Alerts',
-      icon: <Bell className="w-4 h-4" />,
-    },
-    { id: 'earnings', label: 'My Earnings', icon: <DollarSign className="w-4 h-4" /> },
-    { id: 'profile', label: 'Profile', icon: <User className="w-4 h-4" /> },
-  ];
-
   return (
     <div className="bg-slate-50 min-h-screen text-[#111827]">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 space-y-6">
-        {/* Top Agent Workspace Header */}
-        <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div>
-              <p className="text-xs font-semibold text-[#16A34A]">
-                Verified Agent Workspace · {agentProfile.operatingArea}
-              </p>
-              <h1 className="text-2xl font-display font-bold text-[#111827] mt-0.5">
-                {agentProfile.fullName}
-              </h1>
-              <p className="text-xs font-semibold mt-1 text-slate-600">
-                Account Status:{' '}
-                <span
-                  className={
-                    agentProfile.status === 'Approved' ? 'text-[#15803D]' : 'text-amber-700'
-                  }
-                >
-                  {agentProfile.status}
-                </span>
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={logoutUser}
-              className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-rose-800 bg-rose-50 border border-rose-200 rounded-xl hover:bg-rose-100 self-start"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              <span>Log Out</span>
-            </button>
-          </div>
-
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 border-t border-slate-100 pt-4">
-            {navTabs.map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => {
-                  setTab(t.id);
-                  setShowAddForm(false);
-                }}
-                className={`min-h-[48px] inline-flex items-center justify-center gap-2 px-3 py-2.5 text-xs font-bold rounded-xl transition-colors ${
-                  tab === t.id
-                    ? 'bg-[#16A34A] text-white'
-                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                }`}
+        {/* Compact Agent Workspace Header */}
+        <div className="bg-white border border-slate-200 rounded-2xl px-6 py-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div>
+            <p className="text-xs font-semibold text-[#16A34A]">
+              Agent Dashboard · {agentProfile.operatingArea} ·{' '}
+              <span
+                className={
+                  agentProfile.status === 'Approved' ? 'text-[#15803D]' : 'text-amber-700'
+                }
               >
-                {t.icon}
-                <span>{t.label}</span>
-              </button>
-            ))}
+                {agentProfile.status}
+              </span>
+            </p>
+            <h1 className="text-2xl font-display font-bold text-[#111827] mt-0.5">
+              {AGENT_SECTION_LABELS[tab]}
+            </h1>
           </div>
+          <p className="text-xs text-slate-500">
+            Use <strong className="text-[#111827]">My Dashboard</strong> above to switch sections
+          </p>
         </div>
 
         {agentProfile.status !== 'Approved' && (
@@ -594,7 +980,7 @@ export function AgentDashboard() {
               </div>
               <button
                 type="button"
-                onClick={() => setShowAddForm(true)}
+                onClick={startCreatingLodge}
                 className="min-h-[48px] inline-flex items-center gap-2 px-5 py-2.5 text-xs font-bold text-white bg-[#16A34A] hover:bg-[#15803D] rounded-xl"
               >
                 <PlusCircle className="w-4 h-4" />
@@ -613,11 +999,17 @@ export function AgentDashboard() {
                   >
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                       <div className="flex gap-3.5">
-                        <img
-                          src={p.coverImageUrl}
-                          alt={p.title}
-                          className="w-20 h-16 rounded-xl object-cover border border-slate-200 shrink-0"
-                        />
+                        {p.coverImageUrl ? (
+                          <img
+                            src={p.coverImageUrl}
+                            alt={p.title}
+                            className="w-20 h-16 rounded-xl object-cover border border-slate-200 shrink-0"
+                          />
+                        ) : (
+                          <div className="w-20 h-16 rounded-xl bg-slate-100 border border-slate-200 flex items-center justify-center text-slate-400 shrink-0">
+                            <Building2 className="w-5 h-5" />
+                          </div>
+                        )}
                         <div className="space-y-1">
                           <div className="flex flex-wrap items-center gap-2 text-xs">
                             <span className="font-semibold text-[#111827]">{p.locationArea}</span>
@@ -642,13 +1034,21 @@ export function AgentDashboard() {
                           </div>
                           <p className="text-base font-bold text-[#111827]">{p.title}</p>
                           <p className="text-xs font-mono text-slate-600 tabular-nums">
-                            Rent: {formatNairaFromKobo(p.yearlyRentKobo)} · {settings.agentCommissionPct}% Commission:{' '}
+                            Rent: {formatNairaFromKobo(p.yearlyRentKobo)} · {settings.agentCommissionPct}% Agent Fee:{' '}
                             {formatNairaFromKobo(p.agentCommissionKobo)} · Available Rooms: {p.availableRooms}
                           </p>
                         </div>
                       </div>
 
                       <div className="flex flex-wrap gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => startEditingLodge(p)}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#111827] bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-xl"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                          <span>Edit Lodge &amp; Media</span>
+                        </button>
                         <button
                           type="button"
                           onClick={() => {
@@ -743,27 +1143,32 @@ export function AgentDashboard() {
           </div>
         )}
 
-        {/* ADD LODGE FORM */}
+        {/* ADD OR EDIT LODGE FORM */}
         {tab === 'lodges' && showAddForm && (
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              submitLodgeForm(false);
+              void submitLodgeForm(false);
             }}
             className="bg-white border border-slate-200 rounded-2xl p-6 space-y-5"
           >
             <div className="flex items-center justify-between border-b border-slate-100 pb-4">
               <div>
                 <h2 className="text-lg font-display font-bold text-[#111827]">
-                  Add New Lodge (Rooms, GPS Pin, Categorized Photos &amp; Road Media)
+                  {editingPropertyId
+                    ? 'Edit Lodge, Media & Verification Documents'
+                    : 'Add New Lodge (Rooms, GPS Pin, Supabase Storage Media & Private Docs)'}
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Annual rent goes directly to the verified landlord bank account. Platform Commission is fixed automatically at {settings.agentCommissionPct}%.
+                  Annual rent goes directly to the verified landlord bank account. Agent Fee is fixed automatically at {settings.agentCommissionPct}%.
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => setShowAddForm(false)}
+                onClick={() => {
+                  resetLodgeForm();
+                  setShowAddForm(false);
+                }}
                 className="px-3 py-2 text-xs font-semibold border border-slate-200 rounded-xl"
               >
                 Back to My Lodges
@@ -777,7 +1182,7 @@ export function AgentDashboard() {
                   required
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
-                  placeholder="e.g. Victory Scholars Lodge — Self Contain"
+                  placeholder="e.g. Campus Villa Lodge — Self Contain"
                   className="w-full px-3 py-2.5 text-sm border border-slate-200 rounded-xl"
                 />
               </div>
@@ -838,10 +1243,10 @@ export function AgentDashboard() {
               </div>
               <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3 text-xs flex flex-col justify-center">
                 <p className="font-semibold text-[#15803D]">
-                  Auto {settings.agentCommissionPct}% Commission Preview
+                  Auto {settings.agentCommissionPct}% Agent Fee Preview
                 </p>
                 <p className="font-mono font-bold text-[#111827] mt-0.5">
-                  Commission: {formatNairaFromKobo(livePricingPreview.agentCommissionKobo)} · Your 40% Net:{' '}
+                  Agent Fee: {formatNairaFromKobo(livePricingPreview.agentCommissionKobo)} · Your 40% Net:{' '}
                   {formatNairaFromKobo(livePricingPreview.agentEarningsKobo)}
                 </p>
               </div>
@@ -1012,76 +1417,176 @@ export function AgentDashboard() {
               </div>
             </div>
 
-            {/* Categorized Media Upload & Pre-Post Preview */}
-            <div className="border border-slate-200 rounded-2xl p-5 space-y-4 bg-slate-50">
+            {/* Supabase Storage Multi-Bucket Media & Private Documents Upload */}
+            <div className="border border-slate-200 rounded-2xl p-5 space-y-5 bg-slate-50">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-sm font-display font-bold text-[#111827]">
-                    Categorized Photos (min 3, incl. Approach Road) &amp; Walkthrough Videos (max 2)
+                    Supabase Storage Media &amp; Verification Uploads (min 3 photos, incl. Approach Road)
                   </h3>
-                  <p className="text-xs text-slate-600">
-                    {cloudinaryEnabled
-                      ? 'Cloudinary CDN upload active.'
-                      : 'Local preview mode active (configure VITE_CLOUDINARY_* for live CDN).'}
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    {supabaseStorageLive
+                      ? 'Connected to live ABSU-LodgeSafe Supabase Storage buckets (lodge-images, room-images, lodge-videos, road-media, property-documents).'
+                      : 'Preview & validation mode active against exact ABSU-LodgeSafe bucket structure (configure Supabase auth session for live bucket persistence).'}
                   </p>
                 </div>
                 <span className="text-xs font-mono font-bold text-[#16A34A]">
-                  Photos: {images.length}/12 · Videos: {videos.length}/2
+                  Photos: {images.length}/18 · Videos: {videos.length}/4 · Docs: {uploadedDocs.length}
                 </span>
               </div>
 
-              {uploadProgress > 0 && uploadProgress < 100 && (
-                <div className="w-full bg-slate-200 h-2 rounded-full overflow-hidden">
-                  <div
-                    className="bg-[#16A34A] h-full transition-all"
-                    style={{ width: `${uploadProgress}%` }}
-                  />
+              {/* 4 Public Media Bucket Controls */}
+              <div className="grid md:grid-cols-2 gap-3">
+                {/* Bucket 1: lodge-images */}
+                <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-[#111827]">
+                      1. Lodge Photographs (Exterior)
+                    </span>
+                    <span className="text-[11px] font-mono text-[#15803D]">lodge-images · ≤5MB</span>
+                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    Building front, compound gate, tank/borehole, generator house.
+                  </p>
+                  <label className="inline-flex items-center gap-2 px-3.5 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-semibold text-[#111827] hover:border-[#16A34A] cursor-pointer">
+                    <ImagePlus className="w-4 h-4 text-[#16A34A]" />
+                    <span>Upload Lodge Photos</span>
+                    <input
+                      type="file"
+                      multiple
+                      accept=".jpg,.jpeg,.png,.webp"
+                      onChange={(e) => handleBucketImagesUpload(e, 'lodge_photo', 'exterior')}
+                      className="hidden"
+                    />
+                  </label>
                 </div>
-              )}
 
-              <div className="flex flex-wrap items-center gap-3">
-                <select
-                  aria-label="Media category"
-                  value={activeUploadCategory}
-                  onChange={(e) => setActiveUploadCategory(e.target.value as MediaCategory)}
-                  className="px-3 py-2 text-xs font-semibold border border-slate-300 rounded-xl bg-white"
-                >
-                  {MEDIA_CATEGORIES.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      Tag as: {c.label}
-                    </option>
-                  ))}
-                </select>
+                {/* Bucket 2: room-images */}
+                <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-[#111827]">
+                      2. Room Photographs
+                    </span>
+                    <span className="text-[11px] font-mono text-[#15803D]">room-images · ≤5MB</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <select
+                      aria-label="Room photo area"
+                      value={roomPhotoSubCategory}
+                      onChange={(e) =>
+                        setRoomPhotoSubCategory(e.target.value as 'room' | 'bathroom' | 'kitchen')
+                      }
+                      className="px-2.5 py-1.5 text-[11px] border border-slate-300 rounded-lg bg-white"
+                    >
+                      <option value="room">Room Interior</option>
+                      <option value="bathroom">Bathroom / Toilet</option>
+                      <option value="kitchen">Kitchenette</option>
+                    </select>
+                    <select
+                      aria-label="Assign room unit"
+                      value={selectedRoomNumberTag}
+                      onChange={(e) => setSelectedRoomNumberTag(e.target.value)}
+                      className="px-2.5 py-1.5 text-[11px] border border-slate-300 rounded-lg bg-white"
+                    >
+                      <option value="">All / Shared Room</option>
+                      {Array.from({ length: Math.max(1, Math.min(20, Number(availableRooms) || 3)) }).map(
+                        (_, i) => {
+                          const rn = `Room ${101 + i}`;
+                          return (
+                            <option key={rn} value={rn}>
+                              Assign to {rn}
+                            </option>
+                          );
+                        }
+                      )}
+                    </select>
+                  </div>
+                  <label className="inline-flex items-center gap-2 px-3.5 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-semibold text-[#111827] hover:border-[#16A34A] cursor-pointer">
+                    <ImagePlus className="w-4 h-4 text-[#16A34A]" />
+                    <span>Upload Room Photos</span>
+                    <input
+                      type="file"
+                      multiple
+                      accept=".jpg,.jpeg,.png,.webp"
+                      onChange={(e) =>
+                        handleBucketImagesUpload(
+                          e,
+                          'room_photo',
+                          roomPhotoSubCategory,
+                          selectedRoomNumberTag || undefined
+                        )
+                      }
+                      className="hidden"
+                    />
+                  </label>
+                </div>
 
-                <label className="inline-flex items-center gap-2 px-4 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-[#111827] hover:border-[#16A34A] cursor-pointer">
-                  <ImagePlus className="w-4 h-4 text-[#16A34A]" />
-                  <span>Upload Photos</span>
-                  <input
-                    type="file"
-                    multiple
-                    accept=".jpg,.jpeg,.png,.webp"
-                    onChange={handleImagesChange}
-                    className="hidden"
-                  />
-                </label>
+                {/* Bucket 3: lodge-videos */}
+                <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-[#111827]">
+                      3. Lodge Walkthrough Video
+                    </span>
+                    <span className="text-[11px] font-mono text-[#15803D]">lodge-videos · ≤50MB</span>
+                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    Continuous unedited walkthrough showing room, bath, and compound entrance.
+                  </p>
+                  <label className="inline-flex items-center gap-2 px-3.5 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-semibold text-[#111827] hover:border-[#16A34A] cursor-pointer">
+                    <Film className="w-4 h-4 text-[#16A34A]" />
+                    <span>Upload Walkthrough Video</span>
+                    <input
+                      type="file"
+                      accept=".mp4,.mov,.webm,video/mp4,video/quicktime,video/webm"
+                      onChange={(e) => handleBucketVideoUpload(e, 'walkthrough_video', 'room')}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
 
-                <label className="inline-flex items-center gap-2 px-4 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-[#111827] hover:border-[#16A34A] cursor-pointer">
-                  <Film className="w-4 h-4 text-[#16A34A]" />
-                  <span>Upload Walkthrough / Road Video</span>
-                  <input
-                    type="file"
-                    accept=".mp4,.mov,.webm,video/mp4,video/quicktime,video/webm"
-                    onChange={handleVideoChange}
-                    className="hidden"
-                  />
-                </label>
+                {/* Bucket 4: road-media */}
+                <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-[#111827]">
+                      4. Approach Road Photos &amp; Video
+                    </span>
+                    <span className="text-[11px] font-mono text-[#15803D]">road-media</span>
+                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    Required so students can inspect Uturu access lane conditions online.
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    <label className="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-semibold text-[#111827] hover:border-[#16A34A] cursor-pointer">
+                      <ImagePlus className="w-3.5 h-3.5 text-[#16A34A]" />
+                      <span>Road Photos (≤5MB)</span>
+                      <input
+                        type="file"
+                        multiple
+                        accept=".jpg,.jpeg,.png,.webp"
+                        onChange={(e) => handleBucketImagesUpload(e, 'road_photo', 'road')}
+                        className="hidden"
+                      />
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-semibold text-[#111827] hover:border-[#16A34A] cursor-pointer">
+                      <Film className="w-3.5 h-3.5 text-[#16A34A]" />
+                      <span>Road Video (≤50MB)</span>
+                      <input
+                        type="file"
+                        accept=".mp4,.mov,.webm,video/mp4,video/quicktime,video/webm"
+                        onChange={(e) => handleBucketVideoUpload(e, 'road_video', 'road')}
+                        className="hidden"
+                      />
+                    </label>
+                  </div>
+                </div>
               </div>
 
+              {/* Image Previews with Per-File Bucket Tag, Progress, Retry, and Remove */}
               {images.length > 0 && (
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
                   {images.map((img) => (
                     <div
-                      key={img.name}
+                      key={img.id}
                       className="bg-white border border-slate-200 rounded-xl overflow-hidden"
                     >
                       <div className="relative aspect-[4/3] bg-slate-100">
@@ -1091,27 +1596,45 @@ export function AgentDashboard() {
                           className="w-full h-full object-cover"
                         />
                         <span className="absolute bottom-1.5 left-1.5 px-2 py-0.5 bg-black/75 text-white text-[10px] font-mono rounded">
-                          {img.category}
+                          {img.storageBucket} · {img.category}
+                          {img.roomNumber ? ` (${img.roomNumber})` : ''}
                         </span>
                         <button
                           type="button"
-                          onClick={() => removeMediaByName(img.name)}
+                          aria-label={`Remove ${img.name}`}
+                          onClick={() => void removeMediaById(img)}
                           className="absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-black/70 text-white flex items-center justify-center hover:bg-rose-700"
                         >
                           <X className="w-3.5 h-3.5" />
                         </button>
                       </div>
-                      <div className="px-2.5 py-1.5 text-[11px] flex items-center justify-between gap-2">
-                        <span className="truncate">{img.name}</span>
+                      <div className="px-2.5 py-2 text-[11px] space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate font-medium">{img.name}</span>
+                          <span className="font-mono text-slate-400 shrink-0">
+                            {formatStorageBytes(img.sizeBytes)}
+                          </span>
+                        </div>
+                        {img.status === 'uploading' && (
+                          <div className="w-full bg-slate-200 h-1.5 rounded-full overflow-hidden">
+                            <div
+                              className="bg-[#16A34A] h-full transition-all"
+                              style={{ width: `${img.progress}%` }}
+                            />
+                          </div>
+                        )}
                         {img.status === 'failed' && (
-                          <button
-                            type="button"
-                            onClick={() => retryFailedMedia(img)}
-                            className="inline-flex items-center gap-1 text-rose-700 font-bold shrink-0"
-                          >
-                            <RefreshCw className="w-3 h-3" />
-                            <span>Retry</span>
-                          </button>
+                          <div className="flex items-center justify-between gap-2 text-rose-700">
+                            <span className="truncate">{img.error || 'Upload error'}</span>
+                            <button
+                              type="button"
+                              onClick={() => retryFailedMedia(img)}
+                              className="inline-flex items-center gap-1 font-bold shrink-0"
+                            >
+                              <RefreshCw className="w-3 h-3" />
+                              <span>Retry</span>
+                            </button>
+                          </div>
                         )}
                       </div>
                     </div>
@@ -1119,39 +1642,211 @@ export function AgentDashboard() {
                 </div>
               )}
 
+              {/* Video Previews with Progress, Retry, and Remove */}
               {videos.map((vid) => (
-                <div key={vid.name} className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                <div key={vid.id} className="bg-white border border-slate-200 rounded-xl overflow-hidden">
                   <video controls playsInline src={vid.previewUrl} className="w-full max-h-56 bg-black" />
-                  <div className="px-3.5 py-2 flex items-center justify-between text-xs">
-                    <span className="font-medium truncate">
-                      {vid.name} ({vid.category})
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => removeMediaByName(vid.name)}
-                      className="text-rose-700 font-semibold"
-                    >
-                      Remove Video
-                    </button>
+                  <div className="px-3.5 py-2.5 space-y-1.5 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium truncate">
+                        {vid.name} · <span className="font-mono text-[#15803D]">{vid.storageBucket}</span> ({vid.category}) · {formatStorageBytes(vid.sizeBytes)}
+                      </span>
+                      <div className="flex items-center gap-3 shrink-0">
+                        {vid.status === 'failed' && (
+                          <button
+                            type="button"
+                            onClick={() => retryFailedMedia(vid)}
+                            className="inline-flex items-center gap-1 text-amber-800 font-bold"
+                          >
+                            <RefreshCw className="w-3 h-3" />
+                            <span>Retry</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void removeMediaById(vid)}
+                          className="text-rose-700 font-semibold"
+                        >
+                          Remove Video
+                        </button>
+                      </div>
+                    </div>
+                    {vid.status === 'uploading' && (
+                      <div className="w-full bg-slate-200 h-1.5 rounded-full overflow-hidden">
+                        <div
+                          className="bg-[#16A34A] h-full transition-all"
+                          style={{ width: `${vid.progress}%` }}
+                        />
+                      </div>
+                    )}
+                    {vid.status === 'failed' && (
+                      <p className="text-[11px] text-rose-700">{vid.error || 'Video upload failed.'}</p>
+                    )}
                   </div>
                 </div>
               ))}
+
+              {/* Bucket 5: Private property-documents */}
+              <div className="bg-white border border-emerald-300 rounded-xl p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-bold text-[#111827] flex items-center gap-1.5">
+                      <Lock className="w-3.5 h-3.5 text-[#16A34A]" />
+                      <span>5. Private Property Verification Documents (property-documents)</span>
+                    </p>
+                    <p className="text-[11px] text-slate-600 mt-0.5">
+                      Strictly private bucket ({BUCKET_LIMITS['property-documents'].allowedExtensions.join(', ').toUpperCase()}, ≤10MB). Visible only to you and authorized SUG / Super Admins via signed URLs.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <select
+                    aria-label="Private document type"
+                    value={selectedDocType}
+                    onChange={(e) => setSelectedDocType(e.target.value as PropertyDocumentType)}
+                    className="px-3 py-2 text-xs border border-slate-300 rounded-xl bg-white"
+                  >
+                    <option value="landlord_authorization">Landlord Authorization Letter</option>
+                    <option value="property_ownership_proof">Ownership / Consent Document</option>
+                    <option value="agent_verification_doc">Agent Caretaker Delegation Doc</option>
+                    <option value="tenancy_agreement">Standard Tenancy Sample</option>
+                  </select>
+                  <label className="inline-flex items-center gap-2 px-3.5 py-2 bg-emerald-50 border border-emerald-300 rounded-xl text-xs font-bold text-[#15803D] hover:bg-emerald-100 cursor-pointer">
+                    <FileText className="w-4 h-4" />
+                    <span>Upload Private Verification Doc</span>
+                    <input
+                      type="file"
+                      accept=".pdf,.jpg,.jpeg,.png,.webp,application/pdf"
+                      onChange={handlePrivateDocUpload}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+
+                {uploadedDocs.length > 0 && (
+                  <div className="space-y-2">
+                    {uploadedDocs.map((docItem) => (
+                      <div
+                        key={docItem.id}
+                        className="border border-slate-200 rounded-xl p-3 text-xs space-y-1.5 bg-slate-50"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="font-semibold text-[#111827] truncate flex items-center gap-1.5">
+                              <Lock className="w-3 h-3 text-[#16A34A] shrink-0" />
+                              <span>{docItem.fileName}</span>
+                            </p>
+                            <p className="text-[11px] font-mono text-slate-500">
+                              {docItem.documentType} · {formatStorageBytes(docItem.fileSizeBytes)} · private
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            {docItem.status === 'ready' && (
+                              <button
+                                type="button"
+                                onClick={() => void handlePreviewPrivateDoc(docItem)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 bg-white border border-slate-300 rounded-lg font-semibold text-[#111827] hover:border-[#16A34A]"
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                                <span>Preview</span>
+                              </button>
+                            )}
+                            {docItem.status === 'failed' && (
+                              <button
+                                type="button"
+                                onClick={() => retryFailedDoc(docItem)}
+                                className="inline-flex items-center gap-1 text-amber-800 font-bold"
+                              >
+                                <RefreshCw className="w-3 h-3" />
+                                <span>Retry</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => void removeDocById(docItem)}
+                              className="text-rose-700 font-semibold"
+                            >
+                              Remove
+                            </button>
+                          </div>
+                        </div>
+                        {docItem.status === 'uploading' && (
+                          <div className="w-full bg-slate-200 h-1.5 rounded-full overflow-hidden">
+                            <div
+                              className="bg-[#16A34A] h-full transition-all"
+                              style={{ width: `${docItem.progress}%` }}
+                            />
+                          </div>
+                        )}
+                        {docItem.status === 'failed' && (
+                          <p className="text-[11px] text-rose-700">
+                            {docItem.error || 'Private document upload failed.'}
+                          </p>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {signedDocPreview && (
+                  <div className="border border-emerald-200 bg-emerald-50/70 rounded-xl p-3 text-xs space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold text-[#15803D]">
+                        Private Preview: {signedDocPreview.fileName}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setSignedDocPreview(null)}
+                        className="text-slate-600 font-semibold hover:text-[#111827]"
+                      >
+                        Close Preview
+                      </button>
+                    </div>
+                    {signedDocPreview.url.toLowerCase().includes('.pdf') ? (
+                      <a
+                        href={signedDocPreview.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 font-semibold text-[#15803D] underline"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Open Signed PDF Document (Expires in 120s)</span>
+                      </a>
+                    ) : (
+                      <img
+                        src={signedDocPreview.url}
+                        alt={signedDocPreview.fileName}
+                        className="max-h-48 rounded-lg border border-slate-200 bg-white"
+                      />
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
 
             <div className="flex flex-col sm:flex-row gap-3 pt-2">
               <button
                 type="submit"
-                className="min-h-[48px] flex-1 inline-flex items-center justify-center gap-2 px-5 py-3 bg-[#16A34A] hover:bg-[#15803D] text-white text-sm font-bold rounded-xl"
+                disabled={submittingLodge}
+                className="min-h-[48px] flex-1 inline-flex items-center justify-center gap-2 px-5 py-3 bg-[#16A34A] hover:bg-[#15803D] text-white text-sm font-bold rounded-xl disabled:opacity-60"
               >
                 <Upload className="w-4 h-4" />
-                <span>Submit Lodge for SUG Approval</span>
+                <span>
+                  {submittingLodge
+                    ? 'Saving to Supabase...'
+                    : editingPropertyId
+                    ? 'Save Lodge & Media Changes'
+                    : 'Submit Lodge for SUG Approval'}
+                </span>
               </button>
               <button
                 type="button"
-                onClick={() => submitLodgeForm(true)}
-                className="min-h-[48px] px-5 py-3 border border-slate-300 text-slate-800 text-sm font-semibold rounded-xl hover:bg-slate-50"
+                disabled={submittingLodge}
+                onClick={() => void submitLodgeForm(true)}
+                className="min-h-[48px] px-5 py-3 border border-slate-300 text-slate-800 text-sm font-semibold rounded-xl hover:bg-slate-50 disabled:opacity-60"
               >
-                Save as Draft
+                {editingPropertyId ? 'Save Changes as Draft' : 'Save as Draft'}
               </button>
             </div>
           </form>
@@ -1169,58 +1864,64 @@ export function AgentDashboard() {
                   Landlords do NOT need website accounts. Direct bank overwrites are blocked; use Request Bank Change for Admin review.
                 </p>
               </div>
-              <div className="space-y-3">
-                {myLandlords.map((l) => {
-                  const pendingReq = bankChangeRequests.find(
-                    (r) => r.landlordId === l.landlordId && r.status === 'pending'
-                  );
-                  return (
-                    <div
-                      key={l.landlordId}
-                      className="border border-slate-200 rounded-2xl p-4 space-y-2 text-xs"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div>
-                          <p className="text-sm font-bold text-[#111827]">{l.fullName}</p>
-                          <p className="font-mono text-slate-500">
-                            {l.phone} · Status: {l.verificationStatus}
-                          </p>
+              {myLandlords.length === 0 ? (
+                <p className="text-sm text-slate-500">
+                  No landlords registered yet. Add a verified landlord using the form to lock their 10-digit NUBAN bank account.
+                </p>
+              ) : (
+                <div className="space-y-3">
+                  {myLandlords.map((l) => {
+                    const pendingReq = bankChangeRequests.find(
+                      (r) => r.landlordId === l.landlordId && r.status === 'pending'
+                    );
+                    return (
+                      <div
+                        key={l.landlordId}
+                        className="border border-slate-200 rounded-2xl p-4 space-y-2 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <p className="text-sm font-bold text-[#111827]">{l.fullName}</p>
+                            <p className="font-mono text-slate-500">
+                              {l.phone} · Status: {l.verificationStatus}
+                            </p>
+                          </div>
+                          <span className="inline-flex items-center gap-1 font-semibold text-[#15803D]">
+                            <Lock className="w-3.5 h-3.5" />
+                            <span>{l.bankLocked ? 'Bank NUBAN Locked' : 'Unlocked'}</span>
+                          </span>
                         </div>
-                        <span className="inline-flex items-center gap-1 font-semibold text-[#15803D]">
-                          <Lock className="w-3.5 h-3.5" />
-                          <span>{l.bankLocked ? 'Bank NUBAN Locked' : 'Unlocked'}</span>
-                        </span>
-                      </div>
-                      <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2">
-                        <div>
-                          <p className="font-semibold text-[#111827]">
-                            {l.bankName} · <span className="font-mono">{l.accountNumber}</span>
-                          </p>
-                          <p className="text-slate-600">{l.accountName}</p>
+                        <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <p className="font-semibold text-[#111827]">
+                              {l.bankName} · <span className="font-mono">{l.accountNumber}</span>
+                            </p>
+                            <p className="text-slate-600">{l.accountName}</p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setBankChangeTarget(l);
+                              setBcBankName(l.bankName);
+                              setBcAcctNum('');
+                              setBcAcctName(l.accountName);
+                              setBcReason('');
+                            }}
+                            className="px-3 py-1.5 bg-white border border-slate-300 rounded-lg font-semibold text-[#111827] hover:border-[#16A34A]"
+                          >
+                            Request Bank Change
+                          </button>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setBankChangeTarget(l);
-                            setBcBankName(l.bankName);
-                            setBcAcctNum('');
-                            setBcAcctName(l.accountName);
-                            setBcReason('');
-                          }}
-                          className="px-3 py-1.5 bg-white border border-slate-300 rounded-lg font-semibold text-[#111827] hover:border-[#16A34A]"
-                        >
-                          Request Bank Change
-                        </button>
+                        {pendingReq && (
+                          <p className="text-amber-800 font-semibold">
+                            Pending Admin Approval: {pendingReq.newBank.bankName} ({pendingReq.newBank.accountNumber})
+                          </p>
+                        )}
                       </div>
-                      {pendingReq && (
-                        <p className="text-amber-800 font-semibold">
-                          Pending Admin Approval: {pendingReq.newBank.bankName} ({pendingReq.newBank.accountNumber})
-                        </p>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
             <form
@@ -1240,7 +1941,7 @@ export function AgentDashboard() {
                   required
                   value={lldName}
                   onChange={(e) => setLldName(e.target.value)}
-                  placeholder="e.g. Chief Godwin Okafor"
+                  placeholder="e.g. Landlord Full Name"
                   className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl"
                 />
               </div>
@@ -1271,7 +1972,7 @@ export function AgentDashboard() {
                   required
                   value={lldBankName}
                   onChange={(e) => setLldBankName(e.target.value)}
-                  placeholder="e.g. First Bank of Nigeria"
+                  placeholder="e.g. Commercial Bank Name"
                   className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl"
                 />
               </div>
@@ -1285,7 +1986,7 @@ export function AgentDashboard() {
                     maxLength={10}
                     value={lldAcctNum}
                     onChange={(e) => setLldAcctNum(e.target.value)}
-                    placeholder="3048192044"
+                    placeholder="10-digit NUBAN"
                     className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-xl"
                   />
                 </div>
@@ -1331,7 +2032,7 @@ export function AgentDashboard() {
             ) : (
               <div className="space-y-4">
                 {myBookings.map((bk) => {
-                  const studentPhone = bk.inspectionContact?.phoneNumber || bk.studentPhone || '+2348034128890';
+                  const studentPhone = bk.inspectionContact?.phoneNumber || bk.studentPhone || '';
                   const studentWa = bk.inspectionContact?.whatsappOrAltPhone || studentPhone;
                   const timeWindow =
                     bk.inspectionContact?.preferredTimeSlot || bk.inspectionTimeSlot || 'Flexible Move-In';
@@ -1356,7 +2057,7 @@ export function AgentDashboard() {
                           Student: <strong>{bk.inspectionContact?.fullName || bk.studentName}</strong>
                         </p>
                         <p>
-                          Phone: <strong className="font-mono">{studentPhone}</strong>
+                          Phone: <strong className="font-mono">{studentPhone || 'Not provided'}</strong>
                         </p>
                         <p>
                           Direct Rent Transfer:{' '}
@@ -1372,31 +2073,37 @@ export function AgentDashboard() {
                         </p>
                       </div>
 
-                      <div className="flex flex-wrap gap-2.5">
-                        <a
-                          href={`tel:${studentPhone}`}
-                          className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 bg-[#16A34A] hover:bg-[#15803D] text-white font-bold rounded-xl"
-                        >
-                          <PhoneCall className="w-4 h-4" />
-                          <span>Call Student</span>
-                        </a>
-                        <a
-                          href={buildAgentWhatsAppLink({
-                            phone: studentWa,
-                            studentName: bk.inspectionContact?.fullName || bk.studentName,
-                            lodgeTitle: bk.propertyTitle,
-                            bookingReference: bk.bookingReference,
-                            inspectionDate: bk.inspectionDate,
-                            inspectionTime: timeWindow,
-                          })}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 bg-white border border-green-300 text-[#15803D] hover:bg-green-50 font-bold rounded-xl"
-                        >
-                          <MessageCircle className="w-4 h-4" />
-                          <span>WhatsApp Student</span>
-                        </a>
-                      </div>
+                      {(studentPhone || studentWa) && (
+                        <div className="flex flex-wrap gap-2.5">
+                          {studentPhone && (
+                            <a
+                              href={`tel:${studentPhone}`}
+                              className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 bg-[#16A34A] hover:bg-[#15803D] text-white font-bold rounded-xl"
+                            >
+                              <PhoneCall className="w-4 h-4" />
+                              <span>Call Student</span>
+                            </a>
+                          )}
+                          {studentWa && (
+                            <a
+                              href={buildAgentWhatsAppLink({
+                                phone: studentWa,
+                                studentName: bk.inspectionContact?.fullName || bk.studentName,
+                                lodgeTitle: bk.propertyTitle,
+                                bookingReference: bk.bookingReference,
+                                inspectionDate: bk.inspectionDate,
+                                inspectionTime: timeWindow,
+                              })}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 bg-white border border-green-300 text-[#15803D] hover:bg-green-50 font-bold rounded-xl"
+                            >
+                              <MessageCircle className="w-4 h-4" />
+                              <span>WhatsApp Student</span>
+                            </a>
+                          )}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -1411,7 +2118,7 @@ export function AgentDashboard() {
             <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
               <div>
                 <h2 className="text-lg font-display font-bold text-[#111827]">
-                  My Earnings (40% of {settings.agentCommissionPct}% Commission · Released After 48h Hold)
+                  My Earnings (40% of {settings.agentCommissionPct}% Agent Fee · Released After 48h Hold)
                 </h2>
                 <p className="text-xs text-slate-500 mt-1">
                   Pending 48-hour hold balances clear into Available Balance once confirmed or 48 hours pass without a refund claim.
@@ -1574,6 +2281,13 @@ export function AgentDashboard() {
               </div>
             </dl>
           </div>
+        )}
+
+        {tab === 'support' && (
+          <MySupportRequestsPanel
+            title="Agent Support & Operations Requests"
+            subtitle="Get help with lodge KYC, 5-bucket media uploads, SUG approval review, or locked landlord bank changes."
+          />
         )}
       </div>
 

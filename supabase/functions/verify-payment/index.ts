@@ -92,6 +92,29 @@ Deno.serve(async (req) => {
       { onConflict: 'paystack_reference' }
     );
 
+    await supabase.from('transactions').upsert(
+      {
+        booking_id: String(booking.id),
+        booking_reference: reference,
+        student_uid: booking.student_id,
+        property_id: String(booking.property_id),
+        paystack_reference: reference,
+        payment_channel: 'paystack',
+        amount_kobo: expectedAmount,
+        currency: 'NGN',
+        status: 'held',
+        verified_by_server: true,
+        paystack_verified_at: paidAt,
+        metadata: {
+          agent_share_kobo: split.agentShareKobo,
+          sug_share_kobo: split.sugShareKobo,
+          tech_team_share_kobo: split.techTeamShareKobo,
+          infrastructure_fee_kobo: split.infrastructureFeeKobo,
+        },
+      },
+      { onConflict: 'paystack_reference' }
+    );
+
     // Record 40/35/25 Commission Allocations + 100% Infrastructure Fee Allocation
     await supabase.from('commission_allocations').insert([
       {
@@ -121,7 +144,7 @@ Deno.serve(async (req) => {
       {
         booking_reference: reference,
         beneficiary_type: 'infrastructure',
-        beneficiary_name: 'Platform Infrastructure Fee (100%)',
+        beneficiary_name: 'Inspection Fee (100%)',
         percentage_applied: 100,
         amount_kobo: split.infrastructureFeeKobo,
         payout_status: 'allocated',

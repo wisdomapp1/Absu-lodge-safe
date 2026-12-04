@@ -6,7 +6,6 @@ import {
   formatNairaFromKobo,
 } from '../domain/finance';
 import { PlatformSettings, PropertyListing } from '../domain/types';
-import { getOptimizedImageUrl } from '../lib/cloudinary';
 
 interface LodgeCardProps {
   property: PropertyListing;
@@ -48,7 +47,7 @@ export function LodgeCard({
       <div className="relative aspect-[4/3] bg-slate-100 overflow-hidden">
         {!imgError && property.coverImageUrl ? (
           <img
-            src={getOptimizedImageUrl(property.coverImageUrl, 800)}
+            src={property.coverImageUrl}
             alt={property.title}
             referrerPolicy="no-referrer"
             onError={() => setImgError(true)}
@@ -116,8 +115,8 @@ export function LodgeCard({
                 {formatNairaFromKobo(breakdown.totalPayableKobo)}
               </p>
               <p className="text-[11px] font-mono text-slate-500 tabular-nums">
-                {settings.agentCommissionPct}% ({formatNairaFromKobo(breakdown.agentCommissionKobo)}) +{' '}
-                {formatNairaFromKobo(breakdown.infrastructureFeeKobo)}
+                {settings.agentCommissionPct}% Agent Fee ({formatNairaFromKobo(breakdown.agentCommissionKobo)}) +{' '}
+                {formatNairaFromKobo(breakdown.infrastructureFeeKobo + breakdown.inspectionFeeKobo)} Inspection Fee
               </p>
             </div>
           </div>

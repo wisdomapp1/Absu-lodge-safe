@@ -1,34 +1,28 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
-  Bell,
-  Building2,
-  ClipboardList,
   Download,
-  Gavel,
-  LayoutDashboard,
+  ExternalLink,
+  FileText,
+  Lock,
   LogOut,
   MapPin,
   Megaphone,
   ShieldCheck,
   XCircle,
 } from 'lucide-react';
-import { useMarketplace } from '../context/MarketplaceContext';
+import { SugSection, useMarketplace } from '../context/MarketplaceContext';
 import {
   formatNairaFromKobo,
   generateFinancialCsv,
   summarizeFinancialLedger,
 } from '../domain/finance';
+import { SUG_SECTION_LABELS } from '../domain/navigation';
 import { isSugAdminRole, PropertyListing } from '../domain/types';
+import { AgentManagementPanel } from './AgentManagementPanel';
+import { MySupportRequestsPanel } from './MySupportRequestsPanel';
 import { NotificationsPanel } from './NotificationsPanel';
-
-type SugTab =
-  | 'overview'
-  | 'lodges'
-  | 'bookings'
-  | 'disputes'
-  | 'notifications'
-  | 'announcements';
+import { SupportInboxPanel } from './SupportInboxPanel';
 
 export function SugAdminDashboard() {
   const {
@@ -39,43 +33,47 @@ export function SugAdminDashboard() {
     auditLogs,
     notifications,
     settings,
+    sugSection: tab,
+    setSugSection: setTab,
     setActivePage,
     openPropertyDetails,
     reviewLodgeAsSug,
     toggleLodgeAvailability,
     resolveDisputeAsSug,
     publishAnnouncement,
+    getPrivateDocumentSignedUrl,
     logoutUser,
     showToast,
   } = useMarketplace();
 
-  const [tab, setTab] = useState<SugTab>('overview');
   const [resolutionNotes, setResolutionNotes] = useState<Record<string, string>>({});
   const [rejectTarget, setRejectTarget] = useState<PropertyListing | null>(null);
   const [rejectionReason, setRejectionReason] = useState('');
   const [annTitle, setAnnTitle] = useState('');
   const [annBody, setAnnBody] = useState('');
+  const [supportViewMode, setSupportViewMode] = useState<'queue' | 'mine'>('queue');
+  const [signedDocViewer, setSignedDocViewer] = useState<{
+    title: string;
+    signedUrl: string;
+  } | null>(null);
 
-  if (!currentUser || !isSugAdminRole(currentUser.role)) {
-    return (
-      <div className="max-w-3xl mx-auto px-4 py-16 text-center space-y-4">
-        <h1 className="text-2xl font-display font-bold text-[#111827]">
-          SUG Admin Access Restricted
-        </h1>
-        <p className="text-sm text-slate-600">
-          Unauthorized users cannot access the SUG Accommodation Admin Portal.
-        </p>
-        <button
-          type="button"
-          onClick={() => setActivePage('home')}
-          className="px-5 py-3 min-h-[48px] text-sm font-semibold text-white bg-[#16A34A] hover:bg-[#15803D] rounded-xl"
-        >
-          Return to Marketplace
-        </button>
-      </div>
-    );
-  }
+  const handleOpenPrivateDoc = async (fileName: string, storagePath?: string) => {
+    if (!storagePath) {
+      showToast('info', `Document reference: ${fileName} (no live bucket object attached yet).`);
+      return;
+    }
+    const res = await getPrivateDocumentSignedUrl(storagePath);
+    if (res.signedUrl) {
+      setSignedDocViewer({ title: fileName, signedUrl: res.signedUrl });
+    } else {
+      showToast(
+        'info',
+        res.error || `Private object property-documents/${storagePath} requires an authenticated Supabase admin session.`
+      );
+    }
+  };
 
+  const sugUid = currentUser?.uid ?? '';
   const summary = useMemo(() => summarizeFinancialLedger(bookings), [bookings]);
 
   const pendingLodgesCount = useMemo(
@@ -101,17 +99,32 @@ export function SugAdminDashboard() {
     () =>
       notifications.filter(
         (n) =>
-          n.recipientUid === currentUser.uid ||
+          (sugUid && n.recipientUid === sugUid) ||
           n.recipientRole === 'sug_admin' ||
           n.recipientRole === 'sug_president'
       ),
-    [notifications, currentUser.uid]
+    [notifications, sugUid]
   );
 
-  const unreadNotificationCount = useMemo(
-    () => myNotifications.filter((n) => !n.read).length,
-    [myNotifications]
-  );
+  if (!currentUser || !isSugAdminRole(currentUser.role)) {
+    return (
+      <div className="max-w-3xl mx-auto px-4 py-16 text-center space-y-4">
+        <h1 className="text-2xl font-display font-bold text-[#111827]">
+          SUG Admin Access Restricted
+        </h1>
+        <p className="text-sm text-slate-600">
+          Unauthorized users cannot access the SUG Accommodation Admin Portal.
+        </p>
+        <button
+          type="button"
+          onClick={() => setActivePage('home')}
+          className="px-5 py-3 min-h-[48px] text-sm font-semibold text-white bg-[#16A34A] hover:bg-[#15803D] rounded-xl"
+        >
+          Return to Marketplace
+        </button>
+      </div>
+    );
+  }
 
   const downloadSugReport = () => {
     const csv = generateFinancialCsv(bookings);
@@ -147,75 +160,32 @@ export function SugAdminDashboard() {
     setAnnBody('');
   };
 
-  const tabs: { id: SugTab; label: string; icon: React.ReactNode }[] = [
-    { id: 'overview', label: 'Overview', icon: <LayoutDashboard className="w-4 h-4" /> },
-    {
-      id: 'lodges',
-      label: pendingLodgesCount > 0 ? `Lodge Approval (${pendingLodgesCount})` : 'Lodge Approval',
-      icon: <Building2 className="w-4 h-4" />,
-    },
-    { id: 'bookings', label: 'Bookings & SUG 35%', icon: <ClipboardList className="w-4 h-4" /> },
-    { id: 'disputes', label: 'Complaints Review', icon: <Gavel className="w-4 h-4" /> },
-    {
-      id: 'notifications',
-      label:
-        unreadNotificationCount > 0
-          ? `Notifications (${unreadNotificationCount})`
-          : 'Notifications',
-      icon: <Bell className="w-4 h-4" />,
-    },
-    { id: 'announcements', label: 'SUG Notices', icon: <Megaphone className="w-4 h-4" /> },
-  ];
-
   return (
     <div className="bg-slate-50 min-h-screen text-[#111827]">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 space-y-6">
-        {/* Executive Header */}
-        <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div>
-              <p className="text-xs font-semibold text-[#16A34A] inline-flex items-center gap-1.5">
-                <ShieldCheck className="w-4 h-4" />
-                <span>ABSU Students’ Union Government · SUG Admin Portal</span>
-              </p>
-              <h1 className="text-2xl font-display font-bold text-[#111827] mt-1">
-                SUG Lodge Verification &amp; Oversight
-              </h1>
-              <p className="text-xs text-slate-500 mt-0.5">
-                SUG Admins approve lodges, audit Google Maps pins &amp; room units, monitor 35% SUG commission shares, and review student complaints. Super Admin manages gateway keys, landlord bank edits, and payouts.
-              </p>
-            </div>
-            <div className="flex items-center gap-3 self-start sm:self-auto">
-              <p className="text-xs text-slate-500">
-                Signed in: <strong className="text-[#111827]">{currentUser.fullName}</strong>
-              </p>
-              <button
-                type="button"
-                onClick={logoutUser}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-rose-800 bg-rose-50 border border-rose-200 rounded-xl hover:bg-rose-100"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                <span>Log Out</span>
-              </button>
-            </div>
+        {/* Compact Executive Header */}
+        <div className="bg-white border border-slate-200 rounded-2xl px-6 py-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <p className="text-xs font-semibold text-[#16A34A] inline-flex items-center gap-1.5">
+              <ShieldCheck className="w-4 h-4" />
+              <span>ABSU SUG Admin Portal · {currentUser.fullName}</span>
+            </p>
+            <h1 className="text-2xl font-display font-bold text-[#111827] mt-0.5">
+              {SUG_SECTION_LABELS[tab]}
+            </h1>
           </div>
-
-          <div className="flex items-center gap-2 overflow-x-auto border-t border-slate-100 pt-4">
-            {tabs.map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => setTab(t.id)}
-                className={`inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold rounded-xl whitespace-nowrap shrink-0 ${
-                  tab === t.id
-                    ? 'bg-[#16A34A] text-white'
-                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                }`}
-              >
-                {t.icon}
-                <span>{t.label}</span>
-              </button>
-            ))}
+          <div className="flex items-center gap-3 self-start sm:self-auto">
+            <p className="text-xs text-slate-500">
+              Use <strong className="text-[#111827]">My Dashboard</strong> above to switch sections
+            </p>
+            <button
+              type="button"
+              onClick={logoutUser}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-rose-800 bg-rose-50 border border-rose-200 rounded-xl hover:bg-rose-100 whitespace-nowrap shrink-0"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Log Out</span>
+            </button>
           </div>
         </div>
 
@@ -237,7 +207,7 @@ export function SugAdminDashboard() {
               </div>
               <div className="bg-white border border-green-200 bg-green-50/50 rounded-2xl p-5">
                 <p className="text-xs font-semibold text-[#15803D]">
-                  Total SUG Earnings (35% of {settings.agentCommissionPct}%)
+                  Total SUG Earnings (35% of {settings.agentCommissionPct}% Agent Fee)
                 </p>
                 <p className="text-2xl font-mono font-bold text-[#16A34A] tabular-nums mt-1">
                   {formatNairaFromKobo(summary.totalSugAllocationKobo)}
@@ -255,25 +225,32 @@ export function SugAdminDashboard() {
               <h2 className="text-base font-display font-bold text-[#111827]">
                 Recent SUG Verification &amp; Oversight Activity
               </h2>
-              <div className="divide-y divide-slate-100 text-xs">
-                {auditLogs.slice(0, 6).map((log) => (
-                  <div
-                    key={log.logId}
-                    className="py-2.5 flex flex-col sm:flex-row sm:justify-between gap-1"
-                  >
-                    <div>
-                      <span className="font-mono font-semibold text-[#15803D]">{log.action}</span>{' '}
-                      <span className="text-slate-700">— {log.summary}</span>
+              {auditLogs.length === 0 ? (
+                <p className="text-sm text-slate-500">No verification activity recorded yet.</p>
+              ) : (
+                <div className="divide-y divide-slate-100 text-xs">
+                  {auditLogs.slice(0, 6).map((log) => (
+                    <div
+                      key={log.logId}
+                      className="py-2.5 flex flex-col sm:flex-row sm:justify-between gap-1"
+                    >
+                      <div>
+                        <span className="font-mono font-semibold text-[#15803D]">{log.action}</span>{' '}
+                        <span className="text-slate-700">— {log.summary}</span>
+                      </div>
+                      <span className="font-mono text-slate-400 shrink-0">
+                        {log.actorName} · {log.createdAt.slice(0, 16).replace('T', ' ')}
+                      </span>
                     </div>
-                    <span className="font-mono text-slate-400 shrink-0">
-                      {log.actorName} · {log.createdAt.slice(0, 16).replace('T', ' ')}
-                    </span>
-                  </div>
-                ))}
-              </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         )}
+
+        {/* AGENT MANAGEMENT (INVITATION ONLY) */}
+        {tab === 'agents' && <AgentManagementPanel />}
 
         {/* LODGE APPROVAL QUEUE */}
         {tab === 'lodges' && (
@@ -286,6 +263,9 @@ export function SugAdminDashboard() {
                 Verify photos, GPS entrance coordinates, room inventory, rent, and landlord/caretaker contacts before approving.
               </p>
             </div>
+            {properties.length === 0 ? (
+              <p className="text-sm text-slate-500">No lodges submitted for verification yet.</p>
+            ) : (
             <div className="space-y-4">
               {properties.map((p) => (
                 <div
@@ -316,7 +296,7 @@ export function SugAdminDashboard() {
                         {p.locationArea} · {p.category} · Agent: <strong>{p.agentName}</strong> · Rooms: {p.rooms?.length || p.availableRooms} units
                       </p>
                       <p className="font-mono text-[#111827] tabular-nums">
-                        Annual Rent: {formatNairaFromKobo(p.yearlyRentKobo)} · {settings.agentCommissionPct}% Commission:{' '}
+                        Annual Rent: {formatNairaFromKobo(p.yearlyRentKobo)} · {settings.agentCommissionPct}% Agent Fee:{' '}
                         {formatNairaFromKobo(p.agentCommissionKobo)}
                       </p>
                       <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 grid sm:grid-cols-2 gap-2">
@@ -351,6 +331,32 @@ export function SugAdminDashboard() {
                             />
                           ))}
                       </div>
+                      <div className="bg-emerald-50/60 border border-emerald-200 rounded-xl p-3 space-y-1.5">
+                        <p className="font-bold text-[#15803D] flex items-center gap-1.5">
+                          <Lock className="w-3.5 h-3.5" />
+                          <span>Private Verification Documents (property-documents)</span>
+                        </p>
+                        {p.propertyDocuments && p.propertyDocuments.length > 0 ? (
+                          <div className="flex flex-wrap gap-2">
+                            {p.propertyDocuments.map((doc) => (
+                              <button
+                                key={doc.id}
+                                type="button"
+                                onClick={() => void handleOpenPrivateDoc(doc.fileName, doc.storagePath)}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-white border border-emerald-300 rounded-lg font-semibold text-[#111827] hover:border-[#16A34A]"
+                              >
+                                <FileText className="w-3.5 h-3.5 text-[#16A34A]" />
+                                <span>{doc.fileName}</span>
+                                <ExternalLink className="w-3 h-3 text-slate-400" />
+                              </button>
+                            ))}
+                          </div>
+                        ) : (
+                          <p className="text-slate-600">
+                            Authorization Ref: <span className="font-mono">{p.landlordAuthorizationDoc}</span>
+                          </p>
+                        )}
+                      </div>
                     </div>
 
                     <div className="flex flex-wrap gap-2 shrink-0">
@@ -383,6 +389,7 @@ export function SugAdminDashboard() {
                 </div>
               ))}
             </div>
+            )}
           </div>
         )}
 
@@ -392,10 +399,10 @@ export function SugAdminDashboard() {
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
                 <h2 className="text-lg font-display font-bold text-[#111827]">
-                  Bookings &amp; SUG 35% Commission Ledger
+                  Bookings &amp; SUG 35% Agent Fee Ledger
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Read-only oversight of room bookings, direct rent verification status, and SUG 35% commission share.
+                  Read-only oversight of room bookings, direct rent verification status, and SUG 35% Agent Fee share.
                 </p>
               </div>
               <button
@@ -429,6 +436,9 @@ export function SugAdminDashboard() {
               </div>
             </div>
 
+            {bookings.length === 0 ? (
+              <p className="text-sm text-slate-500">No bookings recorded yet.</p>
+            ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead>
@@ -463,6 +473,7 @@ export function SugAdminDashboard() {
                 </tbody>
               </table>
             </div>
+            )}
           </div>
         )}
 
@@ -584,7 +595,7 @@ export function SugAdminDashboard() {
                 openPropertyDetails(target.propertyId);
               } else {
                 const mapped = target.section === 'complaints' ? 'disputes' : target.section;
-                setTab(mapped as SugTab);
+                setTab(mapped as SugSection);
               }
             }}
           />
@@ -626,6 +637,54 @@ export function SugAdminDashboard() {
               Publish Notice
             </button>
           </form>
+        )}
+
+        {tab === 'support' && (
+          <div className="space-y-5">
+            <div className="bg-white border border-slate-200 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-display font-bold text-[#111827]">
+                  SUG Customer Support Workspace
+                </h2>
+                <p className="text-xs text-slate-600">
+                  Manage escalated SUG accommodation tickets or review your own submitted escalations to Technicians.
+                </p>
+              </div>
+              <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl">
+                <button
+                  type="button"
+                  onClick={() => setSupportViewMode('queue')}
+                  className={`px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                    supportViewMode === 'queue'
+                      ? 'bg-white text-[#111827] shadow-sm'
+                      : 'text-slate-600 hover:text-[#111827]'
+                  }`}
+                >
+                  SUG Support Queue
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSupportViewMode('mine')}
+                  className={`px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                    supportViewMode === 'mine'
+                      ? 'bg-white text-[#111827] shadow-sm'
+                      : 'text-slate-600 hover:text-[#111827]'
+                  }`}
+                >
+                  My Submitted Requests
+                </button>
+              </div>
+            </div>
+
+            {supportViewMode === 'queue' ? (
+              <SupportInboxPanel mode="sug_queue" />
+            ) : (
+              <MySupportRequestsPanel
+                title="My Submitted Requests to Technician Support"
+                subtitle="Track issues you personally escalated to the Technical Team."
+              />
+            )}
+          </div>
         )}
       </div>
 
@@ -675,6 +734,37 @@ export function SugAdminDashboard() {
               </button>
             </div>
           </form>
+        </div>
+      )}
+      {signedDocViewer && (
+        <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-lg w-full p-6 space-y-4 border border-slate-200">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-display font-bold text-[#111827] flex items-center gap-2">
+                <Lock className="w-4 h-4 text-[#16A34A]" />
+                <span>Private Document — {signedDocViewer.title}</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => setSignedDocViewer(null)}
+                className="text-xs font-semibold text-slate-600 hover:text-[#111827]"
+              >
+                Close
+              </button>
+            </div>
+            <p className="text-xs text-slate-600">
+              Temporary signed URL valid for 120 seconds. Do not share externally.
+            </p>
+            <a
+              href={signedDocViewer.signedUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-2 px-4 py-2.5 bg-[#16A34A] text-white text-xs font-bold rounded-xl"
+            >
+              <ExternalLink className="w-4 h-4" />
+              <span>Open Signed Document</span>
+            </a>
+          </div>
         </div>
       )}
     </div>

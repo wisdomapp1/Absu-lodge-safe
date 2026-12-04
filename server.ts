@@ -31,19 +31,40 @@ import type {
   PlatformSettings,
   RoomReservation,
   RoomUnit,
+  TransactionRecord,
   UserRole,
 } from './src/domain/types.ts';
+import { GoogleGenAI, Type } from '@google/genai';
+import { createClient } from '@supabase/supabase-js';
 import {
-  SEED_BANK_CHANGE_REQUESTS,
-  SEED_BOOKINGS,
-  SEED_COMMISSION_ALLOCATIONS,
-  SEED_CONFIRMATION_TOKENS,
-  SEED_LANDLORDS,
-  SEED_NOTIFICATION_LOGS,
-  SEED_PAYMENT_EVENTS,
-  SEED_PROPERTIES,
-  SEED_RESERVATIONS,
-} from './src/data/seedData.ts';
+  EXISTING_STORAGE_BUCKET_NAMES,
+  type UploadTargetKind,
+  validateStorageFile,
+} from './src/domain/storage.ts';
+import { resolveServerAuthIdentity } from './src/domain/authRole.ts';
+import {
+  buildVerifiedPlatformPolicyBrief,
+  canViewerAccessTicket,
+  canViewerManageTicket,
+  filterVisibleTicketMessages,
+  formatTicketEscalationMessage,
+  generateSupportTicketNumber,
+  getRoleDisplayLabel,
+  resolveQueueAndPriority,
+  SUPPORT_CATEGORIES,
+  SUPPORT_PRIORITIES,
+  SUPPORT_QUEUES,
+  SUPPORT_STATUSES,
+} from './src/domain/support.ts';
+import type {
+  SupportCategory,
+  SupportMessage,
+  SupportPriority,
+  SupportQueue,
+  SupportStatus,
+  SupportTicket,
+} from './src/domain/types.ts';
+import { isSugAdminRole, isSuperAdminRole } from './src/domain/types.ts';
 
 const PORT = 3000;
 const PAYSTACK_SECRET = process.env.PAYSTACK_SECRET_KEY || '';
@@ -51,16 +72,235 @@ const TEST_WEBHOOK_SECRET =
   process.env.PAYSTACK_WEBHOOK_SECRET || 'absu_lodgesafe_test_webhook_secret';
 
 let serverSettings: PlatformSettings = { ...DEFAULT_PLATFORM_SETTINGS };
-const serverLandlords: LandlordRecord[] = [...SEED_LANDLORDS];
-const serverBankChangeRequests: LandlordBankChangeRequest[] = [...SEED_BANK_CHANGE_REQUESTS];
-const serverRooms: RoomUnit[] = SEED_PROPERTIES.flatMap((p) => p.rooms || []);
-const serverReservations: RoomReservation[] = [...SEED_RESERVATIONS];
-const serverBookings: BookingRecord[] = [...SEED_BOOKINGS];
-const serverConfirmationTokens: LandlordConfirmationTokenRecord[] = [...SEED_CONFIRMATION_TOKENS];
-const serverAllocations: CommissionAllocation[] = [...SEED_COMMISSION_ALLOCATIONS];
-const serverNotificationLogs: NotificationDeliveryLog[] = [...SEED_NOTIFICATION_LOGS];
-const serverWebhookEvents: PaymentEventLog[] = [...SEED_PAYMENT_EVENTS];
-let bookingSeq = serverBookings.length + 1;
+const serverLandlords: LandlordRecord[] = [];
+const serverBankChangeRequests: LandlordBankChangeRequest[] = [];
+const serverRooms: RoomUnit[] = [];
+const serverReservations: RoomReservation[] = [];
+const serverBookings: BookingRecord[] = [];
+const serverConfirmationTokens: LandlordConfirmationTokenRecord[] = [];
+const serverAllocations: CommissionAllocation[] = [];
+const serverNotificationLogs: NotificationDeliveryLog[] = [];
+const serverWebhookEvents: PaymentEventLog[] = [];
+const serverTransactions: TransactionRecord[] = [];
+const bookingLandlordMeta = new Map<
+  string,
+  {
+    landlordId?: string;
+    landlordName?: string;
+    landlordPhone?: string;
+    bankName?: string;
+    accountName?: string;
+    accountNumber?: string;
+  }
+>();
+let bookingSeq = 1;
+let supportTicketSeq = 1;
+const serverSupportTickets: SupportTicket[] = [];
+const serverSupportMessages: SupportMessage[] = [];
+const serverSupportConversations: {
+  id: string;
+  userId?: string | null;
+  userRole: UserRole | 'guest';
+  sessionKey: string;
+  messages: { role: 'user' | 'assistant'; content: string }[];
+  escalatedTicketId?: string | null;
+  createdAt: string;
+}[] = [];
+
+const SUPPORT_MODEL_ID = 'gemini-4-hydrogen';
+
+function isGeminiConfigured(): boolean {
+  const key = (process.env.GEMINI_API_KEY || '').trim();
+  return Boolean(key && !key.includes('YOUR_') && !key.includes('MY_') && key.length > 10);
+}
+
+interface ResolvedSupportActor {
+  uid: string | null;
+  role: UserRole | 'guest';
+  fullName: string;
+  email: string;
+  isDemo: boolean;
+  bearerToken?: string;
+}
+
+async function resolveSupportActorFromRequest(
+  req: express.Request
+): Promise<ResolvedSupportActor> {
+  const authHeader = String(req.headers.authorization || '').trim();
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+
+  if (bearer) {
+    const supabaseUrl = process.env.SUPABASE_URL || 'https://jjidjcnyknoavmefrrpi.supabase.co';
+    const anonKey =
+      process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || '';
+    if (supabaseUrl && anonKey && !anonKey.includes('YOUR_')) {
+      try {
+        const userClient = createClient(supabaseUrl, anonKey, {
+          global: { headers: { Authorization: `Bearer ${bearer}` } },
+        });
+        const { data: userData, error: userErr } = await userClient.auth.getUser();
+        if (!userErr && userData?.user) {
+          const [rolesRes, profileRes] = await Promise.all([
+            userClient
+              .from('user_roles')
+              .select('role, is_active, office_title')
+              .eq('user_id', userData.user.id),
+            userClient
+              .from('profiles')
+              .select('full_name, email, is_active, office_title')
+              .eq('id', userData.user.id)
+              .maybeSingle(),
+          ]);
+          const identity = resolveServerAuthIdentity({
+            roleRows: rolesRes.data,
+            roleError: rolesRes.error,
+            profileRow: profileRes.data,
+            profileError: profileRes.error,
+          });
+          if (identity.ok && identity.isActive && identity.role) {
+            return {
+              uid: userData.user.id,
+              role: identity.role,
+              fullName: String(
+                profileRes.data?.full_name ||
+                  userData.user.user_metadata?.full_name ||
+                  userData.user.email?.split('@')[0] ||
+                  'ABSU Member'
+              ),
+              email: String(profileRes.data?.email || userData.user.email || ''),
+              isDemo: false,
+              bearerToken: bearer,
+            };
+          }
+        }
+      } catch {
+        // Fall through to guest if token check fails
+      }
+    }
+    return {
+      uid: null,
+      role: 'guest',
+      fullName: 'ABSU Visitor',
+      email: '',
+      isDemo: false,
+    };
+  }
+
+  const demoUid = String(req.headers['x-absu-demo-uid'] || req.body?.demoActor?.uid || '').trim();
+  const demoRole = String(req.headers['x-absu-demo-role'] || req.body?.demoActor?.role || '').trim();
+  const validDemoRoles: UserRole[] = [
+    'student',
+    'agent',
+    'sug_admin',
+    'sug_president',
+    'super_admin',
+    'tech_manager',
+    'tech_admin',
+  ];
+  if (demoUid.startsWith('demo_') && validDemoRoles.includes(demoRole as UserRole)) {
+    const demoName = String(
+      req.headers['x-absu-demo-name'] || req.body?.demoActor?.fullName || 'ABSU Sandbox User'
+    ).trim();
+    const demoEmail = String(
+      req.headers['x-absu-demo-email'] ||
+        req.body?.demoActor?.email ||
+        `${demoUid}@absulodgesafe.ng`
+    ).trim();
+    return {
+      uid: demoUid,
+      role: demoRole as UserRole,
+      fullName: demoName || 'ABSU Sandbox User',
+      email: demoEmail,
+      isDemo: true,
+    };
+  }
+
+  return {
+    uid: null,
+    role: 'guest',
+    fullName:
+      String(req.body?.guestName || req.headers['x-absu-guest-name'] || 'ABSU Visitor').trim() ||
+      'ABSU Visitor',
+    email: String(req.body?.guestEmail || req.headers['x-absu-guest-email'] || '').trim(),
+    isDemo: false,
+  };
+}
+
+function createServerSupportTicketRecord(params: {
+  actor: ResolvedSupportActor;
+  subject: string;
+  question: string;
+  aiConversationSummary: string;
+  category?: string;
+  requestedPriority?: SupportPriority;
+  relatedBookingRef?: string;
+  relatedPropertyId?: string;
+  escalationReason?: string;
+}): { ticket: SupportTicket; messages: SupportMessage[]; confirmationMessage: string } {
+  const now = new Date().toISOString();
+  const routed = resolveQueueAndPriority({
+    category: params.category,
+    question: `${params.subject} ${params.question}`,
+    userRole: params.actor.role,
+    requestedPriority: params.requestedPriority,
+  });
+  const ticketNumber = generateSupportTicketNumber(supportTicketSeq++);
+  const ticketId = `sup_${crypto.randomUUID().slice(0, 10)}`;
+
+  const ticket: SupportTicket = {
+    ticketId,
+    ticketNumber,
+    userId: params.actor.uid,
+    userName: params.actor.fullName,
+    userEmail: params.actor.email || 'visitor@absulodgesafe.ng',
+    userRole: params.actor.role,
+    subject: params.subject.trim().slice(0, 160),
+    originalQuestion: params.question.trim(),
+    aiConversationSummary: params.aiConversationSummary.trim(),
+    category: routed.category,
+    priority: routed.priority,
+    status: 'New',
+    assignedQueue: routed.assignedQueue,
+    assignedAdminId: null,
+    assignedAdminName: null,
+    unreadByUser: false,
+    unreadByStaff: true,
+    relatedBookingRef: params.relatedBookingRef || undefined,
+    relatedPropertyId: params.relatedPropertyId || undefined,
+    escalationReason: params.escalationReason || 'Escalated for Customer Support assistance.',
+    createdAt: now,
+    updatedAt: now,
+    resolvedAt: null,
+  };
+
+  const confirmationMessage = formatTicketEscalationMessage(ticketNumber);
+  const userMsg: SupportMessage = {
+    messageId: `supm_${crypto.randomUUID().slice(0, 10)}`,
+    ticketId,
+    senderId: params.actor.uid,
+    senderName: params.actor.fullName,
+    senderRole: params.actor.role,
+    senderType: 'user',
+    body: params.question.trim(),
+    isInternal: false,
+    createdAt: now,
+  };
+  const aiMsg: SupportMessage = {
+    messageId: `supm_${crypto.randomUUID().slice(0, 10)}`,
+    ticketId,
+    senderId: null,
+    senderName: 'ABSU LodgeSafe Assistant',
+    senderRole: 'ai',
+    senderType: 'ai',
+    body: confirmationMessage,
+    isInternal: false,
+    createdAt: new Date(Date.now() + 10).toISOString(),
+  };
+
+  serverSupportTickets.unshift(ticket);
+  serverSupportMessages.push(userMsg, aiMsg);
+  return { ticket, messages: [userMsg, aiMsg], confirmationMessage };
+}
 
 function releaseExpiredReservationsSync() {
   const nowMs = Date.now();
@@ -111,9 +351,6 @@ async function startServer() {
         !process.env.SUPABASE_SERVICE_ROLE_KEY.includes('YOUR_')
     );
     const paystackConfigured = Boolean(PAYSTACK_SECRET && !PAYSTACK_SECRET.includes('YOUR_'));
-    const cloudinaryServerConfigured = Boolean(
-      process.env.CLOUDINARY_API_KEY && process.env.CLOUDINARY_API_SECRET
-    );
     const mapsServerKeyConfigured = Boolean(
       process.env.GOOGLE_MAPS_API_KEY || process.env.VITE_GOOGLE_MAPS_API_KEY
     );
@@ -122,12 +359,45 @@ async function startServer() {
       service: 'absu-lodgesafe-api',
       supabaseProjectRef: 'jjidjcnyknoavmefrrpi',
       supabaseConfigured: supabaseServerConfigured,
+      supabaseStorageConfigured: supabaseServerConfigured,
+      supabaseStorageBuckets: EXISTING_STORAGE_BUCKET_NAMES,
       paystackSecretConfigured: paystackConfigured,
-      cloudinaryServerConfigured,
       mapsServerKeyConfigured,
       paymentMode: paystackConfigured ? 'paystack_test' : serverSettings.paymentMode,
       timestamp: new Date().toISOString(),
     });
+  });
+
+  // Backend validation for Supabase Storage uploads across the 5 existing buckets
+  app.post('/api/storage/validate-upload', rateLimit(120), (req, res) => {
+    const { fileName, mimeType, sizeBytes, kind } = req.body || {};
+    const validKinds: UploadTargetKind[] = [
+      'lodge_photo',
+      'room_photo',
+      'walkthrough_video',
+      'road_photo',
+      'road_video',
+      'property_document',
+    ];
+    if (!validKinds.includes(kind)) {
+      return res.status(400).json({ valid: false, error: 'Unsupported storage upload kind.' });
+    }
+    const result = validateStorageFile(
+      {
+        name: String(fileName || ''),
+        type: String(mimeType || ''),
+        size: Number(sizeBytes || 0),
+      },
+      kind
+    );
+    if (!result.valid) {
+      return res.status(400).json(result);
+    }
+    return res.json(result);
+  });
+
+  app.get('/api/transactions', rateLimit(60), (_req, res) => {
+    res.json({ transactions: serverTransactions });
   });
 
   // Authoritative server-side kobo calculation for Direct Online Booking
@@ -267,6 +537,12 @@ async function startServer() {
         agentUid,
         agentName,
         agentPhone,
+        landlordId,
+        landlordName,
+        landlordPhone,
+        landlordBankName,
+        landlordAccountName,
+        landlordAccountNumber,
         yearlyRentKobo,
         inspectionDate,
         inspectionRequested,
@@ -282,17 +558,25 @@ async function startServer() {
         return res.status(400).json({ error: 'Missing required booking initialization fields.' });
       }
 
-      const prop = SEED_PROPERTIES.find((p) => p.propertyId === propertyId);
       const room = serverRooms.find((r) => r.roomId === roomId);
       if (room && room.status === 'Occupied') {
         return res.status(409).json({ error: `${room.roomNumber} is already occupied.` });
       }
 
-      const effectiveRentKobo = room?.yearlyRentKobo || Number(yearlyRentKobo) || prop?.yearlyRentKobo;
+      const effectiveRentKobo = room?.yearlyRentKobo || Number(yearlyRentKobo);
       const breakdown = calculateDirectBookingBreakdown(Number(effectiveRentKobo), serverSettings);
       const bookingReference = generateBookingReference(bookingSeq++);
       const bookingId = `bk_${crypto.randomUUID().slice(0, 8)}`;
       const now = new Date().toISOString();
+
+      bookingLandlordMeta.set(bookingReference, {
+        landlordId: landlordId ? String(landlordId) : undefined,
+        landlordName: landlordName ? String(landlordName) : undefined,
+        landlordPhone: landlordPhone ? String(landlordPhone) : undefined,
+        bankName: landlordBankName ? String(landlordBankName) : undefined,
+        accountName: landlordAccountName ? String(landlordAccountName) : undefined,
+        accountNumber: landlordAccountNumber ? String(landlordAccountNumber) : undefined,
+      });
 
       const newBooking: BookingRecord = {
         bookingId,
@@ -306,7 +590,7 @@ async function startServer() {
         agentPhone: agentPhone || '',
         propertyId,
         propertyTitle: propertyTitle || 'ABSU Lodge',
-        propertyRoomType: room?.roomType || prop?.category,
+        propertyRoomType: room?.roomType,
         roomId: roomId || undefined,
         roomNumber: roomNumber || room?.roomNumber || 'Room Unit',
         reservationId: reservationId || undefined,
@@ -439,9 +723,9 @@ async function startServer() {
     }
 
     const splitAt = computeSplitAtIso(now, serverSettings.holdDurationHours);
-    const prop = SEED_PROPERTIES.find((p) => p.propertyId === booking.propertyId);
+    const meta = bookingLandlordMeta.get(booking.bookingReference);
     const landlord = serverLandlords.find(
-      (l) => l.landlordId === prop?.landlordId || l.agentUid === booking.agentUid
+      (l) => (meta?.landlordId && l.landlordId === meta.landlordId) || l.agentUid === booking.agentUid
     );
 
     booking.status = 'Awaiting Direct Rent Transfer';
@@ -450,17 +734,19 @@ async function startServer() {
     booking.paidAt = now;
     booking.splitAt = splitAt;
     booking.updatedAt = now;
-    booking.landlordBankUnlocked = {
-      landlordId: landlord?.landlordId,
-      bankName: landlord?.bankName || 'First Bank of Nigeria',
-      accountName: landlord?.accountName || prop?.landlordName || 'Verified Lodge Landlord',
-      accountNumber: landlord?.accountNumber || '3048192044',
-      landlordName: landlord?.fullName || prop?.landlordName || 'Verified Lodge Landlord',
-      expectedRentKobo: booking.breakdown.yearlyRentKobo,
-      unlockedAt: now,
-    };
+    if (landlord || meta?.accountNumber) {
+      booking.landlordBankUnlocked = {
+        landlordId: landlord?.landlordId || meta?.landlordId,
+        bankName: landlord?.bankName || meta?.bankName || '',
+        accountName: landlord?.accountName || meta?.accountName || '',
+        accountNumber: landlord?.accountNumber || meta?.accountNumber || '',
+        landlordName: landlord?.fullName || meta?.landlordName || 'Verified Landlord',
+        expectedRentKobo: booking.breakdown.yearlyRentKobo,
+        unlockedAt: now,
+      };
+    }
 
-    // Record 4 transparent commission + infrastructure allocations
+    // Record 4 transparent Agent Fee + Inspection Fee allocations
     serverAllocations.unshift(
       {
         allocationId: `alloc_${crypto.randomUUID().slice(0, 6)}`,
@@ -496,7 +782,7 @@ async function startServer() {
         allocationId: `alloc_${crypto.randomUUID().slice(0, 6)}`,
         bookingReference: booking.bookingReference,
         beneficiaryType: 'infrastructure',
-        beneficiaryName: 'Platform Infrastructure Fee Account',
+        beneficiaryName: 'Inspection Fee Account',
         percentageApplied: 100,
         amountKobo: booking.breakdown.infrastructureFeeKobo,
         payoutStatus: 'allocated',
@@ -515,7 +801,40 @@ async function startServer() {
     });
     serverWebhookEvents.unshift(result.logEntry);
 
-    return res.json({ verified: true, duplicate: result.duplicate, booking });
+    const existingTxnIdx = serverTransactions.findIndex(
+      (t) => t.paystackReference === (booking.paystackReference || bookingReference)
+    );
+    const verifiedTransaction: TransactionRecord = {
+      transactionId:
+        existingTxnIdx >= 0
+          ? serverTransactions[existingTxnIdx].transactionId
+          : `txn_${crypto.randomUUID().slice(0, 8)}`,
+      bookingId: booking.bookingId,
+      bookingReference: booking.bookingReference,
+      studentUid: booking.studentUid,
+      propertyId: booking.propertyId,
+      paystackReference: booking.paystackReference || bookingReference,
+      paymentChannel: 'paystack',
+      amountKobo: booking.breakdown.totalPayableKobo,
+      currency: 'NGN',
+      status: 'held',
+      verifiedByServer: true,
+      paystackVerifiedAt: now,
+      createdAt: existingTxnIdx >= 0 ? serverTransactions[existingTxnIdx].createdAt : now,
+      updatedAt: now,
+    };
+    if (existingTxnIdx >= 0) {
+      serverTransactions[existingTxnIdx] = verifiedTransaction;
+    } else {
+      serverTransactions.unshift(verifiedTransaction);
+    }
+
+    return res.json({
+      verified: true,
+      duplicate: result.duplicate,
+      booking,
+      transaction: verifiedTransaction,
+    });
   });
 
   // Student submits Direct Rent Transfer Reference & Proof -> Freezes lock + creates single-use Landlord Confirmation Token
@@ -570,7 +889,7 @@ async function startServer() {
       }
     }
 
-    const prop = SEED_PROPERTIES.find((p) => p.propertyId === booking.propertyId);
+    const meta = bookingLandlordMeta.get(booking.bookingReference);
     const landlord = serverLandlords.find(
       (l) => l.landlordId === booking.landlordBankUnlocked?.landlordId
     );
@@ -588,8 +907,8 @@ async function startServer() {
       transferDate: report.transferDate,
       depositorName: report.depositorName,
       studentName: booking.studentName,
-      landlordName: landlord?.fullName || prop?.landlordName || 'Verified Landlord',
-      landlordPhone: landlord?.phone || prop?.landlordPhone || '+2348039001122',
+      landlordName: landlord?.fullName || meta?.landlordName || 'Verified Landlord',
+      landlordPhone: landlord?.phone || meta?.landlordPhone || '',
       expiresAt,
       createdAt: now,
     };
@@ -744,18 +1063,51 @@ async function startServer() {
     if (!address) {
       return res.status(400).json({ error: 'address query parameter is required.' });
     }
-    const mapsKey = process.env.GOOGLE_MAPS_API_KEY || process.env.VITE_GOOGLE_MAPS_API_KEY || '';
-    if (!mapsKey || mapsKey.includes('YOUR_') || mapsKey.includes('MY_')) {
-      // Return deterministic Uturu fallback suggestions if server key unavailable
-      return res.json({
+
+    const resolveUturuFallback = (queryText: string) => {
+      const q = queryText.toLowerCase();
+      let lat = 5.8266;
+      let lng = 7.3958;
+      let axisLabel = 'ABSU Main Gate Axis, Uturu';
+
+      if (q.includes('miracle') || q.includes('absu gate')) {
+        lat = 5.8304;
+        lng = 7.3911;
+        axisLabel = 'Miracle Avenue / ABSU Gate, Uturu';
+      } else if (q.includes('school gate')) {
+        lat = 5.8256;
+        lng = 7.3948;
+        axisLabel = 'School Gate Axis, Uturu';
+      } else if (q.includes('okigwe')) {
+        lat = 5.834;
+        lng = 7.386;
+        axisLabel = 'Okigwe Road Link, Uturu';
+      } else if (q.includes('back gate') || q.includes('chancellor')) {
+        lat = 5.8229;
+        lng = 7.3992;
+        axisLabel = 'Back Gate Axis, Uturu';
+      } else if (q.includes('inside school') || q.includes('campus')) {
+        lat = 5.8275;
+        lng = 7.3965;
+        axisLabel = 'Inside ABSU Campus Axis, Uturu';
+      }
+
+      return {
+        status: 'OK',
         mode: 'uturu_landmark_fallback',
+        fallbackUsed: true,
         results: [
           {
-            formatted_address: `${address}, ABSU Uturu Axis, Abia State, Nigeria`,
-            geometry: { location: { lat: 5.8266, lng: 7.3958 } },
+            formatted_address: `${queryText}, ${axisLabel}, Abia State, Nigeria`,
+            geometry: { location: { lat, lng } },
           },
         ],
-      });
+      };
+    };
+
+    const mapsKey = process.env.GOOGLE_MAPS_API_KEY || process.env.VITE_GOOGLE_MAPS_API_KEY || '';
+    if (!mapsKey || mapsKey.includes('YOUR_') || mapsKey.includes('MY_')) {
+      return res.json(resolveUturuFallback(address));
     }
     try {
       const url = `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(
@@ -769,9 +1121,15 @@ async function startServer() {
           quotaExceeded: true,
         });
       }
+      if (!upstream.ok || (data?.status && data.status !== 'OK' && data.status !== 'ZERO_RESULTS')) {
+        return res.json(resolveUturuFallback(address));
+      }
+      if (!Array.isArray(data?.results) || data.results.length === 0) {
+        return res.json(resolveUturuFallback(address));
+      }
       return res.json(data);
-    } catch (err: any) {
-      return res.status(502).json({ error: err?.message || 'Geocoding request failed.' });
+    } catch {
+      return res.json(resolveUturuFallback(address));
     }
   });
 
@@ -852,6 +1210,33 @@ async function startServer() {
     if (!result.accepted) {
       return res.status(401).json({ error: 'Invalid webhook signature.', logEntry: result.logEntry });
     }
+
+    if (result.accepted && !result.duplicate && eventType === 'charge.success') {
+      const bk = serverBookings.find((b) => b.bookingReference === bookingReference);
+      if (bk) {
+        const now = new Date().toISOString();
+        const ref = bk.paystackReference || bookingReference;
+        if (!serverTransactions.some((t) => t.paystackReference === ref)) {
+          serverTransactions.unshift({
+            transactionId: `txn_${crypto.randomUUID().slice(0, 8)}`,
+            bookingId: bk.bookingId,
+            bookingReference: bk.bookingReference,
+            studentUid: bk.studentUid,
+            propertyId: bk.propertyId,
+            paystackReference: ref,
+            paymentChannel: 'paystack',
+            amountKobo: Number(amountKobo || bk.breakdown.totalPayableKobo),
+            currency: 'NGN',
+            status: 'held',
+            verifiedByServer: true,
+            paystackVerifiedAt: now,
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
+      }
+    }
+
     return res.json({
       accepted: true,
       duplicateIgnored: result.duplicate,
@@ -949,6 +1334,405 @@ async function startServer() {
     res.setHeader('Content-Type', 'application/vnd.ms-excel; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="absu-lodgesafe-financial-report.xls"');
     res.send(csv);
+  });
+
+  // --- AI CUSTOMER CARE & HUMAN SUPPORT SYSTEM ENDPOINTS ---
+  app.get('/api/support/status', (_req, res) => {
+    res.json({
+      aiConfigured: isGeminiConfigured(),
+      model: SUPPORT_MODEL_ID,
+      queues: SUPPORT_QUEUES,
+      categories: SUPPORT_CATEGORIES,
+    });
+  });
+
+  app.post('/api/support/chat', rateLimit(45), async (req, res) => {
+    if (!isGeminiConfigured()) {
+      return res.status(503).json({
+        error:
+          'ABSU LodgeSafe AI Assistant requires GEMINI_API_KEY configured on the server. Please use Speak to Support to send your question directly to our Customer Support Team.',
+        aiConfigured: false,
+      });
+    }
+
+    const message = String(req.body?.message || '').trim();
+    if (!message) {
+      return res.status(400).json({ error: 'Message text is required.' });
+    }
+
+    const actor = await resolveSupportActorFromRequest(req);
+    const historyRaw: unknown[] = Array.isArray(req.body?.history) ? req.body.history.slice(-10) : [];
+    const history: { role: 'user' | 'assistant'; content: string }[] = historyRaw
+      .filter(
+        (h: unknown): h is { role: 'user' | 'assistant'; content: string } =>
+          Boolean(h && typeof h === 'object' && 'content' in h && 'role' in h)
+      )
+      .map((h: { role: 'user' | 'assistant'; content: string }) => ({
+        role: h.role === 'assistant' ? 'assistant' : 'user',
+        content: String(h.content || '').slice(0, 1200),
+      }));
+
+    const scopedContext = String(req.body?.scopedContext || '').slice(0, 3000);
+    const sessionKey = String(req.body?.sessionKey || crypto.randomUUID());
+
+    const systemInstruction = [
+      'You are "ABSU LodgeSafe Assistant", the official Customer Care AI for ABSU LodgeSafe (Abia State University, Uturu student accommodation marketplace).',
+      buildVerifiedPlatformPolicyBrief(serverSettings),
+      `CURRENT AUTHENTICATED ROLE SCOPE: ${getRoleDisplayLabel(actor.role)} (${actor.role}) | User: ${actor.fullName}`,
+      scopedContext ? `SCOPED WORKSPACE CONTEXT:\n${scopedContext}` : '',
+      'STRICT ROLE & PRIVACY RULES:',
+      '- Visitors/Guests: Only public marketplace rules and how-to guidance. Never expose any user records.',
+      '- Students: Can only reference their own scoped bookings/disputes/transactions provided above. NEVER reveal landlord bank account numbers (NUBANs), agent NINs, or other students\' records.',
+      '- Lodge Agents: Help with lodge uploads across the 5 Supabase Storage buckets (lodge-images, room-images, lodge-videos, road-media, property-documents), SUG approval pipeline, 40% Agent Fee, and locked landlord bank change rules. Never bypass SUG/admin approval.',
+      '- SUG Administrators: Help with SUG dashboard, lodge approvals, 35% SUG share monitoring, agent invitations, complaints review, and SUG support queue. NEVER expose Technician-only webhook logs, server secrets, API keys, or non-SUG internal tickets.',
+      '- Technicians / Super Admins: Full operational & diagnostics guidance. NEVER output secrets, API keys, or credentials.',
+      'ESCALATION POLICY:',
+      'Set "shouldEscalate": true whenever ANY of these occur:',
+      '1. The user explicitly asks for a human, Customer Support, admin, or escalation.',
+      '2. Payment deducted without confirmation, double charge, missing Paystack receipt, or financial mismatch.',
+      '3. Booking dispute, room unavailable after payment, landlord refusing rent confirmation, agent misconduct, or fraud/scam report.',
+      '4. Account lockout, verification failure, login/role permission error, technical error/bug, or request for manual admin override/refund.',
+      '5. You cannot answer accurately and honestly from verified ABSU LodgeSafe policy facts and the provided context.',
+      'Keep "reply" clear, structured, polite, and free of speculation.',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    try {
+      const ai = new GoogleGenAI({
+        apiKey: process.env.GEMINI_API_KEY,
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      });
+
+      const contents = [
+        ...history.map((h) => ({
+          role: h.role === 'assistant' ? 'model' : 'user',
+          parts: [{ text: h.content }],
+        })),
+        { role: 'user', parts: [{ text: message }] },
+      ];
+
+      const response = await ai.models.generateContent({
+        model: SUPPORT_MODEL_ID,
+        contents,
+        config: {
+          systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              reply: { type: Type.STRING },
+              shouldEscalate: { type: Type.BOOLEAN },
+              category: { type: Type.STRING },
+              priority: { type: Type.STRING },
+              subject: { type: Type.STRING },
+              escalationReason: { type: Type.STRING },
+              relatedBookingRef: { type: Type.STRING },
+            },
+            required: ['reply', 'shouldEscalate', 'category', 'priority', 'subject'],
+          },
+        },
+      });
+
+      const rawJson = (response.text || '{}').trim();
+      const parsed = JSON.parse(rawJson) as {
+        reply?: string;
+        shouldEscalate?: boolean;
+        category?: string;
+        priority?: string;
+        subject?: string;
+        escalationReason?: string;
+        relatedBookingRef?: string;
+      };
+
+      const shouldEscalate = Boolean(parsed.shouldEscalate);
+      let replyText = String(parsed.reply || '').trim();
+      let createdTicket: SupportTicket | null = null;
+      let createdMessages: SupportMessage[] = [];
+
+      if (shouldEscalate) {
+        const transcript = history
+          .concat([{ role: 'user', content: message }])
+          .map((t) => `${t.role === 'user' ? 'User' : 'AI Assistant'}: ${t.content}`)
+          .join('\n')
+          .slice(0, 3500);
+
+        const requestedPriority = SUPPORT_PRIORITIES.includes(parsed.priority as SupportPriority)
+          ? (parsed.priority as SupportPriority)
+          : undefined;
+
+        const created = createServerSupportTicketRecord({
+          actor,
+          subject: String(parsed.subject || message.slice(0, 90)),
+          question: message,
+          aiConversationSummary: transcript,
+          category: parsed.category,
+          requestedPriority,
+          relatedBookingRef: parsed.relatedBookingRef || undefined,
+          escalationReason: parsed.escalationReason || 'Escalated automatically by AI Assistant.',
+        });
+        createdTicket = created.ticket;
+        createdMessages = created.messages;
+        replyText = created.confirmationMessage;
+      }
+
+      serverSupportConversations.unshift({
+        id: `conv_${crypto.randomUUID().slice(0, 10)}`,
+        userId: actor.uid,
+        userRole: actor.role,
+        sessionKey,
+        messages: [...history, { role: 'user', content: message }, { role: 'assistant', content: replyText }],
+        escalatedTicketId: createdTicket?.ticketId || null,
+        createdAt: new Date().toISOString(),
+      });
+
+      return res.json({
+        reply: replyText,
+        escalated: shouldEscalate,
+        ticket: createdTicket,
+        messages: createdMessages,
+        ticketNumber: createdTicket?.ticketNumber || null,
+      });
+    } catch (err: any) {
+      console.error('[api/support/chat] Gemini generation error:', err);
+      return res.status(502).json({
+        error:
+          err?.message ||
+          'ABSU LodgeSafe AI Assistant could not complete this request. Please use Speak to Support to contact human support directly.',
+      });
+    }
+  });
+
+  app.get('/api/support/tickets', rateLimit(90), async (req, res) => {
+    const actor = await resolveSupportActorFromRequest(req);
+    if (!actor.uid || actor.role === 'guest') {
+      return res.status(401).json({
+        error: 'Authentication is required to view support tickets.',
+      });
+    }
+
+    const queueFilter = String(req.query.queue || '');
+    const statusFilter = String(req.query.status || '');
+    const priorityFilter = String(req.query.priority || '');
+
+    const visibleTickets = serverSupportTickets.filter((ticket) => {
+      if (!canViewerAccessTicket(ticket, actor.role, actor.uid)) return false;
+      if (queueFilter && ticket.assignedQueue !== queueFilter) return false;
+      if (statusFilter && ticket.status !== statusFilter) return false;
+      if (priorityFilter && ticket.priority !== priorityFilter) return false;
+      return true;
+    });
+
+    const messagesByTicket: Record<string, SupportMessage[]> = {};
+    for (const t of visibleTickets) {
+      const rawMsgs = serverSupportMessages
+        .filter((m) => m.ticketId === t.ticketId)
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      messagesByTicket[t.ticketId] = filterVisibleTicketMessages(
+        rawMsgs,
+        t,
+        actor.role,
+        actor.uid
+      );
+    }
+
+    return res.json({
+      tickets: visibleTickets,
+      messagesByTicket,
+    });
+  });
+
+  app.post('/api/support/tickets', rateLimit(30), async (req, res) => {
+    const actor = await resolveSupportActorFromRequest(req);
+    const subject = String(req.body?.subject || '').trim();
+    const question = String(req.body?.question || '').trim();
+    const category = String(req.body?.category || 'General Inquiry');
+    const aiConversationSummary = String(req.body?.aiConversationSummary || '');
+    const relatedBookingRef = req.body?.relatedBookingRef
+      ? String(req.body.relatedBookingRef).trim()
+      : undefined;
+    const relatedPropertyId = req.body?.relatedPropertyId
+      ? String(req.body.relatedPropertyId).trim()
+      : undefined;
+
+    if (!subject || !question) {
+      return res.status(400).json({ error: 'Subject and question are required.' });
+    }
+    if (actor.role === 'guest' && !actor.email) {
+      return res.status(400).json({
+        error: 'Please enter a valid contact email or sign in before submitting a support ticket.',
+      });
+    }
+
+    const created = createServerSupportTicketRecord({
+      actor,
+      subject,
+      question,
+      aiConversationSummary,
+      category,
+      relatedBookingRef,
+      relatedPropertyId,
+      escalationReason: String(
+        req.body?.escalationReason || 'User requested Human Support via Speak to Support.'
+      ),
+    });
+
+    return res.status(201).json({
+      ok: true,
+      ticket: created.ticket,
+      messages: created.messages,
+      confirmationMessage: created.confirmationMessage,
+    });
+  });
+
+  app.post('/api/support/tickets/:ticketId/reply', rateLimit(60), async (req, res) => {
+    const actor = await resolveSupportActorFromRequest(req);
+    if (!actor.uid || actor.role === 'guest') {
+      return res.status(401).json({ error: 'Please sign in to reply to a support ticket.' });
+    }
+
+    const ticket = serverSupportTickets.find((t) => t.ticketId === req.params.ticketId);
+    if (!ticket) {
+      return res.status(404).json({ error: 'Support ticket not found.' });
+    }
+
+    const isStaff = canViewerManageTicket(ticket, actor.role);
+    const isOwner = Boolean(ticket.userId && ticket.userId === actor.uid);
+    if (!isStaff && !isOwner) {
+      return res.status(403).json({
+        error: 'Forbidden: you do not have permission to reply to this ticket.',
+      });
+    }
+
+    const messageBody = String(req.body?.message || '').trim();
+    if (!messageBody) {
+      return res.status(400).json({ error: 'Reply message cannot be empty.' });
+    }
+
+    const wantInternal = Boolean(req.body?.isInternal);
+    if (wantInternal && !isStaff) {
+      return res.status(403).json({
+        error: 'Forbidden: only authorized support staff can post internal notes.',
+      });
+    }
+
+    const now = new Date().toISOString();
+    const senderType: SupportMessage['senderType'] = !isStaff
+      ? 'user'
+      : isSuperAdminRole(actor.role)
+      ? 'tech_admin'
+      : 'sug_admin';
+
+    const newMsg: SupportMessage = {
+      messageId: `supm_${crypto.randomUUID().slice(0, 10)}`,
+      ticketId: ticket.ticketId,
+      senderId: actor.uid,
+      senderName: actor.fullName,
+      senderRole: actor.role,
+      senderType,
+      body: messageBody,
+      isInternal: wantInternal,
+      createdAt: now,
+    };
+    serverSupportMessages.push(newMsg);
+
+    ticket.updatedAt = now;
+    if (isStaff && wantInternal) {
+      ticket.unreadByStaff = false;
+    } else if (isStaff) {
+      ticket.unreadByStaff = false;
+      ticket.unreadByUser = true;
+      const reqStatus = req.body?.nextStatus as SupportStatus | undefined;
+      if (reqStatus && SUPPORT_STATUSES.includes(reqStatus)) {
+        ticket.status = reqStatus;
+        if (reqStatus === 'Resolved' || reqStatus === 'Closed') {
+          ticket.resolvedAt = now;
+        }
+      } else if (ticket.status === 'New') {
+        ticket.status = 'Awaiting User';
+      }
+    } else {
+      ticket.unreadByStaff = true;
+      ticket.unreadByUser = false;
+      if (ticket.status !== 'Closed') {
+        ticket.status = 'In Progress';
+        ticket.resolvedAt = null;
+      }
+    }
+
+    return res.status(201).json({
+      ok: true,
+      ticket,
+      message: newMsg,
+    });
+  });
+
+  app.patch('/api/support/tickets/:ticketId', rateLimit(60), async (req, res) => {
+    const actor = await resolveSupportActorFromRequest(req);
+    if (!actor.uid || actor.role === 'guest') {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+
+    const ticket = serverSupportTickets.find((t) => t.ticketId === req.params.ticketId);
+    if (!ticket) {
+      return res.status(404).json({ error: 'Support ticket not found.' });
+    }
+
+    if (req.body?.markUserRead && ticket.userId === actor.uid) {
+      ticket.unreadByUser = false;
+      return res.json({ ok: true, ticket });
+    }
+
+    if (!canViewerManageTicket(ticket, actor.role)) {
+      return res.status(403).json({
+        error: 'Forbidden: you do not have staff permissions for this support queue.',
+      });
+    }
+
+    const now = new Date().toISOString();
+    ticket.unreadByStaff = false;
+    ticket.updatedAt = now;
+
+    if (req.body?.status && SUPPORT_STATUSES.includes(req.body.status as SupportStatus)) {
+      const nextStatus = req.body.status as SupportStatus;
+      ticket.status = nextStatus;
+      if (nextStatus === 'Resolved' || nextStatus === 'Closed') {
+        ticket.resolvedAt = now;
+        ticket.unreadByUser = true;
+      } else {
+        ticket.resolvedAt = null;
+      }
+    }
+
+    if (req.body?.priority && SUPPORT_PRIORITIES.includes(req.body.priority as SupportPriority)) {
+      ticket.priority = req.body.priority as SupportPriority;
+    }
+
+    if (
+      req.body?.assignedQueue &&
+      isSuperAdminRole(actor.role) &&
+      SUPPORT_QUEUES.some((q) => q.id === req.body.assignedQueue)
+    ) {
+      ticket.assignedQueue = req.body.assignedQueue as SupportQueue;
+    }
+
+    if (req.body?.assignToSelf) {
+      ticket.assignedAdminId = actor.uid;
+      ticket.assignedAdminName = actor.fullName;
+    } else if (req.body?.unassign) {
+      ticket.assignedAdminId = null;
+      ticket.assignedAdminName = null;
+    }
+
+    if (req.body?.markStaffRead) {
+      ticket.unreadByStaff = false;
+    }
+
+    return res.json({ ok: true, ticket });
   });
 
   if (process.env.NODE_ENV !== 'production') {
