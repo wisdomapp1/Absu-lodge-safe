@@ -4,35 +4,9 @@ import {
   getServerRole,
   getServiceClient,
   jsonResponse,
+  normalizeNigerianWhatsApp,
+  resolveSafeRedirectUrl,
 } from '../_shared/utils.ts';
-
-function normalizeNigerianWhatsApp(input: string): string | null {
-  const digits = (input || '').replace(/\D/g, '');
-  if (/^0[789][01]\d{8}$/.test(digits)) return `+234${digits.slice(1)}`;
-  if (/^234[789][01]\d{8}$/.test(digits)) return `+${digits}`;
-  if (/^[789][01]\d{8}$/.test(digits)) return `+234${digits}`;
-  return null;
-}
-
-function resolveSafeRedirectUrl(requestedOrigin?: string): string {
-  const fallbackOrigin =
-    Deno.env.get('APP_URL') ||
-    'https://ais-dev-cumxkfeni7saksgkfwnx27-20510772715.europe-west2.run.app';
-  const candidate = (requestedOrigin || '').trim();
-  try {
-    if (candidate) {
-      const parsed = new URL(candidate);
-      const isLocal =
-        parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
-      if (parsed.protocol === 'https:' || (isLocal && parsed.protocol === 'http:')) {
-        return `${parsed.origin}/?authFlow=agent-invite`;
-      }
-    }
-  } catch {
-    // Fallback to configured APP_URL
-  }
-  return `${fallbackOrigin.replace(/\/$/, '')}/?authFlow=agent-invite`;
-}
 
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
@@ -57,7 +31,7 @@ Deno.serve(async (req) => {
     const email = String(body.email || '').trim().toLowerCase();
     const whatsappRaw = String(body.whatsappNumber || '').trim();
     const referenceNumber = String(body.referenceNumber || '').trim() || null;
-    const redirectTo = resolveSafeRedirectUrl(body.appOrigin);
+    const redirectTo = resolveSafeRedirectUrl(body.appOrigin, 'agent-invite');
 
     if (fullName.length < 2) {
       return jsonResponse({ error: 'Agent Full Name is required.' }, 400);

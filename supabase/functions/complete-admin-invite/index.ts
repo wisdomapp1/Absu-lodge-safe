@@ -16,11 +16,12 @@ Deno.serve(async (req) => {
 
     const supabase = getServiceClient();
     const nowIso = new Date().toISOString();
+    const normalizedEmail = user.email.toLowerCase();
 
     const { data: invites, error: lookupErr } = await supabase
       .from('admin_invitations')
       .select('*')
-      .or(`target_user_id.eq.${user.id},email.ilike.${user.email.toLowerCase()}`)
+      .or(`target_user_id.eq.${user.id},email.ilike.${normalizedEmail}`)
       .order('invited_at', { ascending: false })
       .limit(1);
 
@@ -39,6 +40,20 @@ Deno.serve(async (req) => {
       );
     }
 
+    if (invitation.target_user_id && invitation.target_user_id !== user.id) {
+      return jsonResponse(
+        { error: 'This administrative invitation is bound to a different user account.' },
+        403
+      );
+    }
+
+    if (invitation.email && String(invitation.email).toLowerCase() !== normalizedEmail) {
+      return jsonResponse(
+        { error: 'Authenticated email does not match the invited administrator email address.' },
+        403
+      );
+    }
+
     if (
       invitation.status === 'revoked' ||
       invitation.status === 'suspended' ||
@@ -49,6 +64,26 @@ Deno.serve(async (req) => {
           error: `This administrative invitation has been ${invitation.status === 'revoked' ? 'revoked' : 'disabled'}. Contact the Platform Technician.`,
         },
         403
+      );
+    }
+
+    if (invitation.status === 'accepted') {
+      return jsonResponse(
+        {
+          error:
+            'This administrative invitation has already been completed. Please sign in with your official email and password.',
+        },
+        409
+      );
+    }
+
+    if (invitation.status === 'expired') {
+      return jsonResponse(
+        {
+          error:
+            'This invitation link has expired. Ask the Platform Technician to resend your invitation.',
+        },
+        410
       );
     }
 
@@ -70,23 +105,41 @@ Deno.serve(async (req) => {
       );
     }
 
+    if (invitation.status !== 'pending') {
+      return jsonResponse(
+        { error: `Invitation cannot be completed from status '${invitation.status}'.` },
+        409
+      );
+    }
+
     const assignedRole = String(invitation.target_role);
     if (!['sug_admin', 'sug_president', 'tech_admin'].includes(assignedRole)) {
       return jsonResponse({ error: 'Invalid server-side invitation role.' }, 403);
     }
 
-    const acceptedAt = invitation.accepted_at || nowIso;
-
-    await supabase
+    const { data: claimedInvite, error: claimErr } = await supabase
       .from('admin_invitations')
       .update({
         status: 'accepted',
         account_active: true,
-        accepted_at: acceptedAt,
+        accepted_at: nowIso,
         target_user_id: user.id,
         updated_at: nowIso,
       })
-      .eq('id', invitation.id);
+      .eq('id', invitation.id)
+      .eq('status', 'pending')
+      .select('id')
+      .maybeSingle();
+
+    if (claimErr) {
+      return jsonResponse({ error: claimErr.message }, 500);
+    }
+    if (!claimedInvite) {
+      return jsonResponse(
+        { error: 'This invitation has already been claimed or is no longer pending.' },
+        409
+      );
+    }
 
     await supabase.from('profiles').upsert(
       {

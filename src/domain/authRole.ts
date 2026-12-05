@@ -1,4 +1,4 @@
-import { isSuperAdminRole, UserRole } from './types';
+import { isSuperAdminRole, type UserRole } from './types.ts';
 
 export const VALID_DB_ROLES: ReadonlySet<UserRole> = new Set<UserRole>([
   'student',

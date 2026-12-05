@@ -30,6 +30,7 @@ function AppShell() {
     selectedPropertyId,
     toast,
     activeAuthFlow,
+    authCallbackState,
     authReady,
     authError,
     clearAuthError,
@@ -99,6 +100,7 @@ function AppShell() {
   }
 
   if (
+    authCallbackState === 'processing' ||
     activeAuthFlow === 'agent-invite' ||
     activeAuthFlow === 'admin-invite' ||
     activeAuthFlow === 'recovery' ||

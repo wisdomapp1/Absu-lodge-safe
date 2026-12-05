@@ -1,8 +1,30 @@
-import { createClient, RealtimeChannel, SupabaseClient } from '@supabase/supabase-js';
+import { createClient, RealtimeChannel, Session, SupabaseClient, User } from '@supabase/supabase-js';
+import {
+  type AuthCallbackDiagnostics,
+  type AuthCallbackState,
+  type CallbackTransportType,
+  formatSupabaseAuthCallbackError,
+  type ParsedAuthUrlCallback,
+  parseAuthCallbackFromUrlString,
+  type PendingInvitationStatus,
+  stripAuthCallbackParamsFromHref,
+} from '../domain/authCallback';
 import { resolveServerAuthIdentity, type ServerAuthIdentity } from '../domain/authRole';
-import type { UserRole } from '../domain/types';
+import {
+  type AuthFlowType,
+  isSugAdminRole,
+  isSuperAdminRole,
+  type UserRole,
+} from '../domain/types';
 
-export type { ServerAuthIdentity };
+export type {
+  AuthCallbackDiagnostics,
+  AuthCallbackState,
+  CallbackTransportType,
+  ParsedAuthUrlCallback,
+  PendingInvitationStatus,
+  ServerAuthIdentity,
+};
 
 export const TARGET_SUPABASE_PROJECT_REF = 'jjidjcnyknoavmefrrpi';
 export const TARGET_SUPABASE_URL = `https://${TARGET_SUPABASE_PROJECT_REF}.supabase.co`;
@@ -76,7 +98,9 @@ export function getSupabaseClient(): SupabaseClient | null {
       auth: {
         persistSession: true,
         autoRefreshToken: true,
-        detectSessionInUrl: true,
+        // Handled explicitly in processSupabaseAuthCallback() to avoid race conditions
+        // across PKCE (?code=), token_hash (?token_hash=&type=), and implicit (#access_token=).
+        detectSessionInUrl: false,
       },
       realtime: {
         params: {
@@ -197,49 +221,522 @@ export function getAuthRedirectUrl(
   return `${getAppOrigin()}/?authFlow=${flow}`;
 }
 
-export interface ParsedAuthUrlCallback {
-  flow: 'agent-invite' | 'admin-invite' | 'recovery' | 'student-verify' | 'link-error' | null;
-  errorCode?: string;
-  errorDescription?: string;
+export function parseAuthCallbackFromUrl(): ParsedAuthUrlCallback {
+  if (typeof window === 'undefined') {
+    return { flow: null, callbackType: 'none', hasSessionExchangeParams: false };
+  }
+  return parseAuthCallbackFromUrlString(window.location.href);
 }
 
-export function parseAuthCallbackFromUrl(): ParsedAuthUrlCallback {
-  if (typeof window === 'undefined') return { flow: null };
-  const search = new URLSearchParams(window.location.search);
-  const hashRaw = window.location.hash.startsWith('#')
-    ? window.location.hash.slice(1)
-    : window.location.hash;
-  const hash = new URLSearchParams(hashRaw);
+export interface AuthCallbackProcessResult {
+  state: AuthCallbackState;
+  flow: AuthFlowType | null;
+  intendedFlow?: AuthFlowType | null;
+  callbackType: CallbackTransportType;
+  callbackDetected: boolean;
+  session: Session | null;
+  user: User | null;
+  error?: string;
+  exchangedFromCallback: boolean;
+}
 
-  const errorCode =
-    hash.get('error_code') || search.get('error_code') || hash.get('error') || search.get('error');
-  const errorDescription = hash.get('error_description') || search.get('error_description');
-  if (errorCode || errorDescription) {
+let inFlightCallback: { key: string; promise: Promise<AuthCallbackProcessResult> } | null = null;
+let lastCompletedCallback: { key: string; result: AuthCallbackProcessResult } | null = null;
+
+function logSafeAuthDiagnostic(stage: string, payload: Record<string, unknown>) {
+  // Strictly non-secret diagnostic fields only (never tokens, OTPs, or passwords)
+  console.info(`[ABSU Auth Diagnostics] ${stage}`, {
+    ...payload,
+    timestamp: new Date().toISOString(),
+  });
+}
+
+export async function processSupabaseAuthCallback(
+  clientOverride?: SupabaseClient | null,
+  hrefOverride?: string
+): Promise<AuthCallbackProcessResult> {
+  const client = clientOverride ?? getSupabaseClient();
+  const href =
+    hrefOverride ?? (typeof window !== 'undefined' ? window.location.href : '');
+  const parsed = parseAuthCallbackFromUrlString(href);
+  const callbackDetected = Boolean(
+    parsed.hasSessionExchangeParams || parsed.flow !== null
+  );
+
+  logSafeAuthDiagnostic('callback_detected', {
+    callbackDetected,
+    callbackType: parsed.callbackType,
+    urlFlowParam: parsed.flow,
+    hasExchangeParams: parsed.hasSessionExchangeParams,
+    pathname: typeof window !== 'undefined' ? window.location.pathname : '/',
+  });
+
+  if (!client) {
     return {
-      flow: 'link-error',
-      errorCode: errorCode || undefined,
-      errorDescription: errorDescription
-        ? decodeURIComponent(errorDescription.replace(/\+/g, ' '))
-        : 'This verification or invitation link has expired or is invalid.',
+      state: parsed.flow === 'link-error' ? 'invalid' : 'idle',
+      flow: parsed.flow,
+      intendedFlow: parsed.intendedFlow,
+      callbackType: parsed.callbackType,
+      callbackDetected,
+      session: null,
+      user: null,
+      error:
+        parsed.errorDescription ||
+        (parsed.hasSessionExchangeParams
+          ? 'Supabase environment variables are not configured to verify this link.'
+          : undefined),
+      exchangedFromCallback: false,
     };
   }
 
-  const hashType = hash.get('type') || search.get('type');
-  const authFlow = search.get('authFlow');
+  const dedupeKey = parsed.hasSessionExchangeParams ? href : '';
+  if (dedupeKey && lastCompletedCallback?.key === dedupeKey) {
+    return lastCompletedCallback.result;
+  }
+  if (dedupeKey && inFlightCallback?.key === dedupeKey) {
+    return inFlightCallback.promise;
+  }
 
-  if (authFlow === 'admin-invite') {
-    return { flow: 'admin-invite' };
+  const execute = async (): Promise<AuthCallbackProcessResult> => {
+    logSafeAuthDiagnostic('callback_processing_started', {
+      callbackType: parsed.callbackType,
+      urlFlowParam: parsed.flow,
+    });
+
+    if (parsed.flow === 'link-error') {
+      logSafeAuthDiagnostic('callback_processing_failed', {
+        callbackType: 'error',
+        reason: parsed.errorCode || 'url_error_param',
+      });
+      return {
+        state: 'invalid',
+        flow: 'link-error',
+        intendedFlow: parsed.intendedFlow,
+        callbackType: 'error',
+        callbackDetected: true,
+        session: null,
+        user: null,
+        error: parsed.errorDescription || 'This Supabase link has expired or is invalid.',
+        exchangedFromCallback: false,
+      };
+    }
+
+    let exchangedFromCallback = false;
+
+    try {
+      if (parsed.code) {
+        const { data: exchangeData, error: exchangeErr } =
+          await client.auth.exchangeCodeForSession(parsed.code);
+        if (exchangeErr) {
+          logSafeAuthDiagnostic('callback_processing_failed', {
+            callbackType: 'pkce',
+            reason: exchangeErr.message,
+          });
+          return {
+            state: 'invalid',
+            flow: 'link-error',
+            intendedFlow: parsed.intendedFlow,
+            callbackType: parsed.callbackType,
+            callbackDetected,
+            session: null,
+            user: null,
+            error: formatSupabaseAuthCallbackError(exchangeErr.message, parsed.intendedFlow),
+            exchangedFromCallback: false,
+          };
+        }
+        exchangedFromCallback = Boolean(exchangeData?.session);
+      } else if (parsed.tokenHash && parsed.otpType) {
+        const { data: otpData, error: otpErr } = await client.auth.verifyOtp({
+          token_hash: parsed.tokenHash,
+          type: parsed.otpType,
+        });
+        if (otpErr) {
+          logSafeAuthDiagnostic('callback_processing_failed', {
+            callbackType: 'token_hash',
+            otpType: parsed.otpType,
+            reason: otpErr.message,
+          });
+          return {
+            state: 'invalid',
+            flow: 'link-error',
+            intendedFlow: parsed.intendedFlow,
+            callbackType: parsed.callbackType,
+            callbackDetected,
+            session: null,
+            user: null,
+            error: formatSupabaseAuthCallbackError(otpErr.message, parsed.intendedFlow),
+            exchangedFromCallback: false,
+          };
+        }
+        exchangedFromCallback = Boolean(otpData?.session || otpData?.user);
+      } else if (parsed.accessToken && parsed.refreshToken) {
+        // Check if Supabase already established this exact session before calling setSession()
+        const { data: existingSessionData } = await client.auth.getSession();
+        if (existingSessionData?.session?.access_token === parsed.accessToken) {
+          exchangedFromCallback = true;
+          logSafeAuthDiagnostic('reusing_existing_session', {
+            callbackType: 'implicit',
+            userId: existingSessionData.session.user?.id || null,
+          });
+        } else {
+          const { data: setSessionData, error: setSessionErr } =
+            await client.auth.setSession({
+              access_token: parsed.accessToken,
+              refresh_token: parsed.refreshToken,
+            });
+          if (setSessionErr) {
+            logSafeAuthDiagnostic('callback_processing_failed', {
+              callbackType: 'implicit',
+              reason: setSessionErr.message,
+            });
+            return {
+              state: 'invalid',
+              flow: 'link-error',
+              intendedFlow: parsed.intendedFlow,
+              callbackType: parsed.callbackType,
+              callbackDetected,
+              session: null,
+              user: null,
+              error: formatSupabaseAuthCallbackError(setSessionErr.message, parsed.intendedFlow),
+              exchangedFromCallback: false,
+            };
+          }
+          exchangedFromCallback = Boolean(setSessionData?.session);
+        }
+      } else if (parsed.accessToken && !parsed.refreshToken) {
+        // Support case where Supabase already stored full session and hash only contains partial fragment
+        const { data: existingSessionData } = await client.auth.getSession();
+        if (!existingSessionData?.session) {
+          logSafeAuthDiagnostic('callback_processing_failed', {
+            callbackType: 'implicit',
+            reason: 'missing_refresh_token',
+          });
+          return {
+            state: 'invalid',
+            flow: 'link-error',
+            intendedFlow: parsed.intendedFlow,
+            callbackType: parsed.callbackType,
+            callbackDetected,
+            session: null,
+            user: null,
+            error: formatSupabaseAuthCallbackError(
+              'Incomplete authentication tokens in invitation URL.',
+              parsed.intendedFlow
+            ),
+            exchangedFromCallback: false,
+          };
+        }
+      }
+
+      // Clean consumed single-use auth tokens from browser URL only AFTER exchange finishes,
+      // keeping ?authFlow= intact until password setup completes.
+      if (
+        exchangedFromCallback &&
+        !hrefOverride &&
+        typeof window !== 'undefined' &&
+        window.history?.replaceState
+      ) {
+        const cleanedHref = stripAuthCallbackParamsFromHref(window.location.href);
+        if (cleanedHref !== window.location.href) {
+          window.history.replaceState({}, '', cleanedHref);
+        }
+      }
+
+      // Confirm BOTH persisted session AND live Supabase Auth user before proceeding.
+      const { data: sessionData, error: sessionError } = await client.auth.getSession();
+      if (sessionError) {
+        logSafeAuthDiagnostic('session_lookup_failed', {
+          sessionFound: false,
+          reason: sessionError.message,
+        });
+        return {
+          state: 'error',
+          flow: parsed.flow,
+          intendedFlow: parsed.intendedFlow,
+          callbackType: parsed.callbackType,
+          callbackDetected,
+          session: null,
+          user: null,
+          error: sessionError.message,
+          exchangedFromCallback,
+        };
+      }
+
+      const activeSession = sessionData.session;
+      if (!activeSession) {
+        const isInviteOrRecoveryPage =
+          parsed.flow === 'agent-invite' ||
+          parsed.flow === 'admin-invite' ||
+          parsed.flow === 'recovery';
+
+        logSafeAuthDiagnostic('session_missing', {
+          sessionFound: false,
+          isInviteOrRecoveryPage,
+          urlFlowParam: parsed.flow,
+        });
+
+        return {
+          state: isInviteOrRecoveryPage ? 'invalid' : 'idle',
+          flow: isInviteOrRecoveryPage ? 'link-error' : parsed.flow,
+          intendedFlow: parsed.intendedFlow,
+          callbackType: parsed.callbackType,
+          callbackDetected,
+          session: null,
+          user: null,
+          error: isInviteOrRecoveryPage
+            ? formatSupabaseAuthCallbackError(
+                'No active Supabase invitation or recovery session was found for this link.',
+                parsed.flow
+              )
+            : undefined,
+          exchangedFromCallback,
+        };
+      }
+
+      const { data: userData, error: userError } = await client.auth.getUser();
+      if (userError || !userData?.user) {
+        const msg = userError?.message || 'Unable to verify authenticated Supabase user.';
+        logSafeAuthDiagnostic('user_verification_failed', {
+          sessionFound: true,
+          authenticatedUserId: null,
+          reason: msg,
+        });
+        return {
+          state: 'invalid',
+          flow:
+            parsed.flow === 'agent-invite' ||
+            parsed.flow === 'admin-invite' ||
+            parsed.flow === 'recovery'
+              ? 'link-error'
+              : parsed.flow,
+          intendedFlow: parsed.intendedFlow,
+          callbackType: parsed.callbackType,
+          callbackDetected,
+          session: null,
+          user: null,
+          error: formatSupabaseAuthCallbackError(msg, parsed.intendedFlow),
+          exchangedFromCallback,
+        };
+      }
+
+      logSafeAuthDiagnostic('callback_processing_succeeded', {
+        callbackType: parsed.callbackType,
+        sessionFound: true,
+        authenticatedUserId: userData.user.id,
+        urlFlowParam: parsed.flow,
+        exchangedFromCallback,
+      });
+
+      return {
+        state: 'ready',
+        flow: parsed.flow,
+        intendedFlow: parsed.intendedFlow,
+        callbackType: parsed.callbackType,
+        callbackDetected,
+        session: activeSession,
+        user: userData.user,
+        exchangedFromCallback,
+      };
+    } catch (err: unknown) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : 'Unexpected error verifying Supabase authentication link.';
+      logSafeAuthDiagnostic('callback_processing_failed', {
+        callbackType: parsed.callbackType,
+        reason: message,
+      });
+      return {
+        state: 'error',
+        flow:
+          parsed.flow === 'agent-invite' ||
+          parsed.flow === 'admin-invite' ||
+          parsed.flow === 'recovery'
+            ? 'link-error'
+            : parsed.flow,
+        intendedFlow: parsed.intendedFlow,
+        callbackType: parsed.callbackType,
+        callbackDetected,
+        session: null,
+        user: null,
+        error: formatSupabaseAuthCallbackError(message, parsed.intendedFlow),
+        exchangedFromCallback: false,
+      };
+    }
+  };
+
+  const promise = execute()
+    .then((result) => {
+      if (dedupeKey) {
+        lastCompletedCallback = { key: dedupeKey, result };
+      }
+      return result;
+    })
+    .finally(() => {
+      if (dedupeKey && inFlightCallback?.key === dedupeKey) {
+        inFlightCallback = null;
+      }
+    });
+
+  if (dedupeKey) {
+    inFlightCallback = { key: dedupeKey, promise };
   }
-  if (hashType === 'invite' || authFlow === 'agent-invite') {
-    return { flow: 'agent-invite' };
+  return promise;
+}
+
+export async function fetchPendingInvitationStatus(params: {
+  userId: string;
+  email?: string;
+  role: UserRole;
+}): Promise<{
+  lookupStatus: PendingInvitationStatus;
+  agentInvitationStatus: 'pending' | 'accepted' | 'expired' | 'suspended' | 'revoked' | null;
+  adminInvitationStatus: 'pending' | 'accepted' | 'expired' | 'suspended' | 'revoked' | null;
+  error?: string;
+}> {
+  const client = getSupabaseClient();
+  if (!client || params.role === 'student') {
+    return {
+      lookupStatus: 'not_checked',
+      agentInvitationStatus: null,
+      adminInvitationStatus: null,
+    };
   }
-  if (hashType === 'recovery' || authFlow === 'recovery') {
-    return { flow: 'recovery' };
+
+  const normalizedEmail = (params.email || '').trim().toLowerCase();
+  const filterExpr = normalizedEmail
+    ? `agent_user_id.eq.${params.userId},email.ilike.${normalizedEmail}`
+    : `agent_user_id.eq.${params.userId}`;
+  const adminFilterExpr = normalizedEmail
+    ? `target_user_id.eq.${params.userId},email.ilike.${normalizedEmail}`
+    : `target_user_id.eq.${params.userId}`;
+
+  try {
+    if (params.role === 'agent') {
+      const { data, error } = await client
+        .from('agent_invitations')
+        .select('status, accepted_at, expires_at')
+        .or(filterExpr)
+        .order('invited_at', { ascending: false })
+        .limit(1);
+
+      if (error) {
+        return {
+          lookupStatus: 'error',
+          agentInvitationStatus: null,
+          adminInvitationStatus: null,
+          error: error.message,
+        };
+      }
+
+      const row = data?.[0];
+      if (!row) {
+        return {
+          lookupStatus: 'missing',
+          agentInvitationStatus: null,
+          adminInvitationStatus: null,
+        };
+      }
+
+      let rawStatus = String(row.status || 'pending') as
+        | 'pending'
+        | 'accepted'
+        | 'expired'
+        | 'suspended'
+        | 'revoked';
+      if (
+        rawStatus === 'pending' &&
+        row.expires_at &&
+        new Date(row.expires_at).getTime() < Date.now()
+      ) {
+        rawStatus = 'expired';
+      }
+
+      const lookupStatus: PendingInvitationStatus =
+        rawStatus === 'pending'
+          ? 'found_pending'
+          : rawStatus === 'accepted'
+          ? 'found_accepted'
+          : rawStatus === 'expired'
+          ? 'found_expired'
+          : 'found_revoked';
+
+      return {
+        lookupStatus,
+        agentInvitationStatus: rawStatus,
+        adminInvitationStatus: null,
+      };
+    }
+
+    if (isSugAdminRole(params.role) || isSuperAdminRole(params.role)) {
+      const { data, error } = await client
+        .from('admin_invitations')
+        .select('status, accepted_at, expires_at')
+        .or(adminFilterExpr)
+        .order('invited_at', { ascending: false })
+        .limit(1);
+
+      if (error) {
+        return {
+          lookupStatus: 'error',
+          agentInvitationStatus: null,
+          adminInvitationStatus: null,
+          error: error.message,
+        };
+      }
+
+      const row = data?.[0];
+      if (!row) {
+        return {
+          lookupStatus: 'missing',
+          agentInvitationStatus: null,
+          adminInvitationStatus: null,
+        };
+      }
+
+      let rawStatus = String(row.status || 'pending') as
+        | 'pending'
+        | 'accepted'
+        | 'expired'
+        | 'suspended'
+        | 'revoked';
+      if (
+        rawStatus === 'pending' &&
+        row.expires_at &&
+        new Date(row.expires_at).getTime() < Date.now()
+      ) {
+        rawStatus = 'expired';
+      }
+
+      const lookupStatus: PendingInvitationStatus =
+        rawStatus === 'pending'
+          ? 'found_pending'
+          : rawStatus === 'accepted'
+          ? 'found_accepted'
+          : rawStatus === 'expired'
+          ? 'found_expired'
+          : 'found_revoked';
+
+      return {
+        lookupStatus,
+        agentInvitationStatus: null,
+        adminInvitationStatus: rawStatus,
+      };
+    }
+
+    return {
+      lookupStatus: 'not_checked',
+      agentInvitationStatus: null,
+      adminInvitationStatus: null,
+    };
+  } catch (err: unknown) {
+    return {
+      lookupStatus: 'error',
+      agentInvitationStatus: null,
+      adminInvitationStatus: null,
+      error: err instanceof Error ? err.message : 'Unable to query pending invitation status.',
+    };
   }
-  if (hashType === 'signup' || authFlow === 'student-verify') {
-    return { flow: 'student-verify' };
-  }
-  return { flow: null };
 }
 
 export async function fetchUserProfileRow(userId: string): Promise<{

@@ -1,21 +1,21 @@
-import { DEFAULT_PLATFORM_SETTINGS } from './finance';
+import { DEFAULT_PLATFORM_SETTINGS } from './finance.ts';
 import {
-  BookingRecord,
-  DisputeCase,
-  PlatformSettings,
-  PropertyListing,
-  SupportCategory,
-  SupportMessage,
-  SupportPriority,
-  SupportQueue,
-  SupportStatus,
-  SupportTicket,
-  TransactionRecord,
-  UserProfile,
-  UserRole,
+  type BookingRecord,
+  type DisputeCase,
+  type PlatformSettings,
+  type PropertyListing,
+  type SupportCategory,
+  type SupportMessage,
+  type SupportPriority,
+  type SupportQueue,
+  type SupportStatus,
+  type SupportTicket,
+  type TransactionRecord,
+  type UserProfile,
+  type UserRole,
   isSugAdminRole,
   isSuperAdminRole,
-} from './types';
+} from './types.ts';
 
 export const SUPPORT_WELCOME_MESSAGE =
   "Hello! Welcome to ABSU LodgeSafe Customer Care. I'm your AI assistant. I can help you with bookings, payments, lodge listings, account questions and other ABSU LodgeSafe services. How can I help you today?";

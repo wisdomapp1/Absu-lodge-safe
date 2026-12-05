@@ -31,8 +31,7 @@ export function resolveSafeRedirectUrl(
   flow: 'agent-invite' | 'admin-invite' | 'recovery' | 'student-verify'
 ): string {
   const fallbackOrigin =
-    Deno.env.get('APP_URL') ||
-    'https://ais-dev-cumxkfeni7saksgkfwnx27-20510772715.europe-west2.run.app';
+    Deno.env.get('APP_URL') || 'https://absu-lodge-safe.vercel.app';
   const candidate = (requestedOrigin || '').trim();
   try {
     if (candidate) {

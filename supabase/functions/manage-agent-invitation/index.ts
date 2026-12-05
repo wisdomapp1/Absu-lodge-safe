@@ -4,6 +4,7 @@ import {
   getServerRole,
   getServiceClient,
   jsonResponse,
+  resolveSafeRedirectUrl,
 } from '../_shared/utils.ts';
 
 function mapInvitationRow(row: any) {
@@ -27,26 +28,6 @@ function mapInvitationRow(row: any) {
     resentCount: row.resent_count || 0,
     notes: row.notes || undefined,
   };
-}
-
-function resolveSafeRedirectUrl(requestedOrigin?: string): string {
-  const fallbackOrigin =
-    Deno.env.get('APP_URL') ||
-    'https://ais-dev-cumxkfeni7saksgkfwnx27-20510772715.europe-west2.run.app';
-  const candidate = (requestedOrigin || '').trim();
-  try {
-    if (candidate) {
-      const parsed = new URL(candidate);
-      const isLocal =
-        parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
-      if (parsed.protocol === 'https:' || (isLocal && parsed.protocol === 'http:')) {
-        return `${parsed.origin}/?authFlow=agent-invite`;
-      }
-    }
-  } catch {
-    // Fallback
-  }
-  return `${fallbackOrigin.replace(/\/$/, '')}/?authFlow=agent-invite`;
 }
 
 Deno.serve(async (req) => {
@@ -110,7 +91,7 @@ Deno.serve(async (req) => {
           400
         );
       }
-      const redirectTo = resolveSafeRedirectUrl(body.appOrigin);
+      const redirectTo = resolveSafeRedirectUrl(body.appOrigin, 'agent-invite');
       const { error: resendErr } = await supabase.auth.admin.inviteUserByEmail(inv.email, {
         redirectTo,
         data: {

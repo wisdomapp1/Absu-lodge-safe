@@ -1,7 +1,6 @@
 import crypto from 'node:crypto';
 import express from 'express';
 import path from 'node:path';
-import { createServer as createViteServer } from 'vite';
 import {
   calculateDirectBookingBreakdown,
   computeReservationExpiryIso,
@@ -66,7 +65,7 @@ import type {
 } from './src/domain/types.ts';
 import { isSugAdminRole, isSuperAdminRole } from './src/domain/types.ts';
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const PAYSTACK_SECRET = process.env.PAYSTACK_SECRET_KEY || '';
 const TEST_WEBHOOK_SECRET =
   process.env.PAYSTACK_WEBHOOK_SECRET || 'absu_lodgesafe_test_webhook_secret';
@@ -1736,6 +1735,7 @@ async function startServer() {
   });
 
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',

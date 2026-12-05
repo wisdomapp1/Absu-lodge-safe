@@ -16,12 +16,35 @@ Deno.serve(async (req) => {
 
     const supabase = getServiceClient();
     const nowIso = new Date().toISOString();
+    const normalizedEmail = user.email.toLowerCase();
 
-    // Find matching non-revoked/non-suspended invitation created by an Admin
+    // Prevent an existing student or admin account from promoting itself into an agent.
+    const { data: existingRoles, error: rolesErr } = await supabase
+      .from('user_roles')
+      .select('role')
+      .eq('user_id', user.id);
+
+    if (rolesErr) {
+      return jsonResponse({ error: rolesErr.message }, 500);
+    }
+
+    const nonAgentRole = (existingRoles || []).find(
+      (r: { role?: string | null }) => r.role && r.role !== 'agent'
+    );
+    if (nonAgentRole) {
+      return jsonResponse(
+        {
+          error: `Existing ${nonAgentRole.role} accounts cannot be converted into an agent via invitation setup.`,
+        },
+        403
+      );
+    }
+
+    // Find matching invitation created by an Admin
     const { data: invites, error: lookupErr } = await supabase
       .from('agent_invitations')
       .select('*')
-      .or(`agent_user_id.eq.${user.id},email.ilike.${user.email.toLowerCase()}`)
+      .or(`agent_user_id.eq.${user.id},email.ilike.${normalizedEmail}`)
       .order('invited_at', { ascending: false })
       .limit(1);
 
@@ -40,10 +63,41 @@ Deno.serve(async (req) => {
       );
     }
 
+    if (invitation.agent_user_id && invitation.agent_user_id !== user.id) {
+      return jsonResponse(
+        { error: 'This agent invitation belongs to a different Supabase user account.' },
+        403
+      );
+    }
+
+    if (invitation.email && String(invitation.email).toLowerCase() !== normalizedEmail) {
+      return jsonResponse(
+        { error: 'Authenticated email does not match the invited agent email address.' },
+        403
+      );
+    }
+
     if (invitation.status === 'revoked' || invitation.status === 'suspended') {
       return jsonResponse(
         { error: `This agent invitation has been ${invitation.status}. Please contact SUG Admin.` },
         403
+      );
+    }
+
+    if (invitation.status === 'accepted') {
+      return jsonResponse(
+        {
+          error:
+            'This agent invitation has already been completed. Please sign in with your agent email and password.',
+        },
+        409
+      );
+    }
+
+    if (invitation.status === 'expired') {
+      return jsonResponse(
+        { error: 'This invitation link has expired. Ask an SUG Admin to resend your invitation.' },
+        410
       );
     }
 
@@ -62,25 +116,47 @@ Deno.serve(async (req) => {
       );
     }
 
-    const acceptedAt = invitation.accepted_at || nowIso;
+    if (invitation.status !== 'pending') {
+      return jsonResponse(
+        { error: `Invitation cannot be completed from status '${invitation.status}'.` },
+        409
+      );
+    }
 
-    await supabase
+    const { data: claimedInvite, error: claimErr } = await supabase
       .from('agent_invitations')
       .update({
         status: 'accepted',
-        accepted_at: acceptedAt,
+        accepted_at: nowIso,
         agent_user_id: user.id,
         updated_at: nowIso,
       })
-      .eq('id', invitation.id);
+      .eq('id', invitation.id)
+      .eq('status', 'pending')
+      .select('id')
+      .maybeSingle();
+
+    if (claimErr) {
+      return jsonResponse({ error: claimErr.message }, 500);
+    }
+    if (!claimedInvite) {
+      return jsonResponse(
+        {
+          error:
+            'This invitation has already been claimed or is no longer pending. Please sign in or request a new invitation.',
+        },
+        409
+      );
+    }
 
     await supabase.from('profiles').upsert(
       {
         id: user.id,
         full_name: invitation.full_name,
-        email: user.email.toLowerCase(),
+        email: normalizedEmail,
         whatsapp_number: invitation.whatsapp_number,
         phone: invitation.whatsapp_number,
+        is_active: true,
         updated_at: nowIso,
       },
       { onConflict: 'id' }
@@ -90,6 +166,8 @@ Deno.serve(async (req) => {
       {
         user_id: user.id,
         role: 'agent',
+        is_active: true,
+        updated_at: nowIso,
       },
       { onConflict: 'user_id' }
     );
