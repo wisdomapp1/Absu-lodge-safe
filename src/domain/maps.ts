@@ -1,4 +1,4 @@
-import type { PlatformSettings } from './types.ts';
+import type { LocationArea, PlatformSettings } from './types.ts';
 
 export type MapsTravelMode = 'WALKING' | 'DRIVING' | 'TWO_WHEELER';
 
@@ -115,6 +115,41 @@ export function resolveActiveGateOrigin(settings?: Partial<PlatformSettings> | n
   };
 }
 
+const UTURU_AREA_ANCHORS: { area: LocationArea; lat: number; lng: number }[] = [
+  { area: 'School Gate', lat: 5.8278, lng: 7.396 },
+  { area: 'ABSU Gate', lat: 5.8304, lng: 7.3911 },
+  { area: 'Okigwe Road', lat: 5.834, lng: 7.386 },
+  { area: 'Back Gate', lat: 5.8229, lng: 7.3992 },
+  { area: 'Inside School', lat: 5.8255, lng: 7.3955 },
+];
+
+export function inferUturuLocationArea(
+  coords?: { lat?: number | null; lng?: number | null } | null,
+  address = ''
+): LocationArea {
+  const norm = address.toLowerCase();
+  if (norm.includes('back gate')) return 'Back Gate';
+  if (norm.includes('okigwe')) return 'Okigwe Road';
+  if (norm.includes('inside school') || norm.includes('campus hostel')) return 'Inside School';
+  if (norm.includes('miracle') || norm.includes('absu gate')) return 'ABSU Gate';
+  if (norm.includes('school gate') || norm.includes('front gate')) return 'School Gate';
+
+  if (isValidCoordinate(coords) && isWithinUturuArea(coords)) {
+    let best: { area: LocationArea; distance: number } | null = null;
+    for (const anchor of UTURU_AREA_ANCHORS) {
+      const distance = calculateHaversineDistanceMeters(coords, anchor);
+      if (!best || distance < best.distance) {
+        best = { area: anchor.area, distance };
+      }
+    }
+    if (best && best.distance <= 1500) {
+      return best.area;
+    }
+  }
+
+  return 'Uturu';
+}
+
 export function validateAgentLodgeLocation(params: {
   preciseAddress: string;
   coordinates?: { lat?: number | null; lng?: number | null } | null;
@@ -124,21 +159,21 @@ export function validateAgentLodgeLocation(params: {
   if (!params.preciseAddress || params.preciseAddress.trim().length < 5) {
     return {
       valid: false,
-      error: 'Please enter the precise lodge street address or landmark in Uturu (at least 5 characters).',
+      error: 'Please enter the lodge street address in Uturu (at least 5 characters).',
     };
   }
 
   if (!isValidCoordinate(params.coordinates)) {
     return {
       valid: false,
-      error: 'Please drop or position the lodge entrance pin on the map before submitting.',
+      error: 'Please select the lodge entrance on the map before submitting.',
     };
   }
 
   if (!isWithinUturuArea(params.coordinates)) {
     return {
       valid: false,
-      error: 'The selected pin lies outside the Uturu / ABSU campus corridor. Position the pin at the actual lodge entrance in Uturu.',
+      error: 'The selected pin is outside the Uturu / ABSU campus area. Please select the lodge entrance in Uturu.',
     };
   }
 
@@ -146,14 +181,14 @@ export function validateAgentLodgeLocation(params: {
   if (areCoordinatesNearlyIdentical(params.coordinates, gate, 15)) {
     return {
       valid: false,
-      error: 'Lodge coordinates cannot stay on the ABSU Main Gate checkpoint. Move the pin to the exact lodge entrance.',
+      error: 'The pin is still on ABSU School Gate. Move the marker to the actual lodge entrance.',
     };
   }
 
   if (!params.pinConfirmed) {
     return {
       valid: false,
-      error: 'Please check the confirmation box confirming that the map pin marks the exact lodge entrance.',
+      error: 'Please confirm that the selected pin marks the actual lodge entrance.',
     };
   }
 

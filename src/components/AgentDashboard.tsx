@@ -48,6 +48,7 @@ import {
   validateLodgeMediaRequirements,
 } from '../domain/validation';
 import {
+  inferUturuLocationArea,
   isValidCoordinate,
   resolveActiveGateOrigin,
   validateAgentLodgeLocation,
@@ -95,15 +96,6 @@ interface UploadedDocDraft {
   localObjectUrl?: string;
   newlyUploaded?: boolean;
 }
-
-const LOCATION_OPTIONS: LocationArea[] = [
-  'Uturu',
-  'School Gate',
-  'ABSU Gate',
-  'Okigwe Road',
-  'Back Gate',
-  'Inside School',
-];
 
 const ROOM_TYPE_OPTIONS: PropertyCategory[] = [
   'Self Contain',
@@ -834,7 +826,7 @@ export function AgentDashboard() {
       if (!coordsSelected) {
         showToast(
           'error',
-          'Please click the map, select a street result, or drag the green pin to mark the exact lodge entrance.'
+          'Please search for the lodge, tap the map, or use your current location before submitting.'
         );
         return;
       }
@@ -845,7 +837,7 @@ export function AgentDashboard() {
         gateOrigin: activeGateOrigin,
       });
       if (!locationCheck.valid) {
-        showToast('error', locationCheck.error || 'Confirm the exact lodge entrance location.');
+        showToast('error', locationCheck.error || 'Confirm the actual lodge entrance location.');
         return;
       }
       const mediaCheck = validateLodgeMediaRequirements(uploadedMedia, { requireRoadImage: true });
@@ -855,12 +847,16 @@ export function AgentDashboard() {
       }
     }
 
+    const derivedLocationArea = coordsSelected
+      ? inferUturuLocationArea(mapCoords, preciseAddress)
+      : locationArea;
+
     setSubmittingLodge(true);
     const payload = {
       propertyId: activeFormPropertyId,
       title,
       category,
-      locationArea,
+      locationArea: derivedLocationArea,
       preciseAddress,
       coordinates: coordsSelected ? mapCoords : undefined,
       entranceConfirmed: coordsSelected && entranceConfirmed,
@@ -1024,7 +1020,7 @@ export function AgentDashboard() {
                   My Lodges &amp; Room Inventory
                 </h2>
                 <p className="text-xs text-slate-500">
-                  Manage individual room statuses (Available / Maintenance / Occupied) and GPS entrance pins.
+                  Manage individual room statuses (Available / Maintenance / Occupied) and lodge entrance locations.
                 </p>
               </div>
               <button
@@ -1205,8 +1201,8 @@ export function AgentDashboard() {
               <div>
                 <h2 className="text-lg font-display font-bold text-[#111827]">
                   {editingPropertyId
-                    ? 'Edit Lodge, Media & Verification Documents'
-                    : 'Add New Lodge (Rooms, GPS Pin, Supabase Storage Media & Private Docs)'}
+                    ? 'Edit Lodge, Photos & Verification Documents'
+                    : 'Add New Lodge'}
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
                   Annual rent goes directly to the verified landlord bank account. Agent Fee is fixed automatically at {settings.agentCommissionPct}%.
@@ -1250,20 +1246,6 @@ export function AgentDashboard() {
                 </select>
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Location Axis</label>
-                <select
-                  value={locationArea}
-                  onChange={(e) => setLocationArea(e.target.value as LocationArea)}
-                  className="w-full px-3 py-2.5 text-sm border border-slate-200 rounded-xl bg-white"
-                >
-                  {LOCATION_OPTIONS.map((loc) => (
-                    <option key={loc} value={loc}>
-                      {loc}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
                   Number of Room Units to Create (Room 101+)
                 </label>
@@ -1290,7 +1272,7 @@ export function AgentDashboard() {
                   className="w-full px-3 py-2.5 text-sm font-mono border border-slate-200 rounded-xl"
                 />
               </div>
-              <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3 text-xs flex flex-col justify-center">
+              <div className="sm:col-span-2 bg-emerald-50 border border-emerald-200 rounded-xl p-3 text-xs flex flex-col justify-center">
                 <p className="font-semibold text-[#15803D]">
                   Auto {settings.agentCommissionPct}% Agent Fee Preview
                 </p>
@@ -1301,35 +1283,48 @@ export function AgentDashboard() {
               </div>
             </div>
 
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Precise Lodge Address (Hidden until booked)
-              </label>
-              <input
-                required
-                value={preciseAddress}
-                onChange={(e) => setPreciseAddress(e.target.value)}
-                placeholder="Plot & street name in Uturu..."
-                className="w-full px-3 py-2.5 text-sm border border-slate-200 rounded-xl"
+            {/* Section 1: WHERE IS THIS LODGE LOCATED? + Section 2: FIND THE LODGE ENTRANCE */}
+            <div className="border-t border-slate-200 pt-5 space-y-4">
+              <div className="space-y-2">
+                <h3 className="text-xs sm:text-sm font-display font-bold text-[#111827]">
+                  WHERE IS THIS LODGE LOCATED?
+                </h3>
+                <div>
+                  <label htmlFor="agent-lodge-street-address" className="block text-xs font-medium text-slate-700 mb-1">
+                    Lodge Street Address
+                  </label>
+                  <input
+                    id="agent-lodge-street-address"
+                    required
+                    value={preciseAddress}
+                    onChange={(e) => setPreciseAddress(e.target.value)}
+                    placeholder="e.g. No. 12 Miracle Avenue, Uturu"
+                    className="w-full min-h-[44px] px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#16A34A]"
+                  />
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Only shared with students after their booking payment clears online.
+                  </p>
+                </div>
+              </div>
+
+              {/* Interactive Google Maps Entrance Selector (saves exact coordinates automatically) */}
+              <AgentLocationMapPicker
+                lat={mapCoords.lat}
+                lng={mapCoords.lng}
+                hasSelectedPin={coordsSelected}
+                pinConfirmed={entranceConfirmed}
+                onConfirmChange={setEntranceConfirmed}
+                gateOrigin={activeGateOrigin}
+                onChange={(c) => {
+                  setMapCoords({ lat: c.lat, lng: c.lng });
+                  setCoordsSelected(true);
+                  setLocationArea(inferUturuLocationArea({ lat: c.lat, lng: c.lng }, c.addressSuggestion || preciseAddress));
+                  if (c.addressSuggestion && !preciseAddress.trim()) {
+                    setPreciseAddress(c.addressSuggestion);
+                  }
+                }}
               />
             </div>
-
-            {/* Interactive Google Maps Pin Picker */}
-            <AgentLocationMapPicker
-              lat={mapCoords.lat}
-              lng={mapCoords.lng}
-              hasSelectedPin={coordsSelected}
-              pinConfirmed={entranceConfirmed}
-              onConfirmChange={setEntranceConfirmed}
-              gateOrigin={activeGateOrigin}
-              onChange={(c) => {
-                setMapCoords({ lat: c.lat, lng: c.lng });
-                setCoordsSelected(true);
-                if (c.addressSuggestion && !preciseAddress.trim()) {
-                  setPreciseAddress(c.addressSuggestion);
-                }
-              }}
-            />
 
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">

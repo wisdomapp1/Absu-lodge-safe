@@ -6,6 +6,7 @@ import {
   buildOfficialGoogleMapsDirectionsUrl,
   calculateHaversineDistanceKm,
   calculateHaversineDistanceMeters,
+  inferUturuLocationArea,
   isValidCoordinate,
   isWithinUturuArea,
   LEGACY_UNVERIFIED_GATE_COORDS,
@@ -82,6 +83,22 @@ test('validates lodge coordinates, confirmation checkbox, and rejects unmoved ga
     }).valid,
     true
   );
+});
+
+test('infers Uturu neighborhood area automatically from address or map pin coordinates', () => {
+  assert.equal(
+    inferUturuLocationArea({ lat: 5.8304, lng: 7.3911 }, 'No. 12 Miracle Avenue, Uturu'),
+    'ABSU Gate'
+  );
+  assert.equal(
+    inferUturuLocationArea({ lat: 5.834, lng: 7.386 }, 'Okigwe Road Junction, Uturu'),
+    'Okigwe Road'
+  );
+  assert.equal(
+    inferUturuLocationArea({ lat: 5.8229, lng: 7.3992 }, 'New Hostel Lane, Uturu'),
+    'Back Gate'
+  );
+  assert.equal(inferUturuLocationArea(null, 'Uturu Central Lodge'), 'Uturu');
 });
 
 test('requires at least 3 genuine photos including at least 1 approach-road photo for agent submission', () => {
