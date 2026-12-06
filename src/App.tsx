@@ -16,6 +16,7 @@ import { SugAdminDashboard } from './components/SugAdminDashboard';
 import { SupportChatWidget } from './components/SupportChatWidget';
 import { TechAdminDashboard } from './components/TechAdminDashboard';
 import { MarketplaceProvider, useMarketplace } from './context/MarketplaceContext';
+import { getSupabaseDiagnostics } from './lib/supabase';
 
 function readConfirmTokenFromUrl(): string | null {
   if (typeof window === 'undefined') return null;
@@ -31,6 +32,8 @@ function AppShell() {
     toast,
     activeAuthFlow,
     authCallbackState,
+    authDiagnostics,
+    supabaseConfigured,
     authReady,
     authError,
     clearAuthError,
@@ -104,13 +107,35 @@ function AppShell() {
     activeAuthFlow === 'agent-invite' ||
     activeAuthFlow === 'admin-invite' ||
     activeAuthFlow === 'recovery' ||
-    activeAuthFlow === 'link-error'
+    activeAuthFlow === 'link-error' ||
+    authDiagnostics.passwordSetupState === 'completed' ||
+    authDiagnostics.passwordSetupState === 'already_accepted'
   ) {
     return <AgentInviteSetupView />;
   }
 
+  const missingProdConfig = import.meta.env.PROD && !supabaseConfigured;
+  const prodDiag = missingProdConfig ? getSupabaseDiagnostics() : null;
+
   return (
     <div className="min-h-screen flex flex-col bg-white text-[#111827]">
+      {missingProdConfig && (
+        <div
+          role="alert"
+          className="bg-rose-900 text-white px-4 py-3 text-xs border-b border-rose-700"
+        >
+          <div className="max-w-7xl mx-auto flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-rose-200 shrink-0" />
+            <span>
+              <strong>Production Supabase Configuration Error:</strong> Missing or invalid{' '}
+              <span className="font-mono">
+                {prodDiag?.missingVars.join(', ') || 'VITE_SUPABASE_URL, VITE_SUPABASE_ANON_KEY'}
+              </span>
+              . Configure these environment variables in Vercel and redeploy.
+            </span>
+          </div>
+        </div>
+      )}
       {mapsQuotaExceeded && (
         <div
           role="alert"

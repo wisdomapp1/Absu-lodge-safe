@@ -123,10 +123,12 @@ import {
   fetchUserProfileRow,
   getAuthRedirectUrl,
   getSupabaseClient,
+  getSupabaseDiagnostics,
   invokeSupabaseEdgeFunction,
   isSupabaseConfigured,
   parseAuthCallbackFromUrl,
   processSupabaseAuthCallback,
+  resetAuthCallbackCache,
   subscribeMarketplaceRealtime,
   testSupabaseConnection,
 } from '../lib/supabase';
@@ -187,6 +189,12 @@ interface MarketplaceContextValue {
   authLinkError: string | null;
   authDiagnostics: AuthCallbackDiagnostics;
   clearAuthFlow: () => void;
+  retryAuthCallbackVerification: () => Promise<void>;
+  completeOnboardingSuccessRedirect: () => void;
+  requestExpiredInviteResend: (
+    email: string,
+    note?: string
+  ) => Promise<{ ok: boolean; error?: string; ticketNumber?: string }>;
   pendingVerificationEmail: string | null;
   setPendingVerificationEmail: (email: string | null) => void;
   profileSyncWarning: string | null;
@@ -659,7 +667,11 @@ function mapSupportMessageRow(raw: Record<string, any>): SupportMessage {
   };
 }
 
+const IS_PRODUCTION_BUILD =
+  typeof import.meta !== 'undefined' && Boolean(import.meta.env?.PROD);
+
 function readInitialSandboxDemoUser(): UserProfile | null {
+  if (IS_PRODUCTION_BUILD) return null;
   if (typeof window === 'undefined') return null;
   try {
     const saved = window.sessionStorage.getItem(SANDBOX_DEMO_ROLE_KEY) as
@@ -719,6 +731,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
   const manualSignInPendingRef = useRef(false);
   const onboardingInFlightRef = useRef(false);
   const inFlightSessionSyncRef = useRef<{ key: string; promise: Promise<void> } | null>(null);
+  const retryAuthInitRef = useRef<(() => Promise<void>) | null>(null);
   const [dataError, setDataError] = useState<string | null>(null);
   const [supabaseConfigured] = useState(() => isSupabaseConfigured());
   const [supabaseConnected, setSupabaseConnected] = useState(false);
@@ -1317,6 +1330,31 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
   useEffect(() => {
     const supabase = getSupabaseClient();
     if (!supabase) {
+      if (IS_PRODUCTION_BUILD) {
+        const diag = getSupabaseDiagnostics();
+        const missingList = diag.missingVars.length
+          ? diag.missingVars.join(', ')
+          : 'VITE_SUPABASE_URL, VITE_SUPABASE_ANON_KEY';
+        const prodConfigErr = `Production Supabase configuration error: missing or invalid ${missingList}. Configure both variables in Vercel Project Settings -> Environment Variables and redeploy.`;
+        setAuthError(prodConfigErr);
+        setDataError(prodConfigErr);
+        const parsedOnEntry = parseAuthCallbackFromUrl();
+        if (
+          parsedOnEntry.hasSessionExchangeParams ||
+          parsedOnEntry.flow === 'agent-invite' ||
+          parsedOnEntry.flow === 'admin-invite' ||
+          parsedOnEntry.flow === 'recovery'
+        ) {
+          setActiveAuthFlow('link-error');
+          setAuthCallbackState('error');
+          setAuthLinkError(prodConfigErr);
+          patchAuthDiagnostics({
+            processingStatus: 'failed',
+            passwordSetupState: 'error',
+            lastError: prodConfigErr,
+          });
+        }
+      }
       setAuthReady(true);
       return;
     }
@@ -1590,17 +1628,21 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
             lastError: linkErrMsg,
           });
         } else if (flowResolution.alreadyActivated) {
-          clearAuthFlow();
+          const inviteFlow: AuthFlowType =
+            isSugAdminRole(authoritativeRole) || isSuperAdminRole(authoritativeRole)
+              ? 'admin-invite'
+              : 'agent-invite';
+          setActiveAuthFlow(inviteFlow);
+          setAuthLinkError(null);
+          setAuthCallbackState('ready');
           patchAuthDiagnostics({
             sessionFound: true,
             authenticatedUserId: sbUser.id,
             serverRole: authoritativeRole,
-            pendingInvitationStatus: inviteLookup.lookupStatus,
-            passwordSetupState: 'completed',
+            pendingInvitationStatus: 'found_accepted',
+            passwordSetupState: 'already_accepted',
             lastError: undefined,
           });
-          routeToDashboardForRole(authoritativeRole);
-          showToast('info', 'Your account is already active. Redirecting to your portal.');
         } else if (flowResolution.flow === 'student-verify') {
           setAuthCallbackState('ready');
           setPendingVerificationEmail(null);
@@ -1769,14 +1811,81 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       void syncAuthenticatedUser(event, session as any);
     });
 
+    retryAuthInitRef.current = initializeAuthAndData;
     void initializeAuthAndData();
 
     return () => {
       isMounted = false;
+      retryAuthInitRef.current = null;
       subscription.unsubscribe();
       unsubRealtime();
     };
   }, []);
+
+  const retryAuthCallbackVerification = async () => {
+    resetAuthCallbackCache();
+    setAuthCallbackState('processing');
+    setAuthLinkError(null);
+    patchAuthDiagnostics({
+      processingStatus: 'started',
+      passwordSetupState: 'verifying',
+      lastError: undefined,
+    });
+    if (retryAuthInitRef.current) {
+      await retryAuthInitRef.current();
+    } else {
+      const conn = await testSupabaseConnection();
+      setSupabaseConnected(conn.connected);
+      if (!conn.connected) {
+        setAuthCallbackState('error');
+        setAuthLinkError(conn.error || 'Unable to connect to Supabase.');
+        patchAuthDiagnostics({
+          processingStatus: 'failed',
+          passwordSetupState: 'error',
+          lastError: conn.error || 'Unable to connect to Supabase.',
+        });
+      }
+      setAuthReady(true);
+    }
+  };
+
+  const completeOnboardingSuccessRedirect = () => {
+    const activeUser = currentUserRef.current;
+    clearAuthFlow();
+    if (activeUser) {
+      routeToDashboardForRole(activeUser.role);
+    } else {
+      setActivePage('home');
+    }
+  };
+
+  const requestExpiredInviteResend = async (
+    email: string,
+    note?: string
+  ): Promise<{ ok: boolean; error?: string; ticketNumber?: string }> => {
+    const check = validateEmailAddress(email);
+    if (!check.valid) {
+      return { ok: false, error: check.error || 'Enter the email address that received the invitation.' };
+    }
+    const res = await createHumanSupportTicket({
+      subject: `Resend Expired Invitation — ${check.normalized}`,
+      question:
+        `An invited account (${check.normalized}) attempted to open an expired invitation link and is requesting an administrator resend.` +
+        (note?.trim() ? `\n\nNote: ${note.trim()}` : ''),
+      category: 'Agent Onboarding & KYC',
+      guestEmail: check.normalized,
+      guestName: currentUserRef.current?.fullName || check.normalized,
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        error:
+          res.error ||
+          'Direct automatic resend request could not be queued while signed out. Contact your ABSU SUG Admin or Platform Technician directly with this email address.',
+      };
+    }
+    return { ok: true, ticketNumber: res.ticket?.ticketNumber };
+  };
 
   // Background check every 15s to auto-release expired 30-min room reservation locks
   useEffect(() => {
@@ -1885,8 +1994,10 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     const supabase = getSupabaseClient();
     if (!supabase) {
       showToast(
-        'info',
-        'Configure VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY for Google OAuth, or use the Sandbox Role Switcher below.'
+        IS_PRODUCTION_BUILD ? 'error' : 'info',
+        IS_PRODUCTION_BUILD
+          ? 'Supabase environment variables (VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY) are missing in Vercel.'
+          : 'Configure VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY for Google OAuth, or use the Sandbox Role Switcher below.'
       );
       return;
     }
@@ -1936,8 +2047,9 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     if (!supabase) {
       return {
         ok: false,
-        error:
-          'Supabase environment variables (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY) are not configured. Live authentication requires Supabase configuration; use the Sandbox Role Switcher below only for local UI preview.',
+        error: IS_PRODUCTION_BUILD
+          ? 'Supabase environment variables (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY) are not configured in this production deployment.'
+          : 'Supabase environment variables (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY) are not configured. Live authentication requires Supabase configuration; use the Sandbox Role Switcher below only for local UI preview.',
       };
     }
 
@@ -2188,7 +2300,29 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
 
       if (!fnRes.ok || !fnRes.data?.ok) {
         const errMsg = fnRes.error || 'Could not finalize agent invitation with backend.';
-        patchAuthDiagnostics({ passwordSetupState: 'error', lastError: errMsg });
+        const derivedInvStatus: AuthCallbackDiagnostics['pendingInvitationStatus'] =
+          /expired/i.test(errMsg)
+            ? 'found_expired'
+            : /revoked|suspended/i.test(errMsg)
+            ? 'found_revoked'
+            : /already.*accepted|already.*used/i.test(errMsg)
+            ? 'found_accepted'
+            : 'error';
+        patchAuthDiagnostics({
+          pendingInvitationStatus: derivedInvStatus,
+          passwordSetupState:
+            derivedInvStatus === 'found_accepted'
+              ? 'already_accepted'
+              : derivedInvStatus === 'found_expired' || derivedInvStatus === 'found_revoked'
+              ? 'invalid_link'
+              : 'error',
+          lastError: errMsg,
+        });
+        if (derivedInvStatus === 'found_expired' || derivedInvStatus === 'found_revoked') {
+          setAuthCallbackState('invalid');
+          setActiveAuthFlow('link-error');
+          setAuthLinkError(errMsg);
+        }
         return {
           ok: false,
           error: errMsg,
@@ -2253,7 +2387,9 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       setAuthError(null);
       setCurrentUser(hydratedAgent);
       await hydrateFromSupabase(hydratedAgent);
-      clearAuthFlow();
+      setActiveAuthFlow('agent-invite');
+      setAuthCallbackState('ready');
+      setAuthLinkError(null);
       patchAuthDiagnostics({
         sessionFound: true,
         authenticatedUserId: verifiedUser.id,
@@ -2262,8 +2398,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         passwordSetupState: 'completed',
         lastError: undefined,
       });
-      setActivePage('agent-dashboard');
-      showToast('success', 'Agent password set! Welcome to your ABSU Agent Dashboard.');
+      showToast('success', 'Agent password successfully created! Opening your Agent Dashboard...');
       return { ok: true };
     } finally {
       onboardingInFlightRef.current = false;
@@ -2329,7 +2464,29 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
 
       if (!fnRes.ok || !fnRes.data?.ok) {
         const errMsg = fnRes.error || 'Could not finalize official admin invitation.';
-        patchAuthDiagnostics({ passwordSetupState: 'error', lastError: errMsg });
+        const derivedInvStatus: AuthCallbackDiagnostics['pendingInvitationStatus'] =
+          /expired/i.test(errMsg)
+            ? 'found_expired'
+            : /revoked|suspended/i.test(errMsg)
+            ? 'found_revoked'
+            : /already.*accepted|already.*used/i.test(errMsg)
+            ? 'found_accepted'
+            : 'error';
+        patchAuthDiagnostics({
+          pendingInvitationStatus: derivedInvStatus,
+          passwordSetupState:
+            derivedInvStatus === 'found_accepted'
+              ? 'already_accepted'
+              : derivedInvStatus === 'found_expired' || derivedInvStatus === 'found_revoked'
+              ? 'invalid_link'
+              : 'error',
+          lastError: errMsg,
+        });
+        if (derivedInvStatus === 'found_expired' || derivedInvStatus === 'found_revoked') {
+          setAuthCallbackState('invalid');
+          setActiveAuthFlow('link-error');
+          setAuthLinkError(errMsg);
+        }
         return { ok: false, error: errMsg };
       }
 
@@ -2395,7 +2552,9 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       setAuthError(null);
       setCurrentUser(hydratedAdmin);
       await hydrateFromSupabase(hydratedAdmin);
-      clearAuthFlow();
+      setActiveAuthFlow('admin-invite');
+      setAuthCallbackState('ready');
+      setAuthLinkError(null);
       patchAuthDiagnostics({
         sessionFound: true,
         authenticatedUserId: verifiedUser.id,
@@ -2404,8 +2563,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         passwordSetupState: 'completed',
         lastError: undefined,
       });
-      routeToDashboardForRole(assignedRole);
-      showToast('success', 'Official account setup complete! Redirecting to your portal.');
+      showToast('success', 'Official password successfully created! Opening your portal...');
       return { ok: true };
     } finally {
       onboardingInFlightRef.current = false;
@@ -2426,8 +2584,12 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       return { ok: false, error: 'Supabase is not configured in this environment.' };
     }
 
+    patchAuthDiagnostics({ passwordSetupState: 'submitting', lastError: undefined });
     const { error } = await supabase.auth.updateUser({ password: newPassword });
-    if (error) return { ok: false, error: error.message };
+    if (error) {
+      patchAuthDiagnostics({ passwordSetupState: 'error', lastError: error.message });
+      return { ok: false, error: error.message };
+    }
 
     const {
       data: { user },
@@ -2438,6 +2600,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       if (!identity.ok || !identity.role) {
         const msg = identity.error || 'Unable to verify your account permissions.';
         setAuthError(msg);
+        patchAuthDiagnostics({ passwordSetupState: 'error', lastError: msg });
         return { ok: false, error: msg };
       }
       if (!identity.isActive) {
@@ -2470,8 +2633,15 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         isDemo: false,
         createdAt: user.created_at || new Date().toISOString(),
       });
-      clearAuthFlow();
-      routeToDashboardForRole(identity.role);
+      setActiveAuthFlow('recovery');
+      setAuthCallbackState('ready');
+      patchAuthDiagnostics({
+        sessionFound: true,
+        authenticatedUserId: user.id,
+        serverRole: identity.role,
+        passwordSetupState: 'completed',
+        lastError: undefined,
+      });
     } else {
       clearAuthFlow();
       setActivePage('home');
@@ -2484,6 +2654,10 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
   const switchDemoRole = (
     role: 'student' | 'agent' | 'sug_admin' | 'super_admin' | 'sug_president' | 'tech_manager'
   ) => {
+    if (IS_PRODUCTION_BUILD) {
+      showToast('error', 'Sandbox demo accounts are disabled in production.');
+      return;
+    }
     const user = DEMO_USERS[role] || DEMO_USERS.student;
     try {
       window.sessionStorage.setItem(SANDBOX_DEMO_ROLE_KEY, role);
@@ -6149,6 +6323,9 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         authLinkError,
         authDiagnostics,
         clearAuthFlow,
+        retryAuthCallbackVerification,
+        completeOnboardingSuccessRedirect,
+        requestExpiredInviteResend,
         pendingVerificationEmail,
         setPendingVerificationEmail,
         profileSyncWarning,

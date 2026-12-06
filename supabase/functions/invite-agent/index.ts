@@ -1,4 +1,5 @@
 import {
+  assignInvitedUserRoleSafely,
   corsHeaders,
   getAuthenticatedUser,
   getServerRole,
@@ -119,25 +120,30 @@ Deno.serve(async (req) => {
     const nowIso = new Date().toISOString();
     const expiresIso = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
 
-    await supabase.from('profiles').upsert(
+    const { error: profileErr } = await supabase.from('profiles').upsert(
       {
         id: invitedUserId,
         full_name: fullName,
         email,
         whatsapp_number: normalizedWhatsapp,
         phone: normalizedWhatsapp,
+        is_active: true,
         updated_at: nowIso,
       },
       { onConflict: 'id' }
     );
+    if (profileErr) {
+      return jsonResponse({ error: profileErr.message }, 500);
+    }
 
-    await supabase.from('user_roles').upsert(
-      {
-        user_id: invitedUserId,
-        role: 'agent',
-      },
-      { onConflict: 'user_id' }
-    );
+    const roleAssign = await assignInvitedUserRoleSafely(supabase, {
+      userId: invitedUserId,
+      targetRole: 'agent',
+      replaceStudentBootstrap: true,
+    });
+    if (!roleAssign.ok) {
+      return jsonResponse({ error: roleAssign.error || 'Failed to assign agent role.' }, 500);
+    }
 
     const { data: invitationRow, error: invInsertError } = await supabase
       .from('agent_invitations')

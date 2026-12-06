@@ -27,6 +27,7 @@ export type PasswordSetupState =
   | 'ready_for_setup'
   | 'submitting'
   | 'completed'
+  | 'already_accepted'
   | 'invalid_link'
   | 'error';
 

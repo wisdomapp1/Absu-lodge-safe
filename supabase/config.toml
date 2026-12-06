@@ -1,10 +1,14 @@
 project_id = "jjidjcnyknoavmefrrpi"
 
+# Project jjidjcnyknoavmefrrpi uses asymmetric ES256 JWTs + sb_publishable_ keys.
+# Authenticated functions verify caller identity directly via supabase.auth.getUser(token)
+# inside getAuthenticatedUser(req), so gateway-level legacy verify_jwt must be false.
+
 [functions.initialize-payment]
-verify_jwt = true
+verify_jwt = false
 
 [functions.verify-payment]
-verify_jwt = true
+verify_jwt = false
 
 [functions.paystack-webhook]
 verify_jwt = false
@@ -16,43 +20,46 @@ verify_jwt = false
 verify_jwt = false
 
 [functions.request-refund]
-verify_jwt = true
+verify_jwt = false
 
 [functions.process-refund]
-verify_jwt = true
+verify_jwt = false
 
 [functions.notify-booking-agent]
-verify_jwt = true
+verify_jwt = false
 
 [functions.notify-booking-student]
-verify_jwt = true
+verify_jwt = false
+
+[functions.notify-dispatch]
+verify_jwt = false
 
 [functions.manage-agent-approval]
-verify_jwt = true
+verify_jwt = false
 
 [functions.manage-lodge-approval]
-verify_jwt = true
+verify_jwt = false
 
 [functions.invite-agent]
-verify_jwt = true
+verify_jwt = false
 
 [functions.manage-agent-invitation]
-verify_jwt = true
+verify_jwt = false
 
 [functions.complete-agent-invite]
-verify_jwt = true
+verify_jwt = false
 
 [functions.invite-sug-admin]
-verify_jwt = true
+verify_jwt = false
 
 [functions.invite-tech-admin]
-verify_jwt = true
+verify_jwt = false
 
 [functions.manage-admin-access]
-verify_jwt = true
+verify_jwt = false
 
 [functions.complete-admin-invite]
-verify_jwt = true
+verify_jwt = false
 
 # Hourly Cron Schedules (Apply in Supabase Dashboard -> Edge Functions / pg_cron):
 # - process-auto-confirmations: "0 * * * *" (Every hour)

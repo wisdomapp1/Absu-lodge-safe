@@ -21,6 +21,7 @@ import {
   validatePasswordStrength,
   validatePasswordsMatch,
 } from '../domain/validation';
+import { getSupabaseDiagnostics } from '../lib/supabase';
 
 export function AuthModal() {
   const {
@@ -257,7 +258,7 @@ export function AuthModal() {
                 tab === 'signin' ? 'bg-white text-[#111827] shadow-sm' : 'text-slate-600'
               }`}
             >
-              Sign In / Demo Roles
+              {import.meta.env.DEV ? 'Sign In / Demo Roles' : 'Sign In'}
             </button>
             <button
               type="button"
@@ -288,6 +289,23 @@ export function AuthModal() {
           {/* TAB 1: SIGN IN & PRESERVED SANDBOX ROLE SWITCHER */}
           {tab === 'signin' && (
             <div className="space-y-5">
+              {!supabaseConfigured && import.meta.env.PROD && (
+                <div className="bg-rose-50 border border-rose-200 rounded-xl p-3 text-xs text-rose-900 flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-700" />
+                  <div>
+                    <p className="font-bold">Production Supabase Configuration Missing</p>
+                    <p className="mt-0.5">
+                      Missing or invalid environment variable(s):{' '}
+                      <span className="font-mono font-semibold">
+                        {getSupabaseDiagnostics().missingVars.join(', ') ||
+                          'VITE_SUPABASE_URL, VITE_SUPABASE_ANON_KEY'}
+                      </span>
+                      . Configure them in Vercel Project Settings and redeploy.
+                    </p>
+                  </div>
+                </div>
+              )}
+
               <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 text-xs text-slate-600 leading-relaxed">
                 Sign in with your Supabase email and password for{' '}
                 <strong className="text-[#111827]">
@@ -429,75 +447,77 @@ export function AuthModal() {
                 </div>
               )}
 
-              {/* Preserved Sandbox Role Switcher (Strictly isolated from real Supabase Auth) */}
-              <div className="border-t border-slate-200 pt-4 space-y-3">
-                <div>
-                  <p className="text-xs font-bold text-[#15803D]">
-                    Sandbox Role Switcher (ABSU Testing)
-                  </p>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    Preview Student, Verified Agent, SUG Admin, or Super Admin dashboards in local sandbox mode (separate from real Supabase Auth).
-                  </p>
+              {/* Sandbox Role Switcher is restricted to DEV builds only */}
+              {import.meta.env.DEV && (
+                <div className="border-t border-slate-200 pt-4 space-y-3">
+                  <div>
+                    <p className="text-xs font-bold text-[#15803D]">
+                      Sandbox Role Switcher (ABSU Testing)
+                    </p>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Preview Student, Verified Agent, SUG Admin, or Super Admin dashboards in local sandbox mode (separate from real Supabase Auth).
+                    </p>
+                  </div>
+
+                  <div className="grid sm:grid-cols-2 gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => switchDemoRole('student')}
+                      className="text-left p-3.5 border border-slate-200 rounded-xl hover:border-[#16A34A] hover:bg-green-50/40 transition-colors"
+                    >
+                      <p className="text-xs font-bold text-[#111827] flex items-center gap-1.5">
+                        <UserCheck className="w-3.5 h-3.5 text-[#16A34A]" />
+                        <span>Student Demo Account</span>
+                      </p>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        Lock rooms, pay direct rent, receipts &amp; invoices
+                      </p>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => switchDemoRole('agent')}
+                      className="text-left p-3.5 border border-slate-200 rounded-xl hover:border-[#16A34A] hover:bg-green-50/40 transition-colors"
+                    >
+                      <p className="text-xs font-bold text-[#111827] flex items-center gap-1.5">
+                        <UserPlus className="w-3.5 h-3.5 text-[#16A34A]" />
+                        <span>Verified Agent Demo Account</span>
+                      </p>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        Lodges &amp; rooms, landlords, 40% Agent Fee share
+                      </p>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => switchDemoRole('sug_admin')}
+                      className="text-left p-3.5 border border-slate-200 rounded-xl hover:border-[#16A34A] hover:bg-green-50/40 transition-colors"
+                    >
+                      <p className="text-xs font-bold text-[#111827] flex items-center gap-1.5">
+                        <Shield className="w-3.5 h-3.5 text-[#16A34A]" />
+                        <span>SUG Admin Demo Account</span>
+                      </p>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        Invite agents, approve lodges, view 35% SUG share
+                      </p>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => switchDemoRole('super_admin')}
+                      className="text-left p-3.5 border border-slate-200 rounded-xl hover:border-[#16A34A] hover:bg-green-50/40 transition-colors"
+                    >
+                      <p className="text-xs font-bold text-[#111827] flex items-center gap-1.5">
+                        <Shield className="w-3.5 h-3.5 text-[#111827]" />
+                        <span>Super Admin Demo Account</span>
+                      </p>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        Settings, Bank Changes, 48h Splits &amp; Confirmations
+                      </p>
+                    </button>
+                  </div>
                 </div>
-
-                <div className="grid sm:grid-cols-2 gap-2.5">
-                  <button
-                    type="button"
-                    onClick={() => switchDemoRole('student')}
-                    className="text-left p-3.5 border border-slate-200 rounded-xl hover:border-[#16A34A] hover:bg-green-50/40 transition-colors"
-                  >
-                    <p className="text-xs font-bold text-[#111827] flex items-center gap-1.5">
-                      <UserCheck className="w-3.5 h-3.5 text-[#16A34A]" />
-                      <span>Student Demo Account</span>
-                    </p>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      Lock rooms, pay direct rent, receipts &amp; invoices
-                    </p>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => switchDemoRole('agent')}
-                    className="text-left p-3.5 border border-slate-200 rounded-xl hover:border-[#16A34A] hover:bg-green-50/40 transition-colors"
-                  >
-                    <p className="text-xs font-bold text-[#111827] flex items-center gap-1.5">
-                      <UserPlus className="w-3.5 h-3.5 text-[#16A34A]" />
-                      <span>Verified Agent Demo Account</span>
-                    </p>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      Lodges &amp; rooms, landlords, 40% Agent Fee share
-                    </p>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => switchDemoRole('sug_admin')}
-                    className="text-left p-3.5 border border-slate-200 rounded-xl hover:border-[#16A34A] hover:bg-green-50/40 transition-colors"
-                  >
-                    <p className="text-xs font-bold text-[#111827] flex items-center gap-1.5">
-                      <Shield className="w-3.5 h-3.5 text-[#16A34A]" />
-                      <span>SUG Admin Demo Account</span>
-                    </p>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      Invite agents, approve lodges, view 35% SUG share
-                    </p>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => switchDemoRole('super_admin')}
-                    className="text-left p-3.5 border border-slate-200 rounded-xl hover:border-[#16A34A] hover:bg-green-50/40 transition-colors"
-                  >
-                    <p className="text-xs font-bold text-[#111827] flex items-center gap-1.5">
-                      <Shield className="w-3.5 h-3.5 text-[#111827]" />
-                      <span>Super Admin Demo Account</span>
-                    </p>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      Settings, Bank Changes, 48h Splits &amp; Confirmations
-                    </p>
-                  </button>
-                </div>
-              </div>
+              )}
             </div>
           )}
 

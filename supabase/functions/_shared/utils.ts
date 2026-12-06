@@ -30,27 +30,36 @@ export function resolveSafeRedirectUrl(
   requestedOrigin: string | undefined,
   flow: 'agent-invite' | 'admin-invite' | 'recovery' | 'student-verify'
 ): string {
+  const configuredAppUrl = (Deno.env.get('APP_URL') || '').trim();
   const fallbackOrigin =
-    Deno.env.get('APP_URL') || 'https://absu-lodge-safe.vercel.app';
+    configuredAppUrl && !configuredAppUrl.includes('.run.app')
+      ? configuredAppUrl
+      : 'https://absu-lodge-safe.vercel.app';
   const candidate = (requestedOrigin || '').trim();
   try {
     if (candidate) {
       const parsed = new URL(candidate);
       const isLocal =
         parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
-      if (parsed.protocol === 'https:' || (isLocal && parsed.protocol === 'http:')) {
+      const isEphemeralRunApp = parsed.hostname.endsWith('.run.app');
+      if (
+        !isEphemeralRunApp &&
+        (parsed.protocol === 'https:' || (isLocal && parsed.protocol === 'http:'))
+      ) {
         return `${parsed.origin}/?authFlow=${flow}`;
       }
     }
   } catch {
-    // Fallback to configured APP_URL
+    // Fallback to production APP_URL
   }
   return `${fallbackOrigin.replace(/\/$/, '')}/?authFlow=${flow}`;
 }
 
 export function getServiceClient() {
-  const url = Deno.env.get('SUPABASE_URL') || 'https://jjidjcnyknoavmefrrpi.supabase.co';
-  const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
+  const url = (
+    Deno.env.get('SUPABASE_URL') || 'https://jjidjcnyknoavmefrrpi.supabase.co'
+  ).trim();
+  const serviceKey = (Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '').trim();
   if (!serviceKey) {
     throw new Error('SUPABASE_SERVICE_ROLE_KEY is not configured in Edge Function secrets.');
   }
@@ -62,17 +71,99 @@ export async function getAuthenticatedUser(req: Request) {
   if (!authHeader?.startsWith('Bearer ')) {
     return null;
   }
-  const token = authHeader.slice(7);
-  const url = Deno.env.get('SUPABASE_URL') || 'https://jjidjcnyknoavmefrrpi.supabase.co';
-  const anonKey = Deno.env.get('SUPABASE_ANON_KEY') || Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
-  if (!anonKey) return null;
+  const token = authHeader.slice(7).trim();
+  if (!token) {
+    return null;
+  }
+  const url = (
+    Deno.env.get('SUPABASE_URL') || 'https://jjidjcnyknoavmefrrpi.supabase.co'
+  ).trim();
+  const key = (
+    Deno.env.get('SUPABASE_ANON_KEY') ||
+    Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ||
+    ''
+  ).trim();
+  if (!key) return null;
 
-  const client = createClient(url, anonKey, {
-    global: { headers: { Authorization: `Bearer ${token}` } },
+  const client = createClient(url, key, {
     auth: { persistSession: false },
   });
-  const { data } = await client.auth.getUser();
-  return data?.user || null;
+  const { data, error } = await client.auth.getUser(token);
+  if (error || !data?.user) {
+    return null;
+  }
+  return data.user;
+}
+
+export async function assignInvitedUserRoleSafely(
+  supabase: ReturnType<typeof getServiceClient>,
+  params: {
+    userId: string;
+    targetRole: string;
+    officeTitle?: string | null;
+    replaceStudentBootstrap?: boolean;
+  }
+): Promise<{ ok: boolean; error?: string }> {
+  const nowIso = new Date().toISOString();
+  const { data: existingRows, error: selectErr } = await supabase
+    .from('user_roles')
+    .select('role, is_active')
+    .eq('user_id', params.userId);
+
+  if (selectErr) {
+    return { ok: false, error: selectErr.message };
+  }
+
+  const rows = existingRows || [];
+  if (params.replaceStudentBootstrap && params.targetRole !== 'student') {
+    const onlyStudentRows =
+      rows.length > 0 && rows.every((r: { role?: string | null }) => r.role === 'student');
+    if (onlyStudentRows) {
+      const { error: delErr } = await supabase
+        .from('user_roles')
+        .delete()
+        .eq('user_id', params.userId)
+        .eq('role', 'student');
+      if (delErr) {
+        return { ok: false, error: delErr.message };
+      }
+    }
+  }
+
+  const hasTarget = rows.some((r: { role?: string | null }) => r.role === params.targetRole);
+  if (hasTarget) {
+    const updatePayload: Record<string, unknown> = {
+      is_active: true,
+      updated_at: nowIso,
+    };
+    if (params.officeTitle !== undefined) {
+      updatePayload.office_title = params.officeTitle;
+    }
+    const { error: updErr } = await supabase
+      .from('user_roles')
+      .update(updatePayload)
+      .eq('user_id', params.userId)
+      .eq('role', params.targetRole);
+    if (updErr) {
+      return { ok: false, error: updErr.message };
+    }
+    return { ok: true };
+  }
+
+  const insertPayload: Record<string, unknown> = {
+    user_id: params.userId,
+    role: params.targetRole,
+    is_active: true,
+    updated_at: nowIso,
+  };
+  if (params.officeTitle !== undefined) {
+    insertPayload.office_title = params.officeTitle;
+  }
+  const { error: insErr } = await supabase.from('user_roles').insert(insertPayload);
+  if (insErr) {
+    return { ok: false, error: insErr.message };
+  }
+  return { ok: true };
 }
 
 const EDGE_ROLE_PRIORITY: Record<string, number> = {

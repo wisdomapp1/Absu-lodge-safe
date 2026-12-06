@@ -1,4 +1,5 @@
 import {
+  assignInvitedUserRoleSafely,
   corsHeaders,
   getAuthenticatedUser,
   getServiceClient,
@@ -141,11 +142,22 @@ Deno.serve(async (req) => {
       );
     }
 
-    await supabase.from('profiles').upsert(
+    const rollbackAdminPending = async () => {
+      await supabase
+        .from('admin_invitations')
+        .update({
+          status: 'pending',
+          accepted_at: null,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', invitation.id);
+    };
+
+    const { error: profErr } = await supabase.from('profiles').upsert(
       {
         id: user.id,
         full_name: invitation.full_name,
-        email: user.email.toLowerCase(),
+        email: normalizedEmail,
         whatsapp_number: invitation.whatsapp_number,
         phone: invitation.whatsapp_number,
         office_title: invitation.office_title,
@@ -154,17 +166,21 @@ Deno.serve(async (req) => {
       },
       { onConflict: 'id' }
     );
+    if (profErr) {
+      await rollbackAdminPending();
+      return jsonResponse({ error: profErr.message }, 500);
+    }
 
-    await supabase.from('user_roles').upsert(
-      {
-        user_id: user.id,
-        role: assignedRole,
-        is_active: true,
-        office_title: invitation.office_title,
-        updated_at: nowIso,
-      },
-      { onConflict: 'user_id' }
-    );
+    const roleAssign = await assignInvitedUserRoleSafely(supabase, {
+      userId: user.id,
+      targetRole: assignedRole,
+      officeTitle: invitation.office_title,
+      replaceStudentBootstrap: false,
+    });
+    if (!roleAssign.ok) {
+      await rollbackAdminPending();
+      return jsonResponse({ error: roleAssign.error || 'Failed to activate admin role.' }, 500);
+    }
 
     await supabase.auth.admin.updateUserById(user.id, {
       user_metadata: {

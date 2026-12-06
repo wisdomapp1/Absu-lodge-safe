@@ -1,4 +1,5 @@
 import {
+  assignInvitedUserRoleSafely,
   corsHeaders,
   getAuthenticatedUser,
   getServerRoleWithStatus,
@@ -160,7 +161,7 @@ Deno.serve(async (req) => {
     const targetUserId = inviteData.user.id;
     const expiresIso = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
 
-    await supabase.from('profiles').upsert(
+    const { error: profErr } = await supabase.from('profiles').upsert(
       {
         id: targetUserId,
         full_name: fullName,
@@ -173,17 +174,19 @@ Deno.serve(async (req) => {
       },
       { onConflict: 'id' }
     );
+    if (profErr) {
+      return jsonResponse({ error: profErr.message }, 500);
+    }
 
-    await supabase.from('user_roles').upsert(
-      {
-        user_id: targetUserId,
-        role: targetRole,
-        is_active: true,
-        office_title: officeTitle,
-        updated_at: nowIso,
-      },
-      { onConflict: 'user_id' }
-    );
+    const roleAssign = await assignInvitedUserRoleSafely(supabase, {
+      userId: targetUserId,
+      targetRole,
+      officeTitle,
+      replaceStudentBootstrap: true,
+    });
+    if (!roleAssign.ok) {
+      return jsonResponse({ error: roleAssign.error || 'Failed to assign admin role.' }, 500);
+    }
 
     const { data: invRow, error: invErr } = await supabase
       .from('admin_invitations')

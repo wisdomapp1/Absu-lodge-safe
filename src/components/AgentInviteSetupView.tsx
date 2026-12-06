@@ -1,12 +1,17 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
+  ArrowRight,
   CheckCircle2,
+  Clock,
   Eye,
   EyeOff,
   KeyRound,
+  Mail,
+  RefreshCw,
   ShieldCheck,
+  WifiOff,
 } from 'lucide-react';
 import { useMarketplace } from '../context/MarketplaceContext';
 import {
@@ -22,6 +27,9 @@ export function AgentInviteSetupView() {
     authDiagnostics,
     authReady,
     clearAuthFlow,
+    retryAuthCallbackVerification,
+    completeOnboardingSuccessRedirect,
+    requestExpiredInviteResend,
     currentUser,
     completeAgentInviteOnboarding,
     completeAdminInviteOnboarding,
@@ -35,6 +43,31 @@ export function AgentInviteSetupView() {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
+  const [resendEmail, setResendEmail] = useState(() => currentUser?.email || '');
+  const [resendNote, setResendNote] = useState('');
+  const [resendLoading, setResendLoading] = useState(false);
+  const [resendStatus, setResendStatus] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (currentUser?.email && !resendEmail) {
+      setResendEmail(currentUser.email);
+    }
+  }, [currentUser?.email, resendEmail]);
+
+  const isPasswordCreated =
+    authDiagnostics.passwordSetupState === 'completed' && Boolean(currentUser);
+
+  useEffect(() => {
+    if (!isPasswordCreated) return;
+    const timer = window.setTimeout(() => {
+      completeOnboardingSuccessRedirect();
+    }, 2200);
+    return () => window.clearTimeout(timer);
+  }, [isPasswordCreated, completeOnboardingSuccessRedirect]);
+
   if (!authReady || authCallbackState === 'processing') {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4 text-[#111827]">
@@ -45,10 +78,10 @@ export function AgentInviteSetupView() {
               ABSU LodgeSafe Authentication
             </p>
             <h1 className="text-xl font-display font-bold text-[#111827]">
-              Verifying Your Invitation Link
+              Processing Invitation Link
             </h1>
             <p className="text-xs text-slate-600 leading-relaxed">
-              Validating your official Supabase authentication token and loading your assigned
+              Validating your official Supabase authentication token and confirming your assigned
               account permissions...
             </p>
           </div>
@@ -60,39 +93,158 @@ export function AgentInviteSetupView() {
   if (
     (!activeAuthFlow || activeAuthFlow === 'student-verify') &&
     authCallbackState !== 'invalid' &&
-    authCallbackState !== 'error'
+    authCallbackState !== 'error' &&
+    authDiagnostics.passwordSetupState !== 'completed' &&
+    authDiagnostics.passwordSetupState !== 'already_accepted'
   ) {
     return null;
   }
 
-  const strength = validatePasswordStrength(newPassword);
+  const getPortalLabel = () => {
+    if (!currentUser) return 'Portal';
+    if (currentUser.role === 'agent') return 'Agent Dashboard';
+    if (currentUser.role === 'sug_president') return 'SUG President Portal';
+    if (currentUser.role === 'sug_admin') return 'SUG Admin Portal';
+    if (
+      currentUser.role === 'tech_admin' ||
+      currentUser.role === 'tech_manager' ||
+      currentUser.role === 'super_admin'
+    ) {
+      return 'Technician Console';
+    }
+    return 'Student Dashboard';
+  };
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  if (isPasswordCreated && currentUser) {
+    const portalLabel = getPortalLabel();
+    const isRecovery = activeAuthFlow === 'recovery';
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4 text-[#111827]">
+        <div className="max-w-md w-full bg-white border border-green-200 rounded-2xl p-6 sm:p-8 space-y-5 shadow-sm text-center">
+          <div className="w-12 h-12 rounded-2xl bg-green-50 text-[#16A34A] flex items-center justify-center mx-auto">
+            <CheckCircle2 className="w-7 h-7" />
+          </div>
+          <div className="space-y-1.5">
+            <p className="text-xs font-semibold text-[#16A34A]">
+              {isRecovery ? 'Password Reset Complete' : 'Invitation Completed'}
+            </p>
+            <h1 className="text-2xl font-display font-bold text-[#111827]">
+              Password Successfully Created
+            </h1>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              {isRecovery
+                ? 'Your new password has been saved. Redirecting you to your portal...'
+                : `Your account (${currentUser.email}) is now active with role "${currentUser.role}". Redirecting you to your ${portalLabel}...`}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={completeOnboardingSuccessRedirect}
+            className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 px-5 py-3 bg-[#16A34A] hover:bg-[#15803D] text-white text-sm font-bold rounded-xl"
+          >
+            <span>Open {portalLabel}</span>
+            <ArrowRight className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const isAlreadyAcceptedState =
+    authDiagnostics.passwordSetupState === 'already_accepted' ||
+    (authDiagnostics.pendingInvitationStatus === 'found_accepted' &&
+      authDiagnostics.passwordSetupState !== 'ready_for_setup' &&
+      authDiagnostics.passwordSetupState !== 'submitting') ||
+    /already.*used|already.*accepted|already.*completed/i.test(authLinkError || '');
+
+  if (isAlreadyAcceptedState) {
+    const portalLabel = getPortalLabel();
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4 text-[#111827]">
+        <div className="max-w-lg w-full bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 space-y-5 shadow-sm">
+          <div className="w-12 h-12 rounded-2xl bg-green-50 text-[#16A34A] flex items-center justify-center">
+            <CheckCircle2 className="w-6 h-6" />
+          </div>
+          <div className="space-y-1.5">
+            <p className="text-xs font-semibold text-[#16A34A]">
+              Invitation Status
+            </p>
+            <h1 className="text-xl font-display font-bold text-[#111827]">
+              Invitation Already Accepted
+            </h1>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              {currentUser
+                ? `Your account (${currentUser.email}) has already completed invitation onboarding and is active with role "${currentUser.role}".`
+                : 'This invitation link has already been accepted and used to activate the account. Sign in with your email and password to access your dashboard.'}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap gap-2.5">
+            {currentUser ? (
+              <button
+                type="button"
+                onClick={completeOnboardingSuccessRedirect}
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-bold bg-[#16A34A] hover:bg-[#15803D] text-white rounded-xl"
+              >
+                <span>Open {portalLabel}</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  clearAuthFlow();
+                  setAuthModalOpen(true);
+                }}
+                className="px-4 py-2.5 text-xs font-bold bg-[#16A34A] hover:bg-[#15803D] text-white rounded-xl"
+              >
+                Sign In with Password
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={clearAuthFlow}
+              className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-slate-700 border border-slate-200 rounded-xl hover:bg-slate-50"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>Return to Marketplace</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const isExpiredState =
+    authDiagnostics.pendingInvitationStatus === 'found_expired' ||
+    /otp_expired|has expired|token.*expired|link.*expired/i.test(authLinkError || '');
+
+  const isNetworkOrServerError =
+    !isExpiredState &&
+    (authCallbackState === 'error' ||
+      (authDiagnostics.passwordSetupState === 'error' &&
+        (!currentUser || activeAuthFlow === 'link-error')));
+
+  const handleRequestResend = async (e: React.FormEvent) => {
     e.preventDefault();
-    setError(null);
-
-    const pwCheck = validatePasswordStrength(newPassword);
-    if (!pwCheck.valid) {
-      setError(pwCheck.error || 'Password is too weak.');
-      return;
-    }
-    const matchCheck = validatePasswordsMatch(newPassword, confirmPassword);
-    if (!matchCheck.valid) {
-      setError(matchCheck.error || 'Passwords do not match.');
-      return;
-    }
-
-    setLoading(true);
-    const res =
-      activeAuthFlow === 'agent-invite'
-        ? await completeAgentInviteOnboarding(newPassword, confirmPassword)
-        : activeAuthFlow === 'admin-invite'
-        ? await completeAdminInviteOnboarding(newPassword, confirmPassword)
-        : await completePasswordRecovery(newPassword, confirmPassword);
-    setLoading(false);
-
-    if (!res.ok) {
-      setError(res.error || 'Could not complete password setup.');
+    setResendLoading(true);
+    setResendStatus(null);
+    const res = await requestExpiredInviteResend(resendEmail, resendNote);
+    setResendLoading(false);
+    if (res.ok) {
+      setResendStatus({
+        ok: true,
+        message: res.ticketNumber
+          ? `Resend request ${res.ticketNumber} submitted to ABSU Administration for ${resendEmail.trim().toLowerCase()}.`
+          : `Resend request submitted for ${resendEmail.trim().toLowerCase()}.`,
+      });
+    } else {
+      setResendStatus({
+        ok: false,
+        message:
+          res.error ||
+          'Unable to submit resend request automatically. Please contact your ABSU SUG Admin or Platform Technician directly.',
+      });
     }
   };
 
@@ -104,22 +256,114 @@ export function AgentInviteSetupView() {
   ) {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4 text-[#111827]">
-        <div className="max-w-lg w-full bg-white border border-rose-200 rounded-2xl p-6 space-y-4 shadow-sm">
-          <div className="w-12 h-12 rounded-2xl bg-rose-50 text-rose-700 flex items-center justify-center">
-            <AlertTriangle className="w-6 h-6" />
+        <div
+          className={`max-w-lg w-full bg-white border rounded-2xl p-6 space-y-4 shadow-sm ${
+            isExpiredState
+              ? 'border-amber-200'
+              : isNetworkOrServerError
+              ? 'border-slate-300'
+              : 'border-rose-200'
+          }`}
+        >
+          <div
+            className={`w-12 h-12 rounded-2xl flex items-center justify-center ${
+              isExpiredState
+                ? 'bg-amber-50 text-amber-700'
+                : isNetworkOrServerError
+                ? 'bg-slate-100 text-slate-700'
+                : 'bg-rose-50 text-rose-700'
+            }`}
+          >
+            {isExpiredState ? (
+              <Clock className="w-6 h-6" />
+            ) : isNetworkOrServerError ? (
+              <WifiOff className="w-6 h-6" />
+            ) : (
+              <AlertTriangle className="w-6 h-6" />
+            )}
           </div>
+
           <div className="space-y-1.5">
-            <p className="text-xs font-semibold text-rose-700">
-              Verification or Invitation Session Invalid
+            <p
+              className={`text-xs font-semibold ${
+                isExpiredState
+                  ? 'text-amber-700'
+                  : isNetworkOrServerError
+                  ? 'text-slate-700'
+                  : 'text-rose-700'
+              }`}
+            >
+              {isExpiredState
+                ? 'Invitation Link Expired'
+                : isNetworkOrServerError
+                ? 'Network or Verification Error'
+                : 'Invitation Invalid or Revoked'}
             </p>
             <h1 className="text-xl font-display font-bold text-[#111827]">
-              Unable to Verify Invitation Link
+              {isExpiredState
+                ? 'Your Invitation Link Has Expired'
+                : isNetworkOrServerError
+                ? 'Could Not Complete Verification'
+                : 'Unable to Verify Invitation Link'}
             </h1>
             <p className="text-xs text-slate-600 leading-relaxed">
               {authLinkError ||
-                'This Supabase invitation or recovery link is invalid, incomplete, or has expired. Ask an ABSU SUG Admin or Platform Technician to resend your official invitation link, or sign in if you already completed password setup.'}
+                (isExpiredState
+                  ? 'Supabase invitation links are single-use and time-limited. Ask an ABSU SUG Admin or Platform Technician to resend a fresh invitation link to your email.'
+                  : isNetworkOrServerError
+                  ? 'We could not complete verification with the authentication server. Check your internet connection and retry verification.'
+                  : 'This invitation link is invalid, incomplete, or has been revoked by an administrator.')}
             </p>
           </div>
+
+          {isExpiredState && (
+            <form
+              onSubmit={handleRequestResend}
+              className="bg-amber-50/70 border border-amber-200 rounded-xl p-4 space-y-3"
+            >
+              <div className="space-y-0.5">
+                <p className="text-xs font-bold text-[#111827] flex items-center gap-1.5">
+                  <Mail className="w-3.5 h-3.5 text-amber-700" />
+                  <span>Request Administrator to Resend Invitation</span>
+                </p>
+                <p className="text-[11px] text-slate-600">
+                  Enter your invited email address so an authorized ABSU SUG Admin or Technician can
+                  resend your onboarding link.
+                </p>
+              </div>
+              <input
+                type="email"
+                required
+                value={resendEmail}
+                onChange={(e) => setResendEmail(e.target.value)}
+                placeholder="your-invited-email@example.com"
+                className="w-full px-3 py-2 text-xs bg-white border border-amber-200 rounded-xl"
+              />
+              <input
+                type="text"
+                value={resendNote}
+                onChange={(e) => setResendNote(e.target.value)}
+                placeholder="Optional note (e.g. your full name)"
+                className="w-full px-3 py-2 text-xs bg-white border border-amber-200 rounded-xl"
+              />
+              {resendStatus && (
+                <p
+                  className={`text-[11px] font-medium ${
+                    resendStatus.ok ? 'text-[#15803D]' : 'text-rose-700'
+                  }`}
+                >
+                  {resendStatus.message}
+                </p>
+              )}
+              <button
+                type="submit"
+                disabled={resendLoading}
+                className="px-3.5 py-2 text-xs font-bold bg-[#111827] hover:bg-slate-800 text-white rounded-xl disabled:opacity-60"
+              >
+                {resendLoading ? 'Submitting Request...' : 'Request Invitation Resend'}
+              </button>
+            </form>
+          )}
 
           <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 text-[11px] text-slate-700 space-y-1.5">
             <p className="font-semibold text-slate-900">Safe Auth Diagnostics</p>
@@ -157,13 +401,29 @@ export function AgentInviteSetupView() {
           </div>
 
           <div className="flex flex-wrap gap-2.5 pt-2">
+            {isNetworkOrServerError && (
+              <button
+                type="button"
+                onClick={() => {
+                  void retryAuthCallbackVerification();
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-bold bg-[#16A34A] hover:bg-[#15803D] text-white rounded-xl"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Retry Verification</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
                 clearAuthFlow();
                 setAuthModalOpen(true);
               }}
-              className="px-4 py-2.5 text-xs font-bold bg-[#16A34A] hover:bg-[#15803D] text-white rounded-xl"
+              className={`px-4 py-2.5 text-xs font-bold rounded-xl ${
+                isNetworkOrServerError
+                  ? 'bg-[#111827] hover:bg-slate-800 text-white'
+                  : 'bg-[#16A34A] hover:bg-[#15803D] text-white'
+              }`}
             >
               Open Sign In
             </button>
@@ -180,6 +440,39 @@ export function AgentInviteSetupView() {
       </div>
     );
   }
+
+  const strength = validatePasswordStrength(newPassword);
+  const mismatch =
+    confirmPassword.length > 0 && !validatePasswordsMatch(newPassword, confirmPassword).valid;
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+
+    const pwCheck = validatePasswordStrength(newPassword);
+    if (!pwCheck.valid) {
+      setError(pwCheck.error || 'Password is too weak.');
+      return;
+    }
+    const matchCheck = validatePasswordsMatch(newPassword, confirmPassword);
+    if (!matchCheck.valid) {
+      setError(matchCheck.error || 'Passwords do not match.');
+      return;
+    }
+
+    setLoading(true);
+    const res =
+      activeAuthFlow === 'agent-invite'
+        ? await completeAgentInviteOnboarding(newPassword, confirmPassword)
+        : activeAuthFlow === 'admin-invite'
+        ? await completeAdminInviteOnboarding(newPassword, confirmPassword)
+        : await completePasswordRecovery(newPassword, confirmPassword);
+    setLoading(false);
+
+    if (!res.ok) {
+      setError(res.error || 'Could not complete password setup.');
+    }
+  };
 
   const isAgentInvite = activeAuthFlow === 'agent-invite';
   const isAdminInvite = activeAuthFlow === 'admin-invite';
@@ -216,9 +509,9 @@ export function AgentInviteSetupView() {
             </h1>
             <p className="text-xs text-slate-600">
               {isAgentInvite
-                ? 'Complete your invited agent onboarding by choosing a strong password. You will be redirected directly to your Agent Dashboard.'
+                ? 'Your invitation has been verified. Choose a strong password to activate your account and open your Agent Dashboard.'
                 : isAdminInvite
-                ? 'Complete your official administrative invitation by choosing a strong password. Your server-assigned role will take you straight to your governance console.'
+                ? 'Your administrative invitation has been verified. Choose a strong password to access your governance console.'
                 : 'Choose a strong new password for your ABSU LodgeSafe account.'}
             </p>
           </div>
@@ -227,7 +520,9 @@ export function AgentInviteSetupView() {
         <div className="bg-green-50 border border-green-200 rounded-xl p-4 space-y-1 text-xs">
           <p className="font-semibold text-[#15803D] flex items-center gap-1.5">
             <CheckCircle2 className="w-4 h-4" />
-            <span>Authenticated Invitation Details</span>
+            <span>
+              {isInvite ? 'Invitation Verified' : 'Recovery Session Verified'}
+            </span>
           </p>
           <p className="text-[#111827]">
             Full Name: <strong>{currentUser.fullName}</strong>
@@ -308,6 +603,11 @@ export function AgentInviteSetupView() {
               placeholder="Re-enter your password"
               className="w-full px-3 py-2.5 text-sm border border-slate-200 rounded-xl"
             />
+            {mismatch && (
+              <p className="text-[11px] mt-1 font-medium text-rose-700">
+                Passwords do not match.
+              </p>
+            )}
           </div>
 
           {error && (

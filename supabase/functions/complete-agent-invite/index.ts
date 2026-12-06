@@ -1,4 +1,5 @@
 import {
+  assignInvitedUserRoleSafely,
   corsHeaders,
   getAuthenticatedUser,
   getServiceClient,
@@ -149,7 +150,18 @@ Deno.serve(async (req) => {
       );
     }
 
-    await supabase.from('profiles').upsert(
+    const rollbackPending = async () => {
+      await supabase
+        .from('agent_invitations')
+        .update({
+          status: 'pending',
+          accepted_at: null,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', invitation.id);
+    };
+
+    const { error: profErr } = await supabase.from('profiles').upsert(
       {
         id: user.id,
         full_name: invitation.full_name,
@@ -161,28 +173,40 @@ Deno.serve(async (req) => {
       },
       { onConflict: 'id' }
     );
+    if (profErr) {
+      await rollbackPending();
+      return jsonResponse({ error: profErr.message }, 500);
+    }
 
-    await supabase.from('user_roles').upsert(
-      {
-        user_id: user.id,
-        role: 'agent',
-        is_active: true,
-        updated_at: nowIso,
-      },
-      { onConflict: 'user_id' }
-    );
+    const roleAssign = await assignInvitedUserRoleSafely(supabase, {
+      userId: user.id,
+      targetRole: 'agent',
+      replaceStudentBootstrap: false,
+    });
+    if (!roleAssign.ok) {
+      await rollbackPending();
+      return jsonResponse(
+        { error: roleAssign.error || 'Could not activate agent role.' },
+        500
+      );
+    }
 
-    const { data: existingAgent } = await supabase
+    const { data: existingAgent, error: agentLookupErr } = await supabase
       .from('agents')
       .select('id')
       .eq('user_id', user.id)
       .limit(1);
 
+    if (agentLookupErr) {
+      await rollbackPending();
+      return jsonResponse({ error: agentLookupErr.message }, 500);
+    }
+
     if (!existingAgent || existingAgent.length === 0) {
-      await supabase.from('agents').insert({
+      const { error: agentInsErr } = await supabase.from('agents').insert({
         user_id: user.id,
         full_name: invitation.full_name,
-        email: user.email.toLowerCase(),
+        email: normalizedEmail,
         phone: invitation.whatsapp_number,
         whatsapp_number: invitation.whatsapp_number,
         reference_number: invitation.reference_number,
@@ -190,12 +214,16 @@ Deno.serve(async (req) => {
         operating_area: 'Uturu',
         status: 'approved',
       });
+      if (agentInsErr) {
+        await rollbackPending();
+        return jsonResponse({ error: agentInsErr.message }, 500);
+      }
     } else {
-      await supabase
+      const { error: agentUpdErr } = await supabase
         .from('agents')
         .update({
           full_name: invitation.full_name,
-          email: user.email.toLowerCase(),
+          email: normalizedEmail,
           phone: invitation.whatsapp_number,
           whatsapp_number: invitation.whatsapp_number,
           reference_number: invitation.reference_number,
@@ -203,6 +231,10 @@ Deno.serve(async (req) => {
           status: 'approved',
         })
         .eq('user_id', user.id);
+      if (agentUpdErr) {
+        await rollbackPending();
+        return jsonResponse({ error: agentUpdErr.message }, 500);
+      }
     }
 
     await supabase.auth.admin.updateUserById(user.id, {

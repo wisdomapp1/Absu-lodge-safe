@@ -31,17 +31,38 @@ export const TARGET_SUPABASE_URL = `https://${TARGET_SUPABASE_PROJECT_REF}.supab
 
 const envSupabaseUrl =
   typeof import.meta !== 'undefined' && import.meta.env
-    ? (import.meta.env.VITE_SUPABASE_URL as string | undefined)
+    ? String(import.meta.env.VITE_SUPABASE_URL || '').trim() || undefined
     : undefined;
 const envSupabaseAnonKey =
   typeof import.meta !== 'undefined' && import.meta.env
-    ? (import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined)
+    ? String(import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim() || undefined
     : undefined;
+const isProdEnv =
+  typeof import.meta !== 'undefined' && Boolean(import.meta.env?.PROD);
 
-const resolvedSupabaseUrl =
-  envSupabaseUrl && envSupabaseUrl.startsWith('http') && !envSupabaseUrl.includes('YOUR_PROJECT_REF')
-    ? envSupabaseUrl
-    : TARGET_SUPABASE_URL;
+function isLikelyValidSupabaseUrl(url?: string): boolean {
+  if (!url) return false;
+  const trimmed = url.trim();
+  if (
+    !trimmed.startsWith('https://') ||
+    trimmed.includes('YOUR_PROJECT_REF') ||
+    trimmed.includes('PLACEHOLDER')
+  ) {
+    return false;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' && parsed.hostname.endsWith('.supabase.co');
+  } catch {
+    return false;
+  }
+}
+
+const resolvedSupabaseUrl = isLikelyValidSupabaseUrl(envSupabaseUrl)
+  ? envSupabaseUrl!.replace(/\/$/, '')
+  : isProdEnv
+  ? ''
+  : TARGET_SUPABASE_URL;
 
 function isLikelyValidAnonKey(key?: string): boolean {
   if (!key) return false;
@@ -58,23 +79,37 @@ function isLikelyValidAnonKey(key?: string): boolean {
 }
 
 export function getSupabaseDiagnostics() {
+  const hasUrl = isLikelyValidSupabaseUrl(envSupabaseUrl);
   const hasAnonKey = isLikelyValidAnonKey(envSupabaseAnonKey);
-  const projectRefMatch = resolvedSupabaseUrl.match(/https:\/\/([a-z0-9]+)\.supabase\.co/i);
-  const detectedRef = projectRefMatch?.[1] || 'unknown';
+  const urlForRef = resolvedSupabaseUrl || TARGET_SUPABASE_URL;
+  const projectRefMatch = urlForRef.match(/https:\/\/([a-z0-9]+)\.supabase\.co/i);
+  const detectedRef = hasUrl || !isProdEnv ? projectRefMatch?.[1] || 'missing' : 'missing';
+  const missingVars: string[] = [];
+  if (!hasUrl) missingVars.push('VITE_SUPABASE_URL');
+  if (!hasAnonKey) missingVars.push('VITE_SUPABASE_ANON_KEY');
+  const configured = isProdEnv
+    ? hasUrl && hasAnonKey && detectedRef === TARGET_SUPABASE_PROJECT_REF
+    : hasAnonKey && detectedRef === TARGET_SUPABASE_PROJECT_REF;
+
   return {
     targetProjectRef: TARGET_SUPABASE_PROJECT_REF,
     resolvedUrl: resolvedSupabaseUrl,
     detectedProjectRef: detectedRef,
     matchesTargetProject: detectedRef === TARGET_SUPABASE_PROJECT_REF,
+    hasUrl,
     hasAnonKey,
-    configured: hasAnonKey && detectedRef === TARGET_SUPABASE_PROJECT_REF,
+    missingVars,
+    isProduction: isProdEnv,
+    configured,
   };
 }
 
 export function isSupabaseConfigured(): boolean {
-  return Boolean(
-    isLikelyValidAnonKey(envSupabaseAnonKey) && resolvedSupabaseUrl.startsWith('https://')
-  );
+  const diag = getSupabaseDiagnostics();
+  if (isProdEnv) {
+    return diag.hasUrl && diag.hasAnonKey;
+  }
+  return Boolean(diag.hasAnonKey && resolvedSupabaseUrl.startsWith('https://'));
 }
 
 export function getSupabasePublicConfig(): {
@@ -206,13 +241,13 @@ export async function fetchServerControlledUserRole(userId: string): Promise<Use
 
 export function getAppOrigin(): string {
   if (typeof window !== 'undefined' && window.location?.origin) {
-    return window.location.origin;
+    return window.location.origin.replace(/\/$/, '');
   }
   const envUrl =
     typeof import.meta !== 'undefined' && import.meta.env
-      ? (import.meta.env.VITE_APP_URL as string | undefined)
-      : undefined;
-  return (envUrl || 'http://localhost:3000').replace(/\/$/, '');
+      ? String(import.meta.env.VITE_APP_URL || '').trim()
+      : '';
+  return (envUrl || 'https://absu-lodge-safe.vercel.app').replace(/\/$/, '');
 }
 
 export function getAuthRedirectUrl(
@@ -242,6 +277,11 @@ export interface AuthCallbackProcessResult {
 
 let inFlightCallback: { key: string; promise: Promise<AuthCallbackProcessResult> } | null = null;
 let lastCompletedCallback: { key: string; result: AuthCallbackProcessResult } | null = null;
+
+export function resetAuthCallbackCache(): void {
+  inFlightCallback = null;
+  lastCompletedCallback = null;
+}
 
 function logSafeAuthDiagnostic(stage: string, payload: Record<string, unknown>) {
   // Strictly non-secret diagnostic fields only (never tokens, OTPs, or passwords)
@@ -677,6 +717,13 @@ export async function fetchPendingInvitationStatus(params: {
         .limit(1);
 
       if (error) {
+        if (error.code === 'PGRST205' || /does not exist|schema cache/i.test(error.message)) {
+          return {
+            lookupStatus: 'not_checked',
+            agentInvitationStatus: null,
+            adminInvitationStatus: null,
+          };
+        }
         return {
           lookupStatus: 'error',
           agentInvitationStatus: null,
