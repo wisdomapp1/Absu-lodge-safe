@@ -40,6 +40,13 @@ import {
   STREET_VIEW_STRICT_RADIUS_METERS,
   VERIFIED_ABSU_MAIN_GATE,
 } from '../domain/maps';
+import {
+  evaluateCurrentLocationPosition,
+  formatGeolocationFailureMessage,
+  searchUturuPlaces,
+  type UturuSearchPlace,
+} from '../domain/uturuSearch';
+import { UturuInteractiveMap } from './UturuInteractiveMap';
 
 const ATTRIBUTION_IDS = ['gmp_mcp_codeassist_v1_aistudio'];
 
@@ -946,38 +953,53 @@ export function LodgeDirectionsAndStreetView({
           </APIProvider>
         ) : (
           <div className="space-y-4">
-            <div className="border border-slate-200 rounded-2xl p-5 bg-slate-50 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-xs font-semibold text-[#111827] flex items-center gap-1.5">
-                  <MapPin className="w-4 h-4 text-[#16A34A]" />
-                  <span>
-                    Saved Lodge Coordinates: {property.coordinates.lat.toFixed(5)}°N,{' '}
-                    {property.coordinates.lng.toFixed(5)}°E
-                  </span>
-                </p>
-                <span className="text-[11px] font-mono text-slate-500">
-                  Interactive map requires browser Google Maps API key
+            <UturuInteractiveMap
+              mode="preview"
+              gateOrigin={{
+                lat: effectiveOrigin.lat,
+                lng: effectiveOrigin.lng,
+                label: originLabel,
+              }}
+              pinCoords={property.coordinates}
+              hasSelectedPin={true}
+              lodgeTitle={property.title}
+            />
+
+            <div className="flex flex-wrap items-center gap-4 text-[11px] text-slate-600 px-1">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-full bg-[#111827] inline-block" />
+                <span>Origin: {originLabel}</span>
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-full bg-[#16A34A] inline-block" />
+                <span>
+                  Destination: {property.title} ({property.locationArea}, Uturu)
                 </span>
-              </div>
-              <div className="grid sm:grid-cols-2 gap-3 text-xs bg-white border border-slate-200 rounded-xl p-3.5">
-                <p className="text-slate-700">
-                  <strong>Origin:</strong> {originLabel} ({effectiveOrigin.lat.toFixed(5)},{' '}
-                  {effectiveOrigin.lng.toFixed(5)})
-                </p>
-                <p className="text-slate-700">
-                  <strong>Destination:</strong> {property.title} ({property.locationArea})
-                </p>
-              </div>
+              </span>
             </div>
 
-            {/* Still show genuine agent-uploaded road media even without JS Maps key */}
-            <div className="space-y-3">
-              <h3 className="text-base font-display font-bold text-[#111827]">
-                Approach Road to This Lodge (Agent Uploads)
-              </h3>
+            {/* Priority 1: Genuine Agent-Uploaded Approach Road Photos & Video */}
+            <div className="border-t border-slate-200 pt-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs font-semibold text-[#15803D] inline-flex items-center gap-1.5">
+                    <Camera className="w-3.5 h-3.5" />
+                    <span>Priority 1 · Verified Agent Approach-Road Media</span>
+                  </p>
+                  <h3 className="text-base font-display font-bold text-[#111827] mt-0.5">
+                    Approach Road to This Lodge
+                  </h3>
+                </div>
+                {roadItems.length > 0 && (
+                  <span className="text-xs font-mono text-slate-500">
+                    {safeRoadIdx + 1} / {roadItems.length} Road Capture(s)
+                  </span>
+                )}
+              </div>
+
               {roadItems.length === 0 ? (
                 <div className="border border-dashed border-slate-300 rounded-2xl p-4 bg-slate-50 text-xs text-slate-600">
-                  No approach-road photos uploaded for this listing yet.
+                  No approach-road photos or videos have been uploaded for this listing yet. Compare the exterior lodge photos below and open Google Maps before inspecting.
                 </div>
               ) : (
                 <div className="border border-slate-200 rounded-2xl overflow-hidden bg-slate-50">
@@ -990,19 +1012,67 @@ export function LodgeDirectionsAndStreetView({
                         className="w-full h-full object-cover"
                       />
                     ) : (
-                      <img
-                        src={activeRoadItem.url}
-                        alt={activeRoadItem.caption}
-                        referrerPolicy="no-referrer"
-                        onClick={() =>
-                          setLightboxItem({
-                            url: activeRoadItem.url,
-                            caption: activeRoadItem.caption,
-                            label: 'Verified Agent Approach-Road Photo',
-                          })
-                        }
-                        className="w-full h-full object-cover cursor-zoom-in"
-                      />
+                      <>
+                        <img
+                          src={activeRoadItem.url}
+                          alt={activeRoadItem.caption || `Approach road to ${property.title}`}
+                          referrerPolicy="no-referrer"
+                          onClick={() =>
+                            setLightboxItem({
+                              url: activeRoadItem.url,
+                              caption: activeRoadItem.caption,
+                              label: 'Verified Agent Approach-Road Photo',
+                            })
+                          }
+                          className="w-full h-full object-cover cursor-zoom-in"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setLightboxItem({
+                              url: activeRoadItem.url,
+                              caption: activeRoadItem.caption,
+                              label: 'Verified Agent Approach-Road Photo',
+                            })
+                          }
+                          className="absolute top-3 right-3 inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-black/75 text-white text-[11px] font-semibold rounded-lg hover:bg-black"
+                        >
+                          <Expand className="w-3.5 h-3.5" />
+                          <span>Enlarge</span>
+                        </button>
+                      </>
+                    )}
+                    <span className="absolute bottom-3 left-3 px-2.5 py-1 bg-black/75 text-white text-[11px] font-semibold rounded-lg">
+                      {activeRoadItem.type === 'video'
+                        ? 'Agent Approach-Road Video'
+                        : 'Verified Agent Approach-Road Photo'}
+                    </span>
+                  </div>
+                  <div className="p-3.5 bg-white flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                    <p className="text-slate-700 font-medium">{activeRoadItem.caption}</p>
+                    {roadItems.length > 1 && (
+                      <div className="flex flex-wrap gap-1.5 shrink-0">
+                        {roadItems.map((item, idx) => (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() => setActiveRoadIdx(idx)}
+                            className={`px-2.5 py-1 rounded-lg font-mono text-[11px] border ${
+                              safeRoadIdx === idx
+                                ? 'bg-[#16A34A] text-white border-[#16A34A]'
+                                : 'bg-slate-50 text-slate-700 border-slate-200'
+                            }`}
+                          >
+                            {item.type === 'video' ? (
+                              <span className="inline-flex items-center gap-1">
+                                <Play className="w-3 h-3" /> Video
+                              </span>
+                            ) : (
+                              `Road ${idx + 1}`
+                            )}
+                          </button>
+                        ))}
+                      </div>
                     )}
                   </div>
                 </div>
@@ -1108,493 +1178,6 @@ const UTURU_VIEWPORT_SHORTCUTS: { label: string; lat: number; lng: number }[] = 
   { label: 'Back Gate', lat: 5.8229, lng: 7.3992 },
 ];
 
-function PickerMapController({
-  pinCoords,
-  hasSelectedPin,
-  viewportShortcut,
-}: {
-  pinCoords: { lat: number; lng: number };
-  hasSelectedPin: boolean;
-  viewportShortcut: { lat: number; lng: number; tick: number } | null;
-}) {
-  const map = useMap();
-  const prevPinRef = useRef<{ lat: number; lng: number; active: boolean }>({
-    lat: pinCoords.lat,
-    lng: pinCoords.lng,
-    active: hasSelectedPin,
-  });
-  const prevShortcutTickRef = useRef(0);
-
-  useEffect(() => {
-    if (!map || !hasSelectedPin || !isValidCoordinate(pinCoords)) return;
-    const changed =
-      !prevPinRef.current.active ||
-      Math.abs(prevPinRef.current.lat - pinCoords.lat) > 0.00001 ||
-      Math.abs(prevPinRef.current.lng - pinCoords.lng) > 0.00001;
-    if (changed) {
-      prevPinRef.current = { lat: pinCoords.lat, lng: pinCoords.lng, active: true };
-      map.panTo({ lat: pinCoords.lat, lng: pinCoords.lng });
-      const currentZoom = map.getZoom?.() ?? 16;
-      if (currentZoom < 17) {
-        map.setZoom?.(17);
-      }
-    }
-  }, [map, hasSelectedPin, pinCoords.lat, pinCoords.lng]);
-
-  useEffect(() => {
-    if (!map || !viewportShortcut || viewportShortcut.tick === prevShortcutTickRef.current) return;
-    prevShortcutTickRef.current = viewportShortcut.tick;
-    map.panTo({ lat: viewportShortcut.lat, lng: viewportShortcut.lng });
-    map.setZoom?.(16);
-  }, [map, viewportShortcut]);
-
-  return null;
-}
-
-interface PlacesAutocompleteSuggestionLike {
-  placePrediction?: {
-    placeId?: string;
-    text: { text: string };
-    toPlace: () => {
-      fetchFields: (req: { fields: string[] }) => Promise<void>;
-      location?: { lat: () => number; lng: () => number } | null;
-      formattedAddress?: string;
-      displayName?: string;
-    };
-  };
-}
-
-interface PlaceSearchResultLike {
-  location?: { lat: () => number; lng: () => number } | null;
-  formattedAddress?: string;
-  displayName?: string;
-}
-
-interface PlacesLibraryLike {
-  AutocompleteSessionToken: new () => unknown;
-  AutocompleteSuggestion: {
-    fetchAutocompleteSuggestions: (req: Record<string, unknown>) => Promise<{
-      suggestions?: PlacesAutocompleteSuggestionLike[];
-    }>;
-  };
-  Place?: {
-    searchByText?: (req: Record<string, unknown>) => Promise<{
-      places?: PlaceSearchResultLike[];
-    }>;
-  };
-}
-
-function SimpleLocationSearchBar({
-  gateOrigin,
-  onSelectLocation,
-  usePlacesSdk,
-  onUseCurrentLocation,
-  locatingCurrent,
-}: {
-  gateOrigin: { lat: number; lng: number };
-  onSelectLocation: (coords: { lat: number; lng: number; addressSuggestion?: string }) => void;
-  usePlacesSdk: boolean;
-  onUseCurrentLocation: () => void;
-  locatingCurrent: boolean;
-}) {
-  return usePlacesSdk ? (
-    <PlacesLocationSearchInner
-      gateOrigin={gateOrigin}
-      onSelectLocation={onSelectLocation}
-      onUseCurrentLocation={onUseCurrentLocation}
-      locatingCurrent={locatingCurrent}
-    />
-  ) : (
-    <FallbackLocationSearchInner
-      onSelectLocation={onSelectLocation}
-      onUseCurrentLocation={onUseCurrentLocation}
-      locatingCurrent={locatingCurrent}
-    />
-  );
-}
-
-function PlacesLocationSearchInner({
-  gateOrigin,
-  onSelectLocation,
-  onUseCurrentLocation,
-  locatingCurrent,
-}: {
-  gateOrigin: { lat: number; lng: number };
-  onSelectLocation: (coords: { lat: number; lng: number; addressSuggestion?: string }) => void;
-  onUseCurrentLocation: () => void;
-  locatingCurrent: boolean;
-}) {
-  const placesLib = useMapsLibrary('places') as unknown as PlacesLibraryLike | null;
-  const [inputValue, setInputValue] = useState('');
-  const [suggestions, setSuggestions] = useState<PlacesAutocompleteSuggestionLike[]>([]);
-  const [isLoading, setIsLoading] = useState(false);
-  const [searchMessage, setSearchMessage] = useState<string | null>(null);
-
-  const sessionTokenRef = useRef<unknown>(null);
-  const lastFetchedKeyRef = useRef<string | null>(null);
-
-  useEffect(() => {
-    if (!placesLib) return;
-    const trimmed = inputValue.trim();
-    if (trimmed.length < 3) {
-      lastFetchedKeyRef.current = null;
-      setSuggestions([]);
-      setIsLoading(false);
-      return;
-    }
-
-    const requestKey = `${trimmed}::${gateOrigin.lat.toFixed(4)},${gateOrigin.lng.toFixed(4)}`;
-    if (lastFetchedKeyRef.current === requestKey) return;
-
-    let cancelled = false;
-    let completed = false;
-    const timer = window.setTimeout(() => {
-      if (cancelled) return;
-      lastFetchedKeyRef.current = requestKey;
-
-      const { AutocompleteSessionToken, AutocompleteSuggestion } = placesLib;
-      if (!sessionTokenRef.current) {
-        sessionTokenRef.current = new AutocompleteSessionToken();
-      }
-
-      setIsLoading(true);
-      setSearchMessage(null);
-
-      AutocompleteSuggestion.fetchAutocompleteSuggestions({
-        input: trimmed,
-        locationBias: {
-          center: { lat: gateOrigin.lat, lng: gateOrigin.lng },
-          radius: 8000,
-        },
-        includedRegionCodes: ['ng'],
-        region: 'NG',
-        language: 'en',
-        sessionToken: sessionTokenRef.current,
-      })
-        .then((res) => {
-          if (cancelled) return;
-          completed = true;
-          setSuggestions(res.suggestions || []);
-          setIsLoading(false);
-        })
-        .catch((err: unknown) => {
-          if (cancelled) return;
-          completed = true;
-          const msg = err instanceof Error ? err.message : String(err);
-          if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('429') || msg.includes('QUOTA')) {
-            window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
-          }
-          setSuggestions([]);
-          setIsLoading(false);
-        });
-    }, 300);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-      if (!completed && lastFetchedKeyRef.current === requestKey) {
-        lastFetchedKeyRef.current = null;
-        setIsLoading(false);
-      }
-    };
-  }, [placesLib, inputValue, gateOrigin.lat, gateOrigin.lng]);
-
-  const applyResolvedLocation = (
-    lat: number,
-    lng: number,
-    displayLabel?: string
-  ): boolean => {
-    if (!isValidCoordinate({ lat, lng })) return false;
-    if (!isWithinUturuArea({ lat, lng })) {
-      setSearchMessage('That place appears outside Uturu. Search an Uturu street or tap the map.');
-      return false;
-    }
-    onSelectLocation({ lat, lng, addressSuggestion: displayLabel });
-    if (displayLabel) {
-      setInputValue(displayLabel);
-    }
-    setSuggestions([]);
-    setSearchMessage(null);
-    sessionTokenRef.current = null;
-    lastFetchedKeyRef.current = null;
-    return true;
-  };
-
-  const handleSelectPrediction = async (suggestion: PlacesAutocompleteSuggestionLike) => {
-    const pred = suggestion.placePrediction;
-    if (!pred) return;
-    setIsLoading(true);
-    setSearchMessage(null);
-    try {
-      const place = pred.toPlace();
-      await place.fetchFields({
-        fields: ['location', 'formattedAddress', 'displayName'],
-      });
-      if (place.location) {
-        applyResolvedLocation(
-          place.location.lat(),
-          place.location.lng(),
-          place.formattedAddress || pred.text.text
-        );
-      } else {
-        setSearchMessage('Could not pinpoint that address. Tap the lodge spot on the map.');
-      }
-    } catch {
-      setSearchMessage('Could not look up that street right now. Tap the map to drop your pin.');
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  const handleFindLocationClick = async () => {
-    const trimmed = inputValue.trim();
-    if (!trimmed) {
-      setSearchMessage('Type a street, landmark, or lodge area in Uturu first.');
-      return;
-    }
-
-    if (suggestions[0]?.placePrediction) {
-      await handleSelectPrediction(suggestions[0]);
-      return;
-    }
-
-    setIsLoading(true);
-    setSearchMessage(null);
-    try {
-      if (placesLib?.Place?.searchByText) {
-        const res = await placesLib.Place.searchByText({
-          textQuery: `${trimmed}, Uturu, Abia State, Nigeria`,
-          fields: ['location', 'formattedAddress', 'displayName'],
-          locationBias: {
-            center: { lat: gateOrigin.lat, lng: gateOrigin.lng },
-            radius: 10000,
-          },
-          region: 'NG',
-          language: 'en',
-          maxResultCount: 3,
-        });
-        const match = res?.places?.find(
-          (p) =>
-            p.location &&
-            isWithinUturuArea({ lat: p.location.lat(), lng: p.location.lng() })
-        );
-        if (match?.location) {
-          applyResolvedLocation(
-            match.location.lat(),
-            match.location.lng(),
-            match.formattedAddress || match.displayName || trimmed
-          );
-          setIsLoading(false);
-          return;
-        }
-      }
-
-      if (placesLib?.AutocompleteSuggestion) {
-        const { AutocompleteSessionToken, AutocompleteSuggestion } = placesLib;
-        if (!sessionTokenRef.current) {
-          sessionTokenRef.current = new AutocompleteSessionToken();
-        }
-        const autoRes = await AutocompleteSuggestion.fetchAutocompleteSuggestions({
-          input: trimmed,
-          locationBias: {
-            center: { lat: gateOrigin.lat, lng: gateOrigin.lng },
-            radius: 8000,
-          },
-          includedRegionCodes: ['ng'],
-          region: 'NG',
-          language: 'en',
-          sessionToken: sessionTokenRef.current,
-        });
-        if (autoRes.suggestions && autoRes.suggestions.length > 0) {
-          await handleSelectPrediction(autoRes.suggestions[0]);
-          return;
-        }
-      }
-
-      setSearchMessage('No exact street match found. Tap the lodge building on the map below.');
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('429') || msg.includes('QUOTA')) {
-        window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
-      }
-      setSearchMessage('Could not search right now. Tap the map directly to place the pin.');
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  return (
-    <div className="space-y-2.5 relative">
-      <div className="flex flex-col sm:flex-row gap-2">
-        <div className="relative flex-1 min-w-0">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-          <input
-            type="text"
-            value={inputValue}
-            onChange={(e) => setInputValue(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                void handleFindLocationClick();
-              }
-            }}
-            placeholder="Search street, landmark or lodge area..."
-            aria-label="Search street, landmark or lodge area"
-            className="w-full min-h-[44px] pl-9 pr-3 py-2.5 text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#16A34A]"
-          />
-        </div>
-        <div className="flex flex-col sm:flex-row gap-2 shrink-0">
-          <button
-            type="button"
-            disabled={isLoading}
-            onClick={() => void handleFindLocationClick()}
-            className="min-h-[44px] px-4 py-2.5 inline-flex items-center justify-center gap-1.5 text-xs font-bold text-white bg-[#111827] hover:bg-slate-800 rounded-xl disabled:opacity-60 whitespace-nowrap"
-          >
-            <Search className="w-3.5 h-3.5" />
-            <span>{isLoading ? 'Finding...' : 'Find Location'}</span>
-          </button>
-          <button
-            type="button"
-            disabled={locatingCurrent}
-            onClick={onUseCurrentLocation}
-            className="min-h-[44px] px-4 py-2.5 inline-flex items-center justify-center gap-1.5 text-xs font-bold text-[#15803D] bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-xl disabled:opacity-60 whitespace-nowrap"
-          >
-            <LocateFixed className="w-3.5 h-3.5" />
-            <span>{locatingCurrent ? 'Locating...' : 'Use My Current Location'}</span>
-          </button>
-        </div>
-      </div>
-
-      {searchMessage && (
-        <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
-          {searchMessage}
-        </p>
-      )}
-
-      {suggestions.length > 0 && (
-        <ul className="bg-white border border-slate-200 rounded-xl shadow-md divide-y divide-slate-100 max-h-52 overflow-y-auto z-20 relative">
-          {suggestions.map((s) => {
-            const pred = s.placePrediction;
-            if (!pred) return null;
-            return (
-              <li key={pred.placeId || pred.text.text}>
-                <button
-                  type="button"
-                  onClick={() => void handleSelectPrediction(s)}
-                  className="w-full min-h-[44px] text-left px-3.5 py-2.5 text-xs sm:text-sm hover:bg-emerald-50 text-[#111827] flex items-center gap-2.5"
-                >
-                  <MapPin className="w-4 h-4 text-[#16A34A] shrink-0" />
-                  <span className="truncate">{pred.text.text}</span>
-                </button>
-              </li>
-            );
-          })}
-        </ul>
-      )}
-    </div>
-  );
-}
-
-function FallbackLocationSearchInner({
-  onSelectLocation,
-  onUseCurrentLocation,
-  locatingCurrent,
-}: {
-  onSelectLocation: (coords: { lat: number; lng: number; addressSuggestion?: string }) => void;
-  onUseCurrentLocation: () => void;
-  locatingCurrent: boolean;
-}) {
-  const [searchTerm, setSearchTerm] = useState('');
-  const [searching, setSearching] = useState(false);
-  const [searchError, setSearchError] = useState<string | null>(null);
-
-  const handleFallbackGeocodeSearch = async () => {
-    const trimmed = searchTerm.trim();
-    if (!trimmed) {
-      setSearchError('Type a street, landmark, or lodge area in Uturu first.');
-      return;
-    }
-    setSearching(true);
-    setSearchError(null);
-    try {
-      const res = await fetch(`/api/maps/geocode?address=${encodeURIComponent(trimmed)}`);
-      const data = await res.json();
-      if (res.status === 429 || data?.quotaExceeded) {
-        window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
-        setSearchError('Location search is busy right now. Try "Use My Current Location" instead.');
-      } else if (data?.results?.[0]?.geometry?.location) {
-        const loc = data.results[0].geometry.location;
-        const lat = Number(loc.lat);
-        const lng = Number(loc.lng);
-        if (isValidCoordinate({ lat, lng }) && isWithinUturuArea({ lat, lng })) {
-          onSelectLocation({
-            lat,
-            lng,
-            addressSuggestion: data.results[0].formatted_address || trimmed,
-          });
-        } else {
-          setSearchError('That location appears outside Uturu. Try searching a nearby street name.');
-        }
-      } else {
-        setSearchError(data?.message || 'No exact street match found.');
-      }
-    } catch {
-      setSearchError('Could not search right now. Try "Use My Current Location" instead.');
-    } finally {
-      setSearching(false);
-    }
-  };
-
-  return (
-    <div className="space-y-2.5">
-      <div className="flex flex-col sm:flex-row gap-2">
-        <div className="relative flex-1 min-w-0">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-          <input
-            type="text"
-            value={searchTerm}
-            onChange={(e) => setSearchTerm(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                void handleFallbackGeocodeSearch();
-              }
-            }}
-            placeholder="Search street, landmark or lodge area..."
-            aria-label="Search street, landmark or lodge area"
-            className="w-full min-h-[44px] pl-9 pr-3 py-2.5 text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#16A34A]"
-          />
-        </div>
-        <div className="flex flex-col sm:flex-row gap-2 shrink-0">
-          <button
-            type="button"
-            disabled={searching}
-            onClick={() => void handleFallbackGeocodeSearch()}
-            className="min-h-[44px] px-4 py-2.5 inline-flex items-center justify-center gap-1.5 text-xs font-bold text-white bg-[#111827] hover:bg-slate-800 rounded-xl disabled:opacity-60 whitespace-nowrap"
-          >
-            <Search className="w-3.5 h-3.5" />
-            <span>{searching ? 'Finding...' : 'Find Location'}</span>
-          </button>
-          <button
-            type="button"
-            disabled={locatingCurrent}
-            onClick={onUseCurrentLocation}
-            className="min-h-[44px] px-4 py-2.5 inline-flex items-center justify-center gap-1.5 text-xs font-bold text-[#15803D] bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-xl disabled:opacity-60 whitespace-nowrap"
-          >
-            <LocateFixed className="w-3.5 h-3.5" />
-            <span>{locatingCurrent ? 'Locating...' : 'Use My Current Location'}</span>
-          </button>
-        </div>
-      </div>
-      {searchError && (
-        <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
-          {searchError}
-        </p>
-      )}
-    </div>
-  );
-}
-
 export function AgentLocationMapPicker({
   lat,
   lng,
@@ -1604,81 +1187,219 @@ export function AgentLocationMapPicker({
   gateOrigin = VERIFIED_ABSU_MAIN_GATE,
   onChange,
 }: AgentLocationMapPickerProps) {
-  const apiKey = useMemo(() => getBrowserMapsApiKey(), []);
+  const [searchTerm, setSearchTerm] = useState('');
+  const [searching, setSearching] = useState(false);
+  const [searchResults, setSearchResults] = useState<UturuSearchPlace[]>([]);
+  const [searchStatus, setSearchStatus] = useState<{
+    tone: 'info' | 'warning';
+    text: string;
+  } | null>(null);
+
   const [locatingCurrent, setLocatingCurrent] = useState(false);
-  const [geoMessage, setGeoMessage] = useState<string | null>(null);
+  const [geoStatus, setGeoStatus] = useState<{
+    tone: 'info' | 'warning';
+    text: string;
+  } | null>(null);
+
   const [showAreaShortcuts, setShowAreaShortcuts] = useState(false);
   const [viewportShortcut, setViewportShortcut] = useState<{
     lat: number;
     lng: number;
+    zoom?: number;
     tick: number;
   } | null>(null);
 
   const safeLat = isValidCoordinate({ lat, lng }) ? lat : gateOrigin.lat;
   const safeLng = isValidCoordinate({ lat, lng }) ? lng : gateOrigin.lng;
 
-  const handlePlaceSelectedFromUser = (coords: {
+  const panMapTo = (targetLat: number, targetLng: number, zoom = 16.2) => {
+    setViewportShortcut((prev) => ({
+      lat: targetLat,
+      lng: targetLng,
+      zoom,
+      tick: (prev?.tick ?? 0) + 1,
+    }));
+  };
+
+  const applyLodgePinSelection = (coords: {
     lat: number;
     lng: number;
     addressSuggestion?: string;
+    keepStatusMessage?: boolean;
   }) => {
-    setGeoMessage(null);
+    if (!coords.keepStatusMessage) {
+      setGeoStatus(null);
+    }
     if (!isValidCoordinate(coords) || !isWithinUturuArea(coords)) {
-      setGeoMessage('Please choose a lodge entrance inside Uturu / around ABSU.');
+      setGeoStatus({
+        tone: 'warning',
+        text: 'Please choose a lodge entrance inside the ABSU / Uturu area.',
+      });
       return;
     }
     if (areCoordinatesNearlyIdentical(coords, gateOrigin, 15)) {
-      setGeoMessage('That spot is right on ABSU School Gate. Tap or drag the pin to the actual lodge entrance.');
+      panMapTo(gateOrigin.lat, gateOrigin.lng, 16.8);
+      setGeoStatus({
+        tone: 'warning',
+        text: 'Map centred on ABSU School Gate. Now tap or drag the green pin onto your actual lodge entrance.',
+      });
       return;
     }
     onChange(coords);
     onConfirmChange?.(false);
   };
 
-  const handleUseCurrentLocation = () => {
-    if (typeof navigator === 'undefined' || !navigator.geolocation) {
-      setGeoMessage('Location service is not available on this browser. Search your street or tap the map.');
+  const handleSelectSearchResult = (place: UturuSearchPlace) => {
+    setSearchTerm(place.label);
+    setSearchResults([]);
+    panMapTo(place.lat, place.lng, 16.5);
+
+    if (place.isSchoolGate || areCoordinatesNearlyIdentical(place, gateOrigin, 15)) {
+      setSearchStatus({
+        tone: 'info',
+        text: 'Map centred on ABSU School Gate. Tap or drag the green pin to your actual lodge entrance nearby.',
+      });
       return;
     }
+
+    setSearchStatus({
+      tone: 'info',
+      text: `Pinned near ${place.label}. Tap the map or drag the green pin to fine-tune the exact lodge entrance.`,
+    });
+    applyLodgePinSelection({
+      lat: place.lat,
+      lng: place.lng,
+      addressSuggestion: place.label,
+      keepStatusMessage: true,
+    });
+  };
+
+  const handleFindLocation = async () => {
+    setGeoStatus(null);
+    setSearchStatus(null);
+    setSearching(true);
+    try {
+      const outcome = await searchUturuPlaces(searchTerm, { gateOrigin });
+      setSearchResults(outcome.results);
+
+      if (outcome.results.length === 0) {
+        setSearchStatus({
+          tone: 'warning',
+          text:
+            outcome.errorMessage ||
+            'No exact street match found in Uturu. Tap the lodge building directly on the map below.',
+        });
+        return;
+      }
+
+      const top = outcome.results[0];
+      panMapTo(top.lat, top.lng, 16.5);
+
+      if (top.isSchoolGate || areCoordinatesNearlyIdentical(top, gateOrigin, 15)) {
+        setSearchStatus({
+          tone: 'info',
+          text: 'Map centred on ABSU School Gate. Tap the map or drag the green pin onto your lodge entrance.',
+        });
+        return;
+      }
+
+      applyLodgePinSelection({
+        lat: top.lat,
+        lng: top.lng,
+        addressSuggestion: top.label,
+        keepStatusMessage: true,
+      });
+
+      setSearchStatus({
+        tone: 'info',
+        text:
+          outcome.results.length > 1
+            ? `Moved map to ${top.label}. Choose another match below if needed, or drag the green pin to your exact lodge gate.`
+            : `Moved pin to ${top.label}. Drag the green pin or tap the map to fine-tune the exact lodge entrance.`,
+      });
+    } catch {
+      setSearchStatus({
+        tone: 'warning',
+        text: 'Could not look up that street right now. You can still zoom/pan the map below and tap your lodge entrance directly.',
+      });
+    } finally {
+      setSearching(false);
+    }
+  };
+
+  const handleUseCurrentLocation = () => {
+    setSearchStatus(null);
+
+    const hasGeo = typeof navigator !== 'undefined' && Boolean(navigator.geolocation);
+    const isSecure = typeof window === 'undefined' ? true : window.isSecureContext !== false;
+    if (!hasGeo || !isSecure) {
+      setGeoStatus({
+        tone: 'warning',
+        text: formatGeolocationFailureMessage({
+          hasGeolocationApi: hasGeo,
+          isSecureContext: isSecure,
+        }),
+      });
+      return;
+    }
+
     setLocatingCurrent(true);
-    setGeoMessage(null);
+    setGeoStatus(null);
+
     navigator.geolocation.getCurrentPosition(
       (pos) => {
         setLocatingCurrent(false);
-        const curLat = pos.coords.latitude;
-        const curLng = pos.coords.longitude;
-        if (!isValidCoordinate({ lat: curLat, lng: curLng })) {
-          setGeoMessage('Could not determine your phone location. Tap the lodge spot on the map.');
+        const evaluated = evaluateCurrentLocationPosition(pos.coords, gateOrigin);
+
+        if (evaluated.status === 'outside_uturu' || evaluated.status === 'invalid_coords') {
+          setGeoStatus({
+            tone: 'warning',
+            text:
+              evaluated.message ||
+              'Your current location is outside the ABSU/Uturu area. If you are not physically at the lodge, search for its street or landmark and select the entrance on the map.',
+          });
           return;
         }
-        if (!isWithinUturuArea({ lat: curLat, lng: curLng })) {
-          setGeoMessage(
-            'Your phone location appears outside Uturu. Search the lodge street or tap the Uturu map instead.'
-          );
+
+        if (evaluated.status === 'at_school_gate') {
+          panMapTo(gateOrigin.lat, gateOrigin.lng, 16.8);
+          setGeoStatus({
+            tone: 'warning',
+            text:
+              evaluated.message ||
+              'You appear to be at ABSU School Gate. Move the green pin onto your actual lodge entrance nearby.',
+          });
           return;
         }
-        if (areCoordinatesNearlyIdentical({ lat: curLat, lng: curLng }, gateOrigin, 15)) {
-          setGeoMessage(
-            'You appear to be standing at ABSU School Gate. Move to the lodge entrance or drag the pin to the lodge.'
-          );
-          return;
+
+        if (evaluated.lat !== undefined && evaluated.lng !== undefined) {
+          panMapTo(evaluated.lat, evaluated.lng, 17);
+          applyLodgePinSelection({
+            lat: evaluated.lat,
+            lng: evaluated.lng,
+            keepStatusMessage: true,
+          });
+          setGeoStatus({
+            tone: evaluated.lowAccuracyWarning ? 'warning' : 'info',
+            text:
+              evaluated.message ||
+              'Lodge pin moved to your current location in Uturu.',
+          });
         }
-        onChange({ lat: curLat, lng: curLng });
-        onConfirmChange?.(false);
       },
       (err) => {
         setLocatingCurrent(false);
-        if (err.code === err.PERMISSION_DENIED) {
-          setGeoMessage(
-            'Location permission was denied. Allow location access or tap the lodge entrance on the map.'
-          );
-        } else {
-          setGeoMessage(
-            'Could not read your current location right now. Search your street or tap the map instead.'
-          );
-        }
+        setGeoStatus({
+          tone: 'warning',
+          text: formatGeolocationFailureMessage({
+            code: err.code,
+            message: err.message,
+            hasGeolocationApi: true,
+            isSecureContext: isSecure,
+          }),
+        });
       },
-      { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 }
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
     );
   };
 
@@ -1690,150 +1411,141 @@ export function AgentLocationMapPicker({
           <span>FIND THE LODGE ENTRANCE</span>
         </p>
         <p className="text-xs text-slate-600 leading-relaxed">
-          Search your street, tap the lodge entrance on the map, or use your phone location. Directions from ABSU School Gate are added automatically for students.
+          Search a Uturu street or landmark, tap the lodge entrance on the map, or use your current location when standing at the lodge.
         </p>
       </div>
 
-      {apiKey ? (
-        <APIProvider
-          apiKey={apiKey}
-          libraries={['places', 'marker']}
-          region="NG"
-          language="en"
-        >
-          <SimpleLocationSearchBar
-            gateOrigin={gateOrigin}
-            usePlacesSdk={true}
-            onSelectLocation={handlePlaceSelectedFromUser}
-            onUseCurrentLocation={handleUseCurrentLocation}
-            locatingCurrent={locatingCurrent}
-          />
-
-          {geoMessage && (
-            <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
-              {geoMessage}
-            </p>
-          )}
-
-          {/* Optional area pan shortcuts (never auto-select or lock pin) */}
-          <div className="space-y-2">
-            <button
-              type="button"
-              onClick={() => setShowAreaShortcuts((prev) => !prev)}
-              className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-[#111827] min-h-[36px]"
-            >
-              <span>Browse a Uturu area on the map (optional)</span>
-              <ChevronDown
-                className={`w-3.5 h-3.5 transition-transform ${showAreaShortcuts ? 'rotate-180' : ''}`}
-              />
-            </button>
-            {showAreaShortcuts && (
-              <div className="flex flex-wrap gap-2">
-                {UTURU_VIEWPORT_SHORTCUTS.map((preset) => (
-                  <button
-                    key={preset.label}
-                    type="button"
-                    onClick={() =>
-                      setViewportShortcut((prev) => ({
-                        lat: preset.lat,
-                        lng: preset.lng,
-                        tick: (prev?.tick ?? 0) + 1,
-                      }))
-                    }
-                    className="min-h-[40px] px-3 py-1.5 text-xs font-medium bg-white border border-slate-200 rounded-xl hover:border-[#16A34A] text-slate-700"
-                  >
-                    {preset.label}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-
-          <div
-            className="h-72 sm:h-80 w-full rounded-xl overflow-hidden border border-slate-200 relative touch-none"
-            style={{ minHeight: '288px' }}
-          >
-            <GoogleMap
-              defaultCenter={{ lat: hasSelectedPin ? safeLat : gateOrigin.lat, lng: hasSelectedPin ? safeLng : gateOrigin.lng }}
-              defaultZoom={hasSelectedPin ? 17 : 16}
-              mapId="DEMO_MAP_ID"
-              internalUsageAttributionIds={ATTRIBUTION_IDS}
-              gestureHandling="greedy"
-              zoomControl={true}
-              mapTypeControl={false}
-              streetViewControl={false}
-              fullscreenControl={false}
-              onClick={(ev) => {
-                if (ev.detail?.latLng) {
-                  handlePlaceSelectedFromUser({
-                    lat: ev.detail.latLng.lat,
-                    lng: ev.detail.latLng.lng,
-                  });
+      {/* Independent Search + Current Location Controls */}
+      <div className="space-y-2.5">
+        <div className="flex flex-col sm:flex-row gap-2">
+          <div className="relative flex-1 min-w-0">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void handleFindLocation();
                 }
               }}
-              className="w-full h-full"
+              placeholder="Search street, landmark or lodge area (e.g. Miracle Avenue)..."
+              aria-label="Search street, landmark or lodge area"
+              className="w-full min-h-[44px] pl-9 pr-3 py-2.5 text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#16A34A]"
+            />
+          </div>
+          <div className="flex flex-col sm:flex-row gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={searching}
+              onClick={() => void handleFindLocation()}
+              className="min-h-[44px] px-4 py-2.5 inline-flex items-center justify-center gap-1.5 text-xs font-bold text-white bg-[#111827] hover:bg-slate-800 rounded-xl disabled:opacity-60 whitespace-nowrap"
             >
-              <PickerMapController
-                pinCoords={{ lat: safeLat, lng: safeLng }}
-                hasSelectedPin={hasSelectedPin}
-                viewportShortcut={viewportShortcut}
-              />
-
-              {/* Central Reference: ABSU Main Entrance / School Gate */}
-              <AdvancedMarker position={gateOrigin} title="ABSU Uturu School Gate">
-                <Pin background="#111827" glyphColor="#ffffff" borderColor="#111827" />
-              </AdvancedMarker>
-
-              {/* Draggable Green Lodge Entrance Pin */}
-              {hasSelectedPin && (
-                <AdvancedMarker
-                  position={{ lat: safeLat, lng: safeLng }}
-                  draggable
-                  title="Drag to Exact Lodge Entrance"
-                  onDragEnd={(ev) => {
-                    if (ev.latLng) {
-                      handlePlaceSelectedFromUser({
-                        lat: ev.latLng.lat(),
-                        lng: ev.latLng.lng(),
-                      });
-                    }
-                  }}
-                >
-                  <Pin
-                    background="#16A34A"
-                    glyphColor="#ffffff"
-                    borderColor="#14532D"
-                    scale={1.2}
-                  />
-                </AdvancedMarker>
-              )}
-            </GoogleMap>
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
-            <span>Black pin: ABSU School Gate</span>
-            <span>Green pin: Your lodge entrance (tap map or drag pin to move)</span>
-          </div>
-        </APIProvider>
-      ) : (
-        <div className="space-y-2.5">
-          <SimpleLocationSearchBar
-            gateOrigin={gateOrigin}
-            usePlacesSdk={false}
-            onSelectLocation={handlePlaceSelectedFromUser}
-            onUseCurrentLocation={handleUseCurrentLocation}
-            locatingCurrent={locatingCurrent}
-          />
-          {geoMessage && (
-            <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
-              {geoMessage}
-            </p>
-          )}
-          <div className="bg-white border border-slate-200 rounded-xl p-4 text-xs text-slate-600">
-            Interactive map preview is loading or unavailable without a Maps browser key. Use <strong>Find Location</strong> or <strong>Use My Current Location</strong> above to select the lodge spot.
+              <Search className="w-3.5 h-3.5" />
+              <span>{searching ? 'Finding...' : 'Find Location'}</span>
+            </button>
+            <button
+              type="button"
+              disabled={locatingCurrent}
+              onClick={handleUseCurrentLocation}
+              className="min-h-[44px] px-4 py-2.5 inline-flex items-center justify-center gap-1.5 text-xs font-bold text-[#15803D] bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-xl disabled:opacity-60 whitespace-nowrap"
+            >
+              <LocateFixed className="w-3.5 h-3.5" />
+              <span>{locatingCurrent ? 'Locating...' : 'Use My Current Location'}</span>
+            </button>
           </div>
         </div>
-      )}
+
+        {searchResults.length > 1 && (
+          <ul className="bg-white border border-slate-200 rounded-xl shadow-sm divide-y divide-slate-100 max-h-52 overflow-y-auto">
+            {searchResults.map((place) => (
+              <li key={place.id}>
+                <button
+                  type="button"
+                  onClick={() => handleSelectSearchResult(place)}
+                  className="w-full min-h-[44px] text-left px-3.5 py-2.5 text-xs sm:text-sm hover:bg-emerald-50 text-[#111827] flex items-start gap-2.5"
+                >
+                  <MapPin className="w-4 h-4 text-[#16A34A] shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <p className="font-semibold truncate">{place.label}</p>
+                    <p className="text-[11px] text-slate-500 truncate">{place.subtitle}</p>
+                  </div>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+
+        {searchStatus && (
+          <p
+            className={`text-xs rounded-xl px-3 py-2 border ${
+              searchStatus.tone === 'warning'
+                ? 'text-amber-900 bg-amber-50 border-amber-200'
+                : 'text-emerald-950 bg-emerald-50 border-emerald-200'
+            }`}
+          >
+            {searchStatus.text}
+          </p>
+        )}
+
+        {geoStatus && (
+          <p
+            className={`text-xs rounded-xl px-3 py-2 border ${
+              geoStatus.tone === 'warning'
+                ? 'text-amber-900 bg-amber-50 border-amber-200'
+                : 'text-emerald-950 bg-emerald-50 border-emerald-200'
+            }`}
+          >
+            {geoStatus.text}
+          </p>
+        )}
+      </div>
+
+      {/* Optional quick area pan buttons (never lock or fake lodge pin) */}
+      <div className="space-y-2">
+        <button
+          type="button"
+          onClick={() => setShowAreaShortcuts((prev) => !prev)}
+          className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-[#111827] min-h-[36px]"
+        >
+          <span>Browse a Uturu area on the map (optional)</span>
+          <ChevronDown
+            className={`w-3.5 h-3.5 transition-transform ${showAreaShortcuts ? 'rotate-180' : ''}`}
+          />
+        </button>
+        {showAreaShortcuts && (
+          <div className="flex flex-wrap gap-2">
+            {UTURU_VIEWPORT_SHORTCUTS.map((preset) => (
+              <button
+                key={preset.label}
+                type="button"
+                onClick={() => panMapTo(preset.lat, preset.lng, 16.3)}
+                className="min-h-[40px] px-3 py-1.5 text-xs font-medium bg-white border border-slate-200 rounded-xl hover:border-[#16A34A] text-slate-700"
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Always-Loaded Interactive Map (MapLibre GL JS + OpenFreeMap vector tiles) */}
+      <UturuInteractiveMap
+        mode="picker"
+        gateOrigin={gateOrigin}
+        pinCoords={{ lat: safeLat, lng: safeLng }}
+        hasSelectedPin={hasSelectedPin}
+        focusViewport={viewportShortcut}
+        onSelectCoordinate={(coords) =>
+          applyLodgePinSelection({ lat: coords.lat, lng: coords.lng })
+        }
+      />
+
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+        <span>Black pin: ABSU School Gate</span>
+        <span>Green pin: Your lodge entrance (tap map or drag pin to move)</span>
+      </div>
 
       {/* Selected Location Status & Simple 1-Tap Confirmation */}
       {hasSelectedPin ? (
