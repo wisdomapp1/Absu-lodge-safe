@@ -10,6 +10,14 @@ import {
   TechSection,
 } from '../domain/navigation';
 import {
+  areCoordinatesNearlyIdentical,
+  isValidCoordinate,
+  isWithinUturuArea,
+  LEGACY_UNVERIFIED_GATE_COORDS,
+  validateAgentLodgeLocation,
+  VERIFIED_ABSU_MAIN_GATE,
+} from '../domain/maps';
+import {
   calculateDirectBookingBreakdown,
   computeReservationExpiryIso,
   computeSplitAtIso,
@@ -38,10 +46,12 @@ import {
   validateNubanAccountNumber,
   validatePasswordStrength,
   validatePasswordsMatch,
+  validatePermanentDeletionRequest,
   validateSingleUseLandlordToken,
   validateStudentRegistrationInput,
 } from '../domain/validation';
 import {
+  AccountDeletionAuditRecord,
   AdminInvitationRecord,
   AdminInvitationRole,
   AgentInvitationRecord,
@@ -66,6 +76,7 @@ import {
   LandlordRecord,
   LocationArea,
   LodgeStatus,
+  ManagedAccountSummary,
   MediaCategory,
   NotificationDeliveryLog,
   NotificationItem,
@@ -270,6 +281,25 @@ interface MarketplaceContextValue {
     invitationId?: string;
     userId?: string;
   }) => Promise<{ ok: boolean; error?: string }>;
+  managedAccounts: ManagedAccountSummary[];
+  accountDeletionHistory: AccountDeletionAuditRecord[];
+  isLoadingManagedAccounts: boolean;
+  managedAccountsError: string | null;
+  fetchManagedAccountsAsTech: () => Promise<{ ok: boolean; error?: string }>;
+  permanentlyDeleteAccountAsTech: (params: {
+    targetUserId: string;
+    targetEmail: string;
+    targetRoles: string[];
+    reason: string;
+    confirmEmail: string;
+    confirmPermanentDelete: boolean;
+  }) => Promise<{
+    ok: boolean;
+    error?: string;
+    auditRecord?: AccountDeletionAuditRecord;
+    recordsPreservedSummary?: Record<string, number>;
+    storageObjectsPreserved?: number;
+  }>;
   logoutUser: () => Promise<void>;
   settings: PlatformSettings;
   updatePlatformSettings: (next: Partial<PlatformSettings>) => Promise<{ ok: boolean; error?: string }>;
@@ -392,6 +422,7 @@ interface MarketplaceContextValue {
     locationArea: PropertyListing['locationArea'];
     preciseAddress: string;
     coordinates?: { lat: number; lng: number };
+    entranceConfirmed?: boolean;
     landlordId?: string;
     yearlyRentNaira: number;
     agentCommissionNaira?: number;
@@ -437,6 +468,7 @@ interface MarketplaceContextValue {
       locationArea: PropertyListing['locationArea'];
       preciseAddress: string;
       coordinates?: { lat: number; lng: number };
+      entranceConfirmed?: boolean;
       landlordId?: string;
       yearlyRentNaira: number;
       availableRooms: number;
@@ -748,6 +780,10 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
   const [adminInvitations, setAdminInvitations] = useState<AdminInvitationRecord[]>([]);
   const [bootstrappedAdmins, setBootstrappedAdmins] = useState<BootstrappedAdminAccount[]>([]);
   const [isLoadingAdminDirectory, setIsLoadingAdminDirectory] = useState(false);
+  const [managedAccounts, setManagedAccounts] = useState<ManagedAccountSummary[]>([]);
+  const [accountDeletionHistory, setAccountDeletionHistory] = useState<AccountDeletionAuditRecord[]>([]);
+  const [isLoadingManagedAccounts, setIsLoadingManagedAccounts] = useState(false);
+  const [managedAccountsError, setManagedAccountsError] = useState<string | null>(null);
   const [activeAuthFlow, setActiveAuthFlow] = useState<AuthFlowType | null>(() => {
     const parsed = parseAuthCallbackFromUrl();
     return parsed.flow === 'agent-invite' ||
@@ -890,6 +926,95 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     if (!supabase) return;
 
     try {
+      let resolvedOriginLabel: string = VERIFIED_ABSU_MAIN_GATE.label;
+      try {
+        const originRes = await supabase.rpc('get_public_campus_origin');
+        const originRow = Array.isArray(originRes.data)
+          ? originRes.data[0]
+          : (originRes.data as Record<string, any> | null);
+        if (originRow) {
+          const lat = Number(originRow.absu_main_gate_lat);
+          const lng = Number(originRow.absu_main_gate_lng);
+          const isLegacy = areCoordinatesNearlyIdentical(
+            { lat, lng },
+            LEGACY_UNVERIFIED_GATE_COORDS,
+            25
+          );
+          if (isValidCoordinate({ lat, lng }) && isWithinUturuArea({ lat, lng }) && !isLegacy) {
+            resolvedOriginLabel =
+              String(originRow.absu_main_gate_label || '').trim() || VERIFIED_ABSU_MAIN_GATE.label;
+            setSettings((prev) => ({
+              ...prev,
+              absuMainGateLat: lat,
+              absuMainGateLng: lng,
+              absuMainGateLabel: resolvedOriginLabel,
+              absuMainGatePlaceId: originRow.absu_main_gate_place_id
+                ? String(originRow.absu_main_gate_place_id)
+                : prev.absuMainGatePlaceId,
+            }));
+          }
+        }
+      } catch {
+        // Public origin RPC optional before migration runs
+      }
+
+      if (activeUser && !activeUser.isDemo && isSuperAdminRole(activeUser.role)) {
+        try {
+          const psRes = await supabase
+            .from('platform_settings')
+            .select('*')
+            .eq('id', 1)
+            .maybeSingle();
+          if (!psRes.error && psRes.data) {
+            const ps = psRes.data as Record<string, any>;
+            const psLat = Number(ps.absu_main_gate_lat);
+            const psLng = Number(ps.absu_main_gate_lng);
+            const isLegacy = areCoordinatesNearlyIdentical(
+              { lat: psLat, lng: psLng },
+              LEGACY_UNVERIFIED_GATE_COORDS,
+              25
+            );
+            setSettings((prev) => ({
+              ...prev,
+              agentCommissionPct:
+                ps.agent_commission_pct !== undefined
+                  ? Number(ps.agent_commission_pct)
+                  : prev.agentCommissionPct,
+              infrastructureFeeKobo:
+                ps.infrastructure_fee_kobo !== undefined
+                  ? Number(ps.infrastructure_fee_kobo)
+                  : prev.infrastructureFeeKobo,
+              inspectionFeeKobo:
+                ps.inspection_fee_kobo !== undefined
+                  ? Number(ps.inspection_fee_kobo)
+                  : prev.inspectionFeeKobo,
+              reservationWindowMinutes:
+                ps.reservation_window_minutes !== undefined
+                  ? Number(ps.reservation_window_minutes)
+                  : prev.reservationWindowMinutes,
+              absuMainGateLat:
+                isValidCoordinate({ lat: psLat, lng: psLng }) && !isLegacy
+                  ? psLat
+                  : prev.absuMainGateLat,
+              absuMainGateLng:
+                isValidCoordinate({ lat: psLat, lng: psLng }) && !isLegacy
+                  ? psLng
+                  : prev.absuMainGateLng,
+              absuMainGateLabel:
+                !isLegacy && ps.absu_main_gate_label
+                  ? String(ps.absu_main_gate_label)
+                  : prev.absuMainGateLabel,
+              absuMainGatePlaceId: ps.absu_main_gate_place_id
+                ? String(ps.absu_main_gate_place_id)
+                : prev.absuMainGatePlaceId,
+              updatedAt: ps.updated_at ? String(ps.updated_at) : prev.updatedAt,
+            }));
+          }
+        } catch {
+          // Non-fatal fallback
+        }
+      }
+
       const propsRes = await supabase
         .from('properties')
         .select('*')
@@ -1095,6 +1220,16 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
               row.video_tour_url ||
               propMedia.find((m) => m.type === 'video' && m.category !== 'road')?.url;
 
+            const rawLat = row.latitude ?? row.map_lat;
+            const rawLng = row.longitude ?? row.map_lng;
+            const parsedLat = rawLat !== null && rawLat !== undefined ? Number(rawLat) : NaN;
+            const parsedLng = rawLng !== null && rawLng !== undefined ? Number(rawLng) : NaN;
+            const coordsValid = isValidCoordinate({ lat: parsedLat, lng: parsedLng });
+            const resolvedCoords = coordsValid
+              ? { lat: parsedLat, lng: parsedLng }
+              : { lat: 0, lng: 0 };
+            const pinVerified = Boolean(row.entrance_verified) && coordsValid;
+
             return {
               propertyId: propId,
               landlordId: row.landlord_id ? String(row.landlord_id) : undefined,
@@ -1105,16 +1240,13 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
               category: (row.category || 'Self Contain') as PropertyCategory,
               locationArea: (row.location_area || 'Uturu') as LocationArea,
               preciseAddress: String(row.precise_address || row.location_area || 'Uturu'),
-              coordinates: {
-                lat: Number(row.latitude || 5.8266),
-                lng: Number(row.longitude || 7.3958),
-              },
-              entranceVerified: Boolean(row.entrance_verified),
+              coordinates: resolvedCoords,
+              entranceVerified: pinVerified,
               startingLandmark: row.starting_landmark || settings.absuMainGateLabel,
               distanceFromGateKm: row.distance_from_gate_km ? Number(row.distance_from_gate_km) : undefined,
               estimatedWalkMins: row.estimated_walk_mins ? Number(row.estimated_walk_mins) : undefined,
               estimatedDriveMins: row.estimated_drive_mins ? Number(row.estimated_drive_mins) : undefined,
-              mapsVerificationStatus: row.entrance_verified ? 'Verified Pin' : 'Pending Pin Audit',
+              mapsVerificationStatus: pinVerified ? 'Verified Pin' : 'Pending Pin Audit',
               yearlyRentKobo: Number(row.yearly_rent_kobo || 15000000),
               agentCommissionKobo: Number(
                 row.agent_commission_kobo ?? row.agent_fee_kobo ?? Math.round(Number(row.yearly_rent_kobo || 15000000) * 0.1)
@@ -3114,6 +3246,169 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     return { ok: true };
   };
 
+  const fetchManagedAccountsAsTech = async (): Promise<{ ok: boolean; error?: string }> => {
+    if (!currentUser || !isSuperAdminRole(currentUser.role) || currentUser.isActive === false) {
+      return { ok: false, error: 'Only active Technician / Super Admin accounts can view account management.' };
+    }
+    if (currentUser.isDemo) {
+      return { ok: true };
+    }
+    setIsLoadingManagedAccounts(true);
+    setManagedAccountsError(null);
+    const res = await invokeSupabaseEdgeFunction<{
+      ok: boolean;
+      accounts?: ManagedAccountSummary[];
+      deletionHistory?: AccountDeletionAuditRecord[];
+      auditTableError?: string;
+    }>('manage-user-accounts', { action: 'list' });
+    setIsLoadingManagedAccounts(false);
+
+    if (!res.ok) {
+      const msg = res.error || 'Unable to load platform accounts.';
+      setManagedAccountsError(msg);
+      return { ok: false, error: msg };
+    }
+    if (Array.isArray(res.data?.accounts)) {
+      setManagedAccounts(res.data.accounts);
+    }
+    if (Array.isArray(res.data?.deletionHistory)) {
+      setAccountDeletionHistory(res.data.deletionHistory);
+    }
+    if (res.data?.auditTableError) {
+      setManagedAccountsError(
+        `Deletion history table not ready yet (${res.data.auditTableError}). Run the latest SQL migration.`
+      );
+    }
+    return { ok: true };
+  };
+
+  const permanentlyDeleteAccountAsTech = async (params: {
+    targetUserId: string;
+    targetEmail: string;
+    targetRoles: string[];
+    reason: string;
+    confirmEmail: string;
+    confirmPermanentDelete: boolean;
+  }): Promise<{
+    ok: boolean;
+    error?: string;
+    auditRecord?: AccountDeletionAuditRecord;
+    recordsPreservedSummary?: Record<string, number>;
+    storageObjectsPreserved?: number;
+  }> => {
+    const activeTechCount = managedAccounts.filter(
+      (a) => a.hasProtectedTechRole && a.isActive
+    ).length;
+
+    const validation = validatePermanentDeletionRequest({
+      actorRole: currentUser?.role,
+      actorUid: currentUser?.uid,
+      actorActive: currentUser?.isActive !== false,
+      targetUid: params.targetUserId,
+      targetEmail: params.targetEmail,
+      targetRoles: params.targetRoles,
+      reason: params.reason,
+      confirmEmail: params.confirmEmail,
+      confirmPermanentDelete: params.confirmPermanentDelete,
+      activeTechAdminCount: activeTechCount > 0 ? activeTechCount : undefined,
+    });
+
+    if (!validation.valid) {
+      return { ok: false, error: validation.error || 'Permanent deletion validation failed.' };
+    }
+
+    if (currentUser?.isDemo) {
+      return {
+        ok: false,
+        error:
+          'Sandbox Demo mode cannot permanently delete live Supabase Auth accounts. Sign in with a real Technician / Super Admin Supabase account.',
+      };
+    }
+
+    const res = await invokeSupabaseEdgeFunction<{
+      ok: boolean;
+      deletedUserId?: string;
+      error?: string;
+      auditRecord?: AccountDeletionAuditRecord;
+      recordsPreservedSummary?: Record<string, number>;
+      storageObjectsPreserved?: number;
+    }>('delete-user-account', {
+      targetUserId: params.targetUserId,
+      reason: params.reason.trim(),
+      confirmEmail: params.confirmEmail.trim().toLowerCase(),
+      confirmPermanentDelete: params.confirmPermanentDelete,
+    });
+
+    if (!res.ok || !res.data?.ok) {
+      if (res.data?.auditRecord) {
+        setAccountDeletionHistory((prev) => [
+          res.data!.auditRecord!,
+          ...prev.filter((item) => item.auditId !== res.data!.auditRecord!.auditId),
+        ]);
+      }
+      const errMsg =
+        res.error ||
+        res.data?.error ||
+        'Permanent account deletion failed. The account was NOT removed.';
+      showToast('error', errMsg);
+      return { ok: false, error: errMsg, auditRecord: res.data?.auditRecord };
+    }
+
+    // Only update local UI state after backend confirms auth.admin.deleteUser succeeded
+    setManagedAccounts((prev) => prev.filter((a) => a.userId !== params.targetUserId));
+    setAgents((prev) =>
+      prev.filter(
+        (ag) =>
+          ag.ownerUid !== params.targetUserId &&
+          ag.email.toLowerCase() !== params.targetEmail.trim().toLowerCase()
+      )
+    );
+    setAgentInvitations((prev) =>
+      prev.filter(
+        (inv) =>
+          inv.agentUserId !== params.targetUserId &&
+          inv.email.toLowerCase() !== params.targetEmail.trim().toLowerCase()
+      )
+    );
+    setAdminInvitations((prev) =>
+      prev.filter(
+        (inv) =>
+          inv.targetUserId !== params.targetUserId &&
+          inv.email.toLowerCase() !== params.targetEmail.trim().toLowerCase()
+      )
+    );
+    setBootstrappedAdmins((prev) => prev.filter((b) => b.userId !== params.targetUserId));
+    setSugAdmins((prev) => prev.filter((s) => s.uid !== params.targetUserId));
+
+    if (res.data.auditRecord) {
+      setAccountDeletionHistory((prev) => [
+        res.data!.auditRecord!,
+        ...prev.filter((item) => item.auditId !== res.data!.auditRecord!.auditId),
+      ]);
+    }
+
+    void fetchManagedAccountsAsTech();
+    void fetchAdminDirectoryAsTech();
+
+    appendAudit(
+      'PERMANENT_ACCOUNT_DELETED',
+      'user',
+      params.targetUserId,
+      `${currentUser?.fullName} permanently deleted account ${params.targetEmail} while preserving business and financial records.`
+    );
+    showToast(
+      'success',
+      `Account ${params.targetEmail} was permanently deleted. Financial, booking, and property history preserved.`
+    );
+
+    return {
+      ok: true,
+      auditRecord: res.data.auditRecord,
+      recordsPreservedSummary: res.data.recordsPreservedSummary,
+      storageObjectsPreserved: res.data.storageObjectsPreserved,
+    };
+  };
+
   const logoutUser = async () => {
     try {
       const supabase = getSupabaseClient();
@@ -3135,6 +3430,9 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     setCurrentUser(null);
     setAdminInvitations([]);
     setBootstrappedAdmins([]);
+    setManagedAccounts([]);
+    setAccountDeletionHistory([]);
+    setManagedAccountsError(null);
     setSupportTickets([]);
     setSupportMessagesByTicket({});
     setSupportWidgetOpen(false);
@@ -3152,7 +3450,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     next: Partial<PlatformSettings>
   ): Promise<{ ok: boolean; error?: string }> => {
     if (!currentUser || !isSuperAdminRole(currentUser.role)) {
-      return { ok: false, error: 'Only Super Admin can update gateway or platform settings.' };
+      return { ok: false, error: 'Only authorized Technicians / Super Admins can update gateway or map origin settings.' };
     }
     const merged: PlatformSettings = {
       ...settings,
@@ -3165,6 +3463,37 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     if (merged.agentCommissionPct < 0 || merged.agentCommissionPct > 25) {
       return { ok: false, error: 'Agent Fee percentage must be between 0% and 25%.' };
     }
+    if (
+      !isValidCoordinate({ lat: merged.absuMainGateLat, lng: merged.absuMainGateLng }) ||
+      !isWithinUturuArea({ lat: merged.absuMainGateLat, lng: merged.absuMainGateLng })
+    ) {
+      return {
+        ok: false,
+        error: 'ABSU Main Gate coordinates must be valid GPS coordinates inside Uturu, Abia State.',
+      };
+    }
+
+    const supabase = getSupabaseClient();
+    if (supabase && !currentUser.isDemo) {
+      const { error: dbErr } = await supabase
+        .from('platform_settings')
+        .update({
+          agent_commission_pct: merged.agentCommissionPct,
+          infrastructure_fee_kobo: merged.infrastructureFeeKobo,
+          inspection_fee_kobo: merged.inspectionFeeKobo,
+          reservation_window_minutes: merged.reservationWindowMinutes,
+          absu_main_gate_lat: merged.absuMainGateLat,
+          absu_main_gate_lng: merged.absuMainGateLng,
+          absu_main_gate_label: merged.absuMainGateLabel,
+          absu_main_gate_place_id: merged.absuMainGatePlaceId || null,
+          updated_at: merged.updatedAt,
+        })
+        .eq('id', 1);
+      if (dbErr) {
+        return { ok: false, error: `Could not persist settings to Supabase: ${dbErr.message}` };
+      }
+    }
+
     try {
       await fetch('/api/admin/settings', {
         method: 'POST',
@@ -3179,9 +3508,9 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       'SETTINGS_UPDATED',
       'settings',
       'global',
-      `Updated Agent Fee: ${merged.agentCommissionPct}% (${merged.agentSharePct}/${merged.sugSharePct}/${merged.platformSharePct}), Inspection Fee: ₦${((merged.infrastructureFeeKobo + merged.inspectionFeeKobo) / 100).toLocaleString()}.`
+      `Updated settings — Agent Fee: ${merged.agentCommissionPct}%, Origin: ${merged.absuMainGateLabel} (${merged.absuMainGateLat.toFixed(6)}, ${merged.absuMainGateLng.toFixed(6)}).`
     );
-    showToast('success', 'Platform pricing & settings updated.');
+    showToast('success', 'Platform pricing & ABSU starting location updated.');
     return { ok: true };
   };
 
@@ -4748,10 +5077,13 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
           category: property.category,
           location_area: property.locationArea,
           precise_address: property.preciseAddress,
-          latitude: property.coordinates.lat,
-          longitude: property.coordinates.lng,
+          latitude: isValidCoordinate(property.coordinates) ? property.coordinates.lat : null,
+          longitude: isValidCoordinate(property.coordinates) ? property.coordinates.lng : null,
           entrance_verified: Boolean(property.entranceVerified),
           starting_landmark: property.startingLandmark || settings.absuMainGateLabel,
+          maps_verification_status:
+            property.mapsVerificationStatus ||
+            (property.entranceVerified ? 'Verified Pin' : 'Pending Pin Audit'),
           yearly_rent_kobo: property.yearlyRentKobo,
           agent_commission_kobo: property.agentCommissionKobo,
           inspection_fee_kobo: property.inspectionFeeKobo,
@@ -4870,6 +5202,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     locationArea: PropertyListing['locationArea'];
     preciseAddress: string;
     coordinates?: { lat: number; lng: number };
+    entranceConfirmed?: boolean;
     landlordId?: string;
     yearlyRentNaira: number;
     agentCommissionNaira?: number;
@@ -4921,7 +5254,16 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         error: `Blocked by Student Rent Protection: ${safetyCheck.reason}. Do not include payment links or bank account numbers.`,
       };
     }
-    const mediaCheck = validateLodgeMediaRequirements(input.mediaNames);
+    const locationCheck = validateAgentLodgeLocation({
+      preciseAddress: input.preciseAddress,
+      coordinates: input.coordinates,
+      pinConfirmed: Boolean(input.entranceConfirmed),
+      gateOrigin: { lat: settings.absuMainGateLat, lng: settings.absuMainGateLng },
+    });
+    if (!input.saveAsDraft && !locationCheck.valid) {
+      return { ok: false, error: locationCheck.error };
+    }
+    const mediaCheck = validateLodgeMediaRequirements(input.mediaNames, { requireRoadImage: true });
     if (!input.saveAsDraft && !mediaCheck.valid) {
       return { ok: false, error: mediaCheck.error };
     }
@@ -4940,7 +5282,9 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     const propertyId = input.propertyId || `prop_${Date.now().toString().slice(-6)}`;
     const imageItems = input.mediaNames.filter((m) => m.type === 'image');
     const videoItem = input.mediaNames.find((m) => m.type === 'video' && m.category !== 'road') || input.mediaNames.find((m) => m.type === 'video');
-    const coords = input.coordinates || { lat: 5.8266, lng: 7.3958 };
+    const hasCoords = isValidCoordinate(input.coordinates) && isWithinUturuArea(input.coordinates);
+    const coords = hasCoords ? input.coordinates! : { lat: 0, lng: 0 };
+    const pinVerified = Boolean(input.entranceConfirmed && hasCoords);
 
     const mediaMapped: PropertyMediaItem[] = input.mediaNames.map((m, idx) => {
       const cat = m.category || 'room';
@@ -5018,9 +5362,9 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       locationArea: input.locationArea,
       preciseAddress: input.preciseAddress.trim(),
       coordinates: coords,
-      entranceVerified: Boolean(input.coordinates),
+      entranceVerified: pinVerified,
       startingLandmark: settings.absuMainGateLabel,
-      mapsVerificationStatus: input.coordinates ? 'Verified Pin' : 'Pending Pin Audit',
+      mapsVerificationStatus: pinVerified ? 'Verified Pin' : 'Pending Pin Audit',
       yearlyRentKobo,
       agentCommissionKobo: breakdown.agentCommissionKobo,
       inspectionFeeKobo: settings.inspectionFeeKobo,
@@ -5092,6 +5436,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       locationArea: PropertyListing['locationArea'];
       preciseAddress: string;
       coordinates?: { lat: number; lng: number };
+      entranceConfirmed?: boolean;
       landlordId?: string;
       yearlyRentNaira: number;
       availableRooms: number;
@@ -5147,7 +5492,22 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         error: `Blocked by Student Rent Protection: ${safetyCheck.reason}. Do not include payment links or bank account numbers.`,
       };
     }
-    const mediaCheck = validateLodgeMediaRequirements(input.mediaNames);
+    const effectiveCoords = isValidCoordinate(input.coordinates)
+      ? input.coordinates
+      : existing.coordinates;
+    const effectivePinConfirmed = Boolean(
+      input.entranceConfirmed ?? existing.entranceVerified
+    );
+    const locationCheck = validateAgentLodgeLocation({
+      preciseAddress: input.preciseAddress,
+      coordinates: effectiveCoords,
+      pinConfirmed: effectivePinConfirmed,
+      gateOrigin: { lat: settings.absuMainGateLat, lng: settings.absuMainGateLng },
+    });
+    if (!input.saveAsDraft && !locationCheck.valid) {
+      return { ok: false, error: locationCheck.error };
+    }
+    const mediaCheck = validateLodgeMediaRequirements(input.mediaNames, { requireRoadImage: true });
     if (!input.saveAsDraft && !mediaCheck.valid) {
       return { ok: false, error: mediaCheck.error };
     }
@@ -5241,8 +5601,18 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       category: input.category,
       locationArea: input.locationArea,
       preciseAddress: input.preciseAddress.trim(),
-      coordinates: input.coordinates || existing.coordinates,
-      entranceVerified: Boolean(input.coordinates || existing.entranceVerified),
+      coordinates: isValidCoordinate(effectiveCoords) ? effectiveCoords : { lat: 0, lng: 0 },
+      entranceVerified: Boolean(
+        effectivePinConfirmed &&
+          isValidCoordinate(effectiveCoords) &&
+          isWithinUturuArea(effectiveCoords)
+      ),
+      mapsVerificationStatus:
+        effectivePinConfirmed &&
+        isValidCoordinate(effectiveCoords) &&
+        isWithinUturuArea(effectiveCoords)
+          ? 'Verified Pin'
+          : 'Pending Pin Audit',
       yearlyRentKobo,
       agentCommissionKobo: breakdown.agentCommissionKobo,
       rooms: updatedRooms,
@@ -6351,6 +6721,12 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         inviteSugAdminAsTech,
         inviteTechAdminAsTech,
         manageAdminAccessAsTech,
+        managedAccounts,
+        accountDeletionHistory,
+        isLoadingManagedAccounts,
+        managedAccountsError,
+        fetchManagedAccountsAsTech,
+        permanentlyDeleteAccountAsTech,
         logoutUser,
         settings,
         updatePlatformSettings,

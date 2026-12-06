@@ -254,28 +254,47 @@ export function validateInspectionContact(input: {
 }
 
 export function validateLodgeMediaRequirements(
-  media: { type: 'image' | 'video'; category?: string }[]
-): { valid: boolean; imageCount: number; videoCount: number; error?: string } {
+  media: { type: 'image' | 'video'; category?: string }[],
+  options?: { requireRoadImage?: boolean }
+): {
+  valid: boolean;
+  imageCount: number;
+  roadImageCount: number;
+  videoCount: number;
+  error?: string;
+} {
   const imageCount = media.filter((m) => m.type === 'image').length;
+  const roadImageCount = media.filter((m) => m.type === 'image' && m.category === 'road').length;
   const videoCount = media.filter((m) => m.type === 'video').length;
 
-  if (imageCount < 3 || imageCount > 12) {
+  if (imageCount < 3 || imageCount > 18) {
     return {
       valid: false,
       imageCount,
+      roadImageCount,
       videoCount,
-      error: `Please upload at least 3 lodge/room photos (max 12; currently ${imageCount} uploaded).`,
+      error: `Please upload at least 3 genuine photographs (max 18; currently ${imageCount} uploaded).`,
     };
   }
-  if (videoCount > 2) {
+  if (options?.requireRoadImage && roadImageCount < 1) {
     return {
       valid: false,
       imageCount,
+      roadImageCount,
       videoCount,
-      error: `Maximum 2 walkthrough/road videos allowed (currently ${videoCount} uploaded).`,
+      error: 'Please upload at least 1 clear approach-road photograph (road-media) so students can inspect road access before booking.',
     };
   }
-  return { valid: true, imageCount, videoCount };
+  if (videoCount > 4) {
+    return {
+      valid: false,
+      imageCount,
+      roadImageCount,
+      videoCount,
+      error: `Maximum 4 walkthrough/road videos allowed (currently ${videoCount} uploaded).`,
+    };
+  }
+  return { valid: true, imageCount, roadImageCount, videoCount };
 }
 
 export function isInspectionConfirmationEligible(
@@ -332,12 +351,23 @@ export function buildStudentToAgentWhatsAppLink(params: {
 export function buildGoogleMapsDirectionsUrl(params: {
   originLat: number;
   originLng: number;
+  originPlaceId?: string;
   destLat: number;
   destLng: number;
-  travelMode?: 'walking' | 'driving';
+  travelMode?: 'walking' | 'driving' | 'two-wheeler' | 'WALKING' | 'DRIVING' | 'TWO_WHEELER';
 }): string {
-  const mode = params.travelMode === 'walking' ? 'walking' : 'driving';
-  return `https://www.google.com/maps/dir/?api=1&origin=${params.originLat},${params.originLng}&destination=${params.destLat},${params.destLng}&travelmode=${mode}`;
+  const rawMode = String(params.travelMode || 'driving').toUpperCase();
+  const mode = rawMode === 'WALKING' ? 'walking' : 'driving';
+  const search = new URLSearchParams({
+    api: '1',
+    origin: `${params.originLat},${params.originLng}`,
+    destination: `${params.destLat},${params.destLng}`,
+    travelmode: mode,
+  });
+  if (params.originPlaceId?.trim()) {
+    search.set('origin_place_id', params.originPlaceId.trim());
+  }
+  return `https://www.google.com/maps/dir/?${search.toString()}`;
 }
 
 export function validateEmailAddress(email: string): {
@@ -591,4 +621,112 @@ export function isInvitationExpired(expiresAtIso: string, nowMs = Date.now()): b
   return Number.isFinite(ts) && ts <= nowMs;
 }
 
+export const PROTECTED_TECH_ROLES = new Set(['tech_admin', 'tech_manager', 'super_admin']);
+export const DELETABLE_ACCOUNT_ROLES = new Set(['student', 'agent', 'sug_admin', 'sug_president']);
 
+export function canPermanentlyDeleteAccount(params: {
+  actorRole?: string | null;
+  actorUid?: string | null;
+  actorActive?: boolean;
+  targetUid?: string | null;
+  targetRoles?: string[] | null;
+  activeTechAdminCount?: number;
+}): { allowed: boolean; reason?: string } {
+  if (params.actorActive === false) {
+    return {
+      allowed: false,
+      reason: 'Inactive or disabled Technician accounts cannot permanently delete users.',
+    };
+  }
+  if (!params.actorRole || !PROTECTED_TECH_ROLES.has(params.actorRole)) {
+    return {
+      allowed: false,
+      reason: 'Only an active Platform Technician / Super Admin can permanently delete accounts.',
+    };
+  }
+  if (!params.targetUid) {
+    return { allowed: false, reason: 'Target user ID is required.' };
+  }
+  if (params.actorUid && params.actorUid === params.targetUid) {
+    return {
+      allowed: false,
+      reason: 'Self-deletion blocked: you cannot permanently delete your own active Technician account.',
+    };
+  }
+  const roles = (params.targetRoles || []).filter(Boolean);
+  const protectedRole = roles.find((r) => PROTECTED_TECH_ROLES.has(r));
+  if (protectedRole) {
+    return {
+      allowed: false,
+      reason: `Protected account: users holding '${protectedRole}' cannot be permanently deleted.`,
+    };
+  }
+  if (
+    typeof params.activeTechAdminCount === 'number' &&
+    params.activeTechAdminCount <= 1 &&
+    roles.some((r) => PROTECTED_TECH_ROLES.has(r))
+  ) {
+    return {
+      allowed: false,
+      reason: 'Cannot delete the last active Platform Technician.',
+    };
+  }
+  if (roles.length === 0 || !roles.some((r) => DELETABLE_ACCOUNT_ROLES.has(r))) {
+    return {
+      allowed: false,
+      reason: 'Only Student, Agent, SUG Admin, and SUG President accounts can be permanently deleted.',
+    };
+  }
+  return { allowed: true };
+}
+
+export function validatePermanentDeletionRequest(params: {
+  actorRole?: string | null;
+  actorUid?: string | null;
+  actorActive?: boolean;
+  targetUid?: string | null;
+  targetEmail?: string | null;
+  targetRoles?: string[] | null;
+  reason: string;
+  confirmEmail: string;
+  confirmPermanentDelete: boolean;
+  activeTechAdminCount?: number;
+}): { valid: boolean; error?: string } {
+  const authz = canPermanentlyDeleteAccount({
+    actorRole: params.actorRole,
+    actorUid: params.actorUid,
+    actorActive: params.actorActive,
+    targetUid: params.targetUid,
+    targetRoles: params.targetRoles,
+    activeTechAdminCount: params.activeTechAdminCount,
+  });
+  if (!authz.allowed) {
+    return { valid: false, error: authz.reason };
+  }
+
+  const trimmedReason = params.reason.trim();
+  if (trimmedReason.length < 5) {
+    return {
+      valid: false,
+      error: 'Please enter a mandatory deletion reason (minimum 5 characters).',
+    };
+  }
+
+  const expectedEmail = (params.targetEmail || '').trim().toLowerCase();
+  const typedEmail = params.confirmEmail.trim().toLowerCase();
+  if (!expectedEmail || typedEmail !== expectedEmail) {
+    return {
+      valid: false,
+      error: `Type the exact account email (${expectedEmail}) to confirm permanent deletion.`,
+    };
+  }
+
+  if (!params.confirmPermanentDelete) {
+    return {
+      valid: false,
+      error: 'Confirm that permanent deletion cannot be undone before submitting.',
+    };
+  }
+
+  return { valid: true };
+}

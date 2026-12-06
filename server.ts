@@ -1056,57 +1056,21 @@ async function startServer() {
     return res.json({ ok: true, booking });
   });
 
-  // Google Maps Server-Side Geocoding Proxy (never exposes keys or hits browser CORS limits)
+  // Google Maps Server-Side Geocoding Proxy (never exposes keys or fabricates fake coordinates)
   app.get('/api/maps/geocode', rateLimit(60), async (req, res) => {
     const address = String(req.query.address || '').trim();
     if (!address) {
       return res.status(400).json({ error: 'address query parameter is required.' });
     }
 
-    const resolveUturuFallback = (queryText: string) => {
-      const q = queryText.toLowerCase();
-      let lat = 5.8266;
-      let lng = 7.3958;
-      let axisLabel = 'ABSU Main Gate Axis, Uturu';
-
-      if (q.includes('miracle') || q.includes('absu gate')) {
-        lat = 5.8304;
-        lng = 7.3911;
-        axisLabel = 'Miracle Avenue / ABSU Gate, Uturu';
-      } else if (q.includes('school gate')) {
-        lat = 5.8256;
-        lng = 7.3948;
-        axisLabel = 'School Gate Axis, Uturu';
-      } else if (q.includes('okigwe')) {
-        lat = 5.834;
-        lng = 7.386;
-        axisLabel = 'Okigwe Road Link, Uturu';
-      } else if (q.includes('back gate') || q.includes('chancellor')) {
-        lat = 5.8229;
-        lng = 7.3992;
-        axisLabel = 'Back Gate Axis, Uturu';
-      } else if (q.includes('inside school') || q.includes('campus')) {
-        lat = 5.8275;
-        lng = 7.3965;
-        axisLabel = 'Inside ABSU Campus Axis, Uturu';
-      }
-
-      return {
-        status: 'OK',
-        mode: 'uturu_landmark_fallback',
-        fallbackUsed: true,
-        results: [
-          {
-            formatted_address: `${queryText}, ${axisLabel}, Abia State, Nigeria`,
-            geometry: { location: { lat, lng } },
-          },
-        ],
-      };
-    };
-
-    const mapsKey = process.env.GOOGLE_MAPS_API_KEY || process.env.VITE_GOOGLE_MAPS_API_KEY || '';
+    const mapsKey = process.env.GOOGLE_MAPS_API_KEY || '';
     if (!mapsKey || mapsKey.includes('YOUR_') || mapsKey.includes('MY_')) {
-      return res.json(resolveUturuFallback(address));
+      return res.status(200).json({
+        status: 'ZERO_RESULTS',
+        mode: 'unconfigured_server_geocoder',
+        results: [],
+        message: 'Server geocoding proxy is not configured. Use the interactive map pin or Places search.',
+      });
     }
     try {
       const url = `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(
@@ -1120,15 +1084,20 @@ async function startServer() {
           quotaExceeded: true,
         });
       }
-      if (!upstream.ok || (data?.status && data.status !== 'OK' && data.status !== 'ZERO_RESULTS')) {
-        return res.json(resolveUturuFallback(address));
-      }
-      if (!Array.isArray(data?.results) || data.results.length === 0) {
-        return res.json(resolveUturuFallback(address));
+      if (!upstream.ok || !Array.isArray(data?.results) || data.results.length === 0) {
+        return res.status(200).json({
+          status: data?.status || 'ZERO_RESULTS',
+          results: [],
+          message: 'No exact Google Geocoding match found for that address in Uturu.',
+        });
       }
       return res.json(data);
     } catch {
-      return res.json(resolveUturuFallback(address));
+      return res.status(502).json({
+        status: 'ERROR',
+        results: [],
+        error: 'Could not reach Google Geocoding service.',
+      });
     }
   });
 

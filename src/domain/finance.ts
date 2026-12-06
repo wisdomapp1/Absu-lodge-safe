@@ -1,3 +1,4 @@
+import { VERIFIED_ABSU_MAIN_GATE } from './maps.ts';
 import type {
   BookingRecord,
   FinancialBreakdown,
@@ -22,10 +23,11 @@ export const DEFAULT_PLATFORM_SETTINGS: PlatformSettings = {
   maxCommissionPctOfRent: 25,
   paymentMode: 'paystack_test',
   paystackPartnerApproved: false,
-  absuMainGateLat: 5.8266,
-  absuMainGateLng: 7.3958,
-  absuMainGateLabel: 'ABSU Main Gate, Uturu',
-  updatedAt: '2026-11-30T00:00:00.000Z',
+  absuMainGateLat: VERIFIED_ABSU_MAIN_GATE.lat,
+  absuMainGateLng: VERIFIED_ABSU_MAIN_GATE.lng,
+  absuMainGateLabel: VERIFIED_ABSU_MAIN_GATE.label,
+  absuMainGatePlaceId: VERIFIED_ABSU_MAIN_GATE.placeId,
+  updatedAt: '2026-12-06T00:00:00.000Z',
 };
 
 /**

@@ -61,7 +61,14 @@ verify_jwt = false
 [functions.complete-admin-invite]
 verify_jwt = false
 
+[functions.manage-user-accounts]
+verify_jwt = false
+
+[functions.delete-user-account]
+verify_jwt = false
+
 # Hourly Cron Schedules (Apply in Supabase Dashboard -> Edge Functions / pg_cron):
 # - process-auto-confirmations: "0 * * * *" (Every hour)
 # - process-splits:             "15 * * * *" (Every hour, after auto-confirmations)
+
 

@@ -1,6 +1,7 @@
 import {
   corsHeaders,
   getAuthenticatedUser,
+  getServerRoleWithStatus,
   getServiceClient,
   jsonResponse,
 } from '../_shared/utils.ts';
@@ -17,6 +18,13 @@ Deno.serve(async (req) => {
     if (!room_id) return jsonResponse({ error: 'room_id is required.' }, 400);
 
     const supabase = getServiceClient();
+    const callerStatus = await getServerRoleWithStatus(supabase, user.id);
+    if (!callerStatus.isActive) {
+      return jsonResponse(
+        { error: callerStatus.error || 'Account is disabled or permanently deleted.' },
+        403
+      );
+    }
 
     if (action === 'release') {
       await supabase

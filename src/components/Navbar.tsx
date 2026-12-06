@@ -20,6 +20,7 @@ import {
   Server,
   Settings,
   User,
+  UserCog,
   Users,
   X,
 } from 'lucide-react';
@@ -60,6 +61,8 @@ function renderMenuIcon(iconKey: DashboardSectionIconKey) {
       return <DollarSign className={cls} />;
     case 'agents':
       return <Users className={cls} />;
+    case 'accounts':
+      return <UserCog className={cls} />;
     case 'disputes':
       return <Gavel className={cls} />;
     case 'announcements':

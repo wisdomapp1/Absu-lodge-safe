@@ -2,6 +2,7 @@ import {
   computeDirectPlatformCharges,
   corsHeaders,
   getAuthenticatedUser,
+  getServerRoleWithStatus,
   getServiceClient,
   jsonResponse,
 } from '../_shared/utils.ts';
@@ -31,6 +32,13 @@ Deno.serve(async (req) => {
     }
 
     const supabase = getServiceClient();
+    const callerStatus = await getServerRoleWithStatus(supabase, user.id);
+    if (!callerStatus.isActive) {
+      return jsonResponse(
+        { error: callerStatus.error || 'Account is disabled or permanently deleted.' },
+        403
+      );
+    }
     await supabase.rpc('release_expired_reservations');
 
     const { data: lodge, error: lodgeErr } = await supabase

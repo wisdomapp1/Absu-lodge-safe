@@ -1,5 +1,6 @@
 import {
   corsHeaders,
+  countActiveTechAdmins,
   getAuthenticatedUser,
   getServerRoleWithStatus,
   getServiceClient,
@@ -131,6 +132,15 @@ Deno.serve(async (req) => {
       }
 
       const enable = action === 'enable_user';
+      if (!enable) {
+        const activeTechs = await countActiveTechAdmins(supabase);
+        if (activeTechs.userIds.includes(targetUserId) && activeTechs.count <= 1) {
+          return jsonResponse(
+            { error: 'Cannot disable the last active Technician account.' },
+            403
+          );
+        }
+      }
       await supabase
         .from('user_roles')
         .update({
@@ -236,6 +246,15 @@ Deno.serve(async (req) => {
           { error: 'You cannot disable your own active Technician account.' },
           400
         );
+      }
+      if (inv.target_user_id && isSuperAdminRole(inv.target_role)) {
+        const activeTechs = await countActiveTechAdmins(supabase);
+        if (activeTechs.userIds.includes(inv.target_user_id) && activeTechs.count <= 1) {
+          return jsonResponse(
+            { error: 'Cannot disable the last active Technician account.' },
+            403
+          );
+        }
       }
 
       const { data: updated, error: updErr } = await supabase
@@ -351,6 +370,15 @@ Deno.serve(async (req) => {
           { error: 'You cannot revoke your own active Technician account.' },
           400
         );
+      }
+      if (inv.target_user_id && isSuperAdminRole(inv.target_role)) {
+        const activeTechs = await countActiveTechAdmins(supabase);
+        if (activeTechs.userIds.includes(inv.target_user_id) && activeTechs.count <= 1) {
+          return jsonResponse(
+            { error: 'Cannot revoke the last active Technician account.' },
+            403
+          );
+        }
       }
 
       const { data: updated, error: updErr } = await supabase

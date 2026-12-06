@@ -45,7 +45,13 @@ import {
 import {
   buildAgentWhatsAppLink,
   detectSuspiciousListingDescription,
+  validateLodgeMediaRequirements,
 } from '../domain/validation';
+import {
+  isValidCoordinate,
+  resolveActiveGateOrigin,
+  validateAgentLodgeLocation,
+} from '../domain/maps';
 import {
   deleteStorageObject,
   isLiveSupabaseStorageAvailable,
@@ -152,12 +158,19 @@ export function AgentDashboard() {
     setEditingPropertyId(null);
   }, [agentSectionResetTick]);
 
+  const activeGateOrigin = useMemo(() => resolveActiveGateOrigin(settings), [settings]);
+
   // Add Lodge Form state
   const [title, setTitle] = useState('');
   const [category, setCategory] = useState<PropertyCategory>('Self Contain');
   const [locationArea, setLocationArea] = useState<LocationArea>('Uturu');
   const [preciseAddress, setPreciseAddress] = useState('');
-  const [mapCoords, setMapCoords] = useState({ lat: 5.8266, lng: 7.3958 });
+  const [mapCoords, setMapCoords] = useState({
+    lat: activeGateOrigin.lat,
+    lng: activeGateOrigin.lng,
+  });
+  const [coordsSelected, setCoordsSelected] = useState(false);
+  const [entranceConfirmed, setEntranceConfirmed] = useState(false);
   const [selectedLandlordId, setSelectedLandlordId] = useState('');
   const [yearlyRentNaira, setYearlyRentNaira] = useState('150000');
   const [availableRooms, setAvailableRooms] = useState('3');
@@ -360,7 +373,9 @@ export function AgentDashboard() {
     setCategory('Self Contain');
     setLocationArea('Uturu');
     setPreciseAddress('');
-    setMapCoords({ lat: 5.8266, lng: 7.3958 });
+    setMapCoords({ lat: activeGateOrigin.lat, lng: activeGateOrigin.lng });
+    setCoordsSelected(false);
+    setEntranceConfirmed(false);
     setSelectedLandlordId('');
     setYearlyRentNaira('150000');
     setAvailableRooms('3');
@@ -386,13 +401,20 @@ export function AgentDashboard() {
   };
 
   const startEditingLodge = (prop: PropertyListing) => {
+    const validExistingCoords = isValidCoordinate(prop.coordinates);
     setEditingPropertyId(prop.propertyId);
     setDraftPropertyId(prop.propertyId);
     setTitle(prop.title);
     setCategory(prop.category);
     setLocationArea(prop.locationArea);
     setPreciseAddress(prop.preciseAddress);
-    setMapCoords(prop.coordinates || { lat: 5.8266, lng: 7.3958 });
+    setMapCoords(
+      validExistingCoords
+        ? prop.coordinates
+        : { lat: activeGateOrigin.lat, lng: activeGateOrigin.lng }
+    );
+    setCoordsSelected(validExistingCoords);
+    setEntranceConfirmed(Boolean(validExistingCoords && prop.entranceVerified));
     setSelectedLandlordId(prop.landlordId || '');
     setYearlyRentNaira(String(Math.round(prop.yearlyRentKobo / 100)));
     setAvailableRooms(String(prop.rooms?.length || prop.availableRooms || 1));
@@ -808,6 +830,31 @@ export function AgentDashboard() {
       return;
     }
 
+    if (!saveAsDraft) {
+      if (!coordsSelected) {
+        showToast(
+          'error',
+          'Please click the map, select a street result, or drag the green pin to mark the exact lodge entrance.'
+        );
+        return;
+      }
+      const locationCheck = validateAgentLodgeLocation({
+        preciseAddress,
+        coordinates: mapCoords,
+        pinConfirmed: entranceConfirmed,
+        gateOrigin: activeGateOrigin,
+      });
+      if (!locationCheck.valid) {
+        showToast('error', locationCheck.error || 'Confirm the exact lodge entrance location.');
+        return;
+      }
+      const mediaCheck = validateLodgeMediaRequirements(uploadedMedia, { requireRoadImage: true });
+      if (!mediaCheck.valid) {
+        showToast('error', mediaCheck.error || 'Check uploaded lodge & approach-road photos.');
+        return;
+      }
+    }
+
     setSubmittingLodge(true);
     const payload = {
       propertyId: activeFormPropertyId,
@@ -815,7 +862,8 @@ export function AgentDashboard() {
       category,
       locationArea,
       preciseAddress,
-      coordinates: mapCoords,
+      coordinates: coordsSelected ? mapCoords : undefined,
+      entranceConfirmed: coordsSelected && entranceConfirmed,
       landlordId: selectedLandlordId || undefined,
       yearlyRentNaira: Number(yearlyRentNaira),
       availableRooms: Number(availableRooms),
@@ -933,6 +981,7 @@ export function AgentDashboard() {
   };
 
   const images = uploadedMedia.filter((m) => m.type === 'image');
+  const roadImagesCount = images.filter((m) => m.category === 'road').length;
   const videos = uploadedMedia.filter((m) => m.type === 'video');
 
   return (
@@ -1269,8 +1318,13 @@ export function AgentDashboard() {
             <AgentLocationMapPicker
               lat={mapCoords.lat}
               lng={mapCoords.lng}
+              hasSelectedPin={coordsSelected}
+              pinConfirmed={entranceConfirmed}
+              onConfirmChange={setEntranceConfirmed}
+              gateOrigin={activeGateOrigin}
               onChange={(c) => {
                 setMapCoords({ lat: c.lat, lng: c.lng });
+                setCoordsSelected(true);
                 if (c.addressSuggestion && !preciseAddress.trim()) {
                   setPreciseAddress(c.addressSuggestion);
                 }
@@ -1422,7 +1476,7 @@ export function AgentDashboard() {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-sm font-display font-bold text-[#111827]">
-                    Supabase Storage Media &amp; Verification Uploads (min 3 photos, incl. Approach Road)
+                    Supabase Storage Media &amp; Verification Uploads (min 3 photos total, incl. ≥1 Approach Road photo)
                   </h3>
                   <p className="text-xs text-slate-600 mt-0.5">
                     {supabaseStorageLive
@@ -1431,7 +1485,7 @@ export function AgentDashboard() {
                   </p>
                 </div>
                 <span className="text-xs font-mono font-bold text-[#16A34A]">
-                  Photos: {images.length}/18 · Videos: {videos.length}/4 · Docs: {uploadedDocs.length}
+                  Photos: {images.length}/18 (Road: {roadImagesCount}) · Videos: {videos.length}/4 · Docs: {uploadedDocs.length}
                 </span>
               </div>
 

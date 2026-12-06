@@ -2,6 +2,7 @@ import {
   computeDirectPlatformCharges,
   corsHeaders,
   getAuthenticatedUser,
+  getServerRoleWithStatus,
   getServiceClient,
   jsonResponse,
 } from '../_shared/utils.ts';
@@ -22,6 +23,13 @@ Deno.serve(async (req) => {
     if (!reference) return jsonResponse({ error: 'Payment reference is required.' }, 400);
 
     const supabase = getServiceClient();
+    const callerStatus = await getServerRoleWithStatus(supabase, user.id);
+    if (!callerStatus.isActive) {
+      return jsonResponse(
+        { error: callerStatus.error || 'Account is disabled or permanently deleted.' },
+        403
+      );
+    }
     const { data: booking } = await supabase
       .from('bookings')
       .select('*')

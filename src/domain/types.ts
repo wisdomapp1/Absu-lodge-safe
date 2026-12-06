@@ -174,6 +174,7 @@ export interface PlatformSettings {
   absuMainGateLat: number; // Admin-configurable ABSU Main Gate starting latitude
   absuMainGateLng: number; // Admin-configurable ABSU Main Gate starting longitude
   absuMainGateLabel: string; // Starting landmark label
+  absuMainGatePlaceId?: string; // Optional verified Google Maps Place ID for ABSU Main Entrance
   updatedAt: string;
 }
 
@@ -820,3 +821,55 @@ export interface SupportChatTurn {
   createdAt: string;
   quickPrompts?: string[];
 }
+
+export type DeletableAccountRole = 'student' | 'agent' | 'sug_admin' | 'sug_president';
+
+export type ManagedAccountCategory =
+  | 'student'
+  | 'agent'
+  | 'sug_admin'
+  | 'sug_president'
+  | 'tech_protected';
+
+export interface ManagedAccountSummary {
+  userId: string;
+  fullName: string;
+  email: string;
+  whatsappNumber?: string;
+  officeTitle?: string;
+  primaryRole: UserRole;
+  allRoles: UserRole[];
+  category: ManagedAccountCategory;
+  accountStatus: 'active' | 'pending_invite' | 'disabled' | 'suspended' | 'banned';
+  isActive: boolean;
+  isSelf: boolean;
+  hasProtectedTechRole: boolean;
+  deletable: boolean;
+  protectionReason?: string;
+  registeredAt: string;
+  lastSignInAt?: string;
+}
+
+export type AccountDeletionOutcome = 'succeeded' | 'failed' | 'rejected';
+
+export interface AccountDeletionAuditRecord {
+  auditId: string;
+  targetUserId: string;
+  targetRole: string;
+  targetRolesSnapshot: string[];
+  targetNameSnapshot: string;
+  targetEmailSnapshot: string;
+  targetEmailMasked: string;
+  registeredAtSnapshot?: string;
+  deletedByUserId?: string;
+  deletedByName: string;
+  deletedByEmail?: string;
+  deletedByRole: string;
+  reason: string;
+  outcome: AccountDeletionOutcome;
+  errorMessage?: string;
+  storageObjectsPreserved: number;
+  recordsPreservedSummary: Record<string, number>;
+  createdAt: string;
+}
+

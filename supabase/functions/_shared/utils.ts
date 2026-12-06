@@ -166,7 +166,7 @@ export async function assignInvitedUserRoleSafely(
   return { ok: true };
 }
 
-const EDGE_ROLE_PRIORITY: Record<string, number> = {
+export const EDGE_ROLE_PRIORITY: Record<string, number> = {
   tech_admin: 700,
   tech_manager: 600,
   super_admin: 500,
@@ -175,6 +175,60 @@ const EDGE_ROLE_PRIORITY: Record<string, number> = {
   agent: 200,
   student: 100,
 };
+
+export const PROTECTED_TECH_ROLES = new Set(['tech_admin', 'tech_manager', 'super_admin']);
+export const DELETABLE_TARGET_ROLES = new Set(['student', 'agent', 'sug_admin', 'sug_president']);
+
+export async function countActiveTechAdmins(
+  supabase: ReturnType<typeof getServiceClient>
+): Promise<{ count: number; userIds: string[] }> {
+  const { data: techRoleRows, error: roleErr } = await supabase
+    .from('user_roles')
+    .select('user_id, role, is_active')
+    .in('role', ['tech_admin', 'tech_manager', 'super_admin']);
+
+  if (roleErr || !techRoleRows) {
+    return { count: 0, userIds: [] };
+  }
+
+  const candidateIds = Array.from(
+    new Set(
+      techRoleRows
+        .filter((r: { is_active?: boolean | null }) => r.is_active !== false)
+        .map((r: { user_id?: string | null }) => String(r.user_id || ''))
+        .filter(Boolean)
+    )
+  );
+  if (candidateIds.length === 0) return { count: 0, userIds: [] };
+
+  const { data: profileRows } = await supabase
+    .from('profiles')
+    .select('id, is_active')
+    .in('id', candidateIds);
+
+  const profileMap = new Map<string, boolean>(
+    (profileRows || []).map((p: { id: string; is_active?: boolean | null }) => [
+      String(p.id),
+      p.is_active !== false,
+    ])
+  );
+
+  const activeIds: string[] = [];
+  for (const uid of candidateIds) {
+    if (profileMap.get(uid) === false) continue;
+    const { data: authData, error: authErr } = await supabase.auth.admin.getUserById(uid);
+    const authUser = authData?.user as
+      | { id?: string; deleted_at?: string | null; banned_until?: string | null }
+      | undefined;
+    if (authErr || !authUser || authUser.deleted_at) continue;
+    if (authUser.banned_until && new Date(authUser.banned_until).getTime() > Date.now()) {
+      continue;
+    }
+    activeIds.push(uid);
+  }
+
+  return { count: activeIds.length, userIds: activeIds };
+}
 
 export async function getServerRoleWithStatus(
   supabase: ReturnType<typeof getServiceClient>,
@@ -208,6 +262,33 @@ export async function getServerRoleWithStatus(
       typeof r.role === 'string' && r.role in EDGE_ROLE_PRIORITY
   );
 
+  // If BOTH profile and user_roles are completely absent, check whether this auth user was
+  // permanently deleted or banned rather than silently defaulting to an active student.
+  if (profileRes.data === null && validRows.length === 0) {
+    const { data: authData, error: authErr } = await supabase.auth.admin.getUserById(userId);
+    const authUser = authData?.user as
+      | { id?: string; deleted_at?: string | null; banned_until?: string | null }
+      | undefined;
+    if (
+      authErr ||
+      !authUser ||
+      authUser.deleted_at ||
+      (authUser.banned_until && new Date(authUser.banned_until).getTime() > Date.now())
+    ) {
+      return {
+        role: 'deleted',
+        rawRole: 'deleted',
+        isActive: false,
+        error: 'This account has been permanently deleted or disabled.',
+      };
+    }
+    return {
+      role: 'student',
+      rawRole: 'student',
+      isActive: true,
+    };
+  }
+
   const activeRows = validRows
     .filter((r: { is_active?: boolean | null }) => r.is_active !== false)
     .sort(
@@ -233,6 +314,7 @@ export async function getServerRoleWithStatus(
       role: 'disabled',
       rawRole: String(topBlocked),
       isActive: false,
+      error: 'Your account is currently disabled.',
     };
   }
 

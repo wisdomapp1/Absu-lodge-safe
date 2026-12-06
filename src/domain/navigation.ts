@@ -44,6 +44,7 @@ export type TechSection =
   | 'settings'
   | 'agents'
   | 'sug_admins'
+  | 'accounts'
   | 'lodges'
   | 'splits'
   | 'refunds'
@@ -64,6 +65,7 @@ export type DashboardSectionIconKey =
   | 'alerts'
   | 'earnings'
   | 'agents'
+  | 'accounts'
   | 'disputes'
   | 'announcements'
   | 'settings'
@@ -125,6 +127,7 @@ export const TECH_SECTION_LABELS: Record<TechSection, string> = {
   settings: 'Platform Settings',
   agents: 'Agents',
   sug_admins: 'SUG Administration',
+  accounts: 'Account Management',
   lodges: 'Lodges Audit',
   splits: '48h Splits',
   refunds: 'Refunds',
@@ -180,6 +183,7 @@ const VALID_TECH_SECTIONS = new Set<TechSection>([
   'settings',
   'agents',
   'sug_admins',
+  'accounts',
   'lodges',
   'splits',
   'refunds',
@@ -270,6 +274,7 @@ export function getDashboardMenuForRole(
       { kind: 'section', page: 'tech-dashboard', section: 'agents', label: 'Agents', iconKey: 'agents' },
       { kind: 'section', page: 'tech-dashboard', section: 'sug_admins', label: 'SUG Administration', iconKey: 'profile' },
       { kind: 'section', page: 'tech-dashboard', section: 'lodges', label: 'Lodges Audit', iconKey: 'lodges' },
+      { kind: 'section', page: 'tech-dashboard', section: 'accounts', label: 'Account Management', iconKey: 'accounts' },
       {
         kind: 'section',
         page: 'tech-dashboard',

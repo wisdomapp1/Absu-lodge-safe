@@ -52,8 +52,12 @@ test('agent, sug_admin, and super_admin menus remain strictly role-isolated', ()
   assert.ok(techLabels.indexOf('Agents') > techLabels.indexOf('Overview & Ledger'));
   assert.equal(techLabels.indexOf('SUG Administration'), techLabels.indexOf('Agents') + 1);
   assert.equal(techLabels.indexOf('Lodges Audit'), techLabels.indexOf('SUG Administration') + 1);
+  assert.ok(techLabels.includes('Account Management'));
   assert.ok(!techLabels.includes('Payment History'));
   assert.ok(techMenu.every((item) => item.kind === 'logout' || item.page === 'tech-dashboard'));
+  const parsedTechAccounts = parseDashboardUrlState('?page=tech-dashboard&section=accounts');
+  assert.equal(parsedTechAccounts.page, 'tech-dashboard');
+  assert.equal(parsedTechAccounts.techSection, 'accounts');
 });
 
 test('getDashboardPageForRole maps roles accurately', () => {

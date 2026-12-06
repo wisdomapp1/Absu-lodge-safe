@@ -8,6 +8,7 @@ import {
   ChevronRight,
   DoorOpen,
   Droplets,
+  Expand,
   Flag,
   Lock,
   Play,
@@ -16,17 +17,20 @@ import {
   ShieldCheck,
   Star,
   UserCheck,
+  X,
   Zap,
 } from 'lucide-react';
 import { useMarketplace } from '../context/MarketplaceContext';
 import { calculateDirectBookingBreakdown, formatNairaFromKobo } from '../domain/finance';
+import { resolveActiveGateOrigin } from '../domain/maps';
 import { MediaCategory } from '../domain/types';
 import { LodgeDirectionsAndStreetView } from './GoogleMapsLodgeExperience';
 
 const GALLERY_CATEGORIES: { id: 'all' | MediaCategory; label: string }[] = [
   { id: 'all', label: 'All Photos' },
+  { id: 'exterior', label: 'Lodge Exterior' },
   { id: 'room', label: 'Rooms' },
-  { id: 'exterior', label: 'Exterior' },
+  { id: 'road', label: 'Approach Road' },
   { id: 'kitchen', label: 'Kitchen' },
   { id: 'bathroom', label: 'Bathroom' },
 ];
@@ -57,6 +61,7 @@ export function LodgeDetailsView() {
   const [selectedRoomId, setSelectedRoomId] = useState<string>('');
   const [reserving, setReserving] = useState(false);
   const [showVideoModal, setShowVideoModal] = useState(false);
+  const [enlargedGalleryUrl, setEnlargedGalleryUrl] = useState<{ url: string; caption: string } | null>(null);
   const [reportTarget, setReportTarget] = useState<'property' | 'agent' | null>(null);
   const [reportReason, setReportReason] = useState('');
   const [reviewRating, setReviewRating] = useState(5);
@@ -80,12 +85,16 @@ export function LodgeDetailsView() {
 
   const propertyMedia = property?.media || [];
   const allPhotos = useMemo(() => {
-    const baseImages = propertyMedia.filter((m) => m.type === 'image');
+    const baseImages = [...propertyMedia, ...(property?.roadMedia || [])].filter(
+      (m) => m.type === 'image'
+    );
     const selectedRmMedia = (selectedRoom?.media || []).filter((m) => m.type === 'image');
-    const combined = [...baseImages];
-    for (const rmImg of selectedRmMedia) {
-      if (!combined.some((m) => m.id === rmImg.id)) {
-        combined.push(rmImg);
+    const combined: typeof baseImages = [];
+    const seen = new Set<string>();
+    for (const img of [...baseImages, ...selectedRmMedia]) {
+      if (!seen.has(img.id)) {
+        seen.add(img.id);
+        combined.push(img);
       }
     }
     if (!selectedRoom) return combined;
@@ -97,12 +106,11 @@ export function LodgeDetailsView() {
         b.roomId === selectedRoom.roomId || b.roomNumber === selectedRoom.roomNumber ? 0 : 1;
       return aMatch - bMatch;
     });
-  }, [propertyMedia, selectedRoom]);
+  }, [propertyMedia, property?.roadMedia, selectedRoom]);
 
   const photos = useMemo(() => {
     if (galleryFilter === 'all') return allPhotos;
-    const filtered = allPhotos.filter((m) => m.category === galleryFilter);
-    return filtered.length > 0 ? filtered : allPhotos;
+    return allPhotos.filter((m) => m.category === galleryFilter);
   }, [allPhotos, galleryFilter]);
 
   if (!property) {
@@ -316,23 +324,30 @@ export function LodgeDetailsView() {
             {/* Categorized Photo Gallery + Video Walkthrough */}
             <div className="space-y-3">
               <div className="flex flex-wrap items-center gap-2">
-                {GALLERY_CATEGORIES.map((cat) => (
-                  <button
-                    key={cat.id}
-                    type="button"
-                    onClick={() => {
-                      setGalleryFilter(cat.id);
-                      setActivePhotoIndex(0);
-                    }}
-                    className={`px-3 py-1.5 text-xs font-semibold rounded-xl border transition-colors ${
-                      galleryFilter === cat.id
-                        ? 'bg-[#16A34A] text-white border-[#16A34A]'
-                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-[#16A34A]'
-                    }`}
-                  >
-                    {cat.label}
-                  </button>
-                ))}
+                {GALLERY_CATEGORIES.map((cat) => {
+                  const catCount =
+                    cat.id === 'all'
+                      ? allPhotos.length
+                      : allPhotos.filter((m) => m.category === cat.id).length;
+                  if (cat.id !== 'all' && catCount === 0) return null;
+                  return (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => {
+                        setGalleryFilter(cat.id);
+                        setActivePhotoIndex(0);
+                      }}
+                      className={`px-3 py-1.5 text-xs font-semibold rounded-xl border transition-colors ${
+                        galleryFilter === cat.id
+                          ? 'bg-[#16A34A] text-white border-[#16A34A]'
+                          : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-[#16A34A]'
+                      }`}
+                    >
+                      {cat.label} ({catCount})
+                    </button>
+                  );
+                })}
               </div>
 
               <div
@@ -341,12 +356,34 @@ export function LodgeDetailsView() {
                 className="relative aspect-[16/10] bg-slate-100 rounded-2xl overflow-hidden border border-slate-200 select-none"
               >
                 {currentImage ? (
-                  <img
-                    src={currentImage}
-                    alt={property.title}
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full object-cover"
-                  />
+                  <>
+                    <img
+                      src={currentImage}
+                      alt={property.title}
+                      referrerPolicy="no-referrer"
+                      onClick={() =>
+                        setEnlargedGalleryUrl({
+                          url: currentImage,
+                          caption: photos[safePhotoIdx]?.caption || property.title,
+                        })
+                      }
+                      className="w-full h-full object-cover cursor-zoom-in"
+                    />
+                    <button
+                      type="button"
+                      aria-label="Enlarge photo"
+                      onClick={() =>
+                        setEnlargedGalleryUrl({
+                          url: currentImage,
+                          caption: photos[safePhotoIdx]?.caption || property.title,
+                        })
+                      }
+                      className="absolute top-3 right-3 inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-black/65 hover:bg-black/85 text-white text-xs font-medium rounded-lg transition-colors"
+                    >
+                      <Expand className="w-3.5 h-3.5" />
+                      <span>Enlarge</span>
+                    </button>
+                  </>
                 ) : (
                   <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-emerald-50 to-slate-100 text-emerald-900 p-6 text-center">
                     <Building2 className="w-10 h-10 mb-2 opacity-70" />
@@ -563,12 +600,18 @@ export function LodgeDetailsView() {
             </div>
 
             {/* Live Google Maps Directions + Street View + Distinct Agent Road Media */}
-            <LodgeDirectionsAndStreetView
-              property={property}
-              originLat={settings.absuMainGateLat}
-              originLng={settings.absuMainGateLng}
-              originLabel={settings.absuMainGateLabel}
-            />
+            {(() => {
+              const gateOrigin = resolveActiveGateOrigin(settings);
+              return (
+                <LodgeDirectionsAndStreetView
+                  property={property}
+                  originLat={gateOrigin.lat}
+                  originLng={gateOrigin.lng}
+                  originLabel={gateOrigin.label}
+                  originPlaceId={gateOrigin.placeId}
+                />
+              );
+            })()}
 
             {/* Privacy Protection for Landlord & Caretaker Details */}
             <div className="border border-slate-200 rounded-2xl p-5 space-y-3 bg-slate-50/70">
@@ -801,6 +844,44 @@ export function LodgeDetailsView() {
           </aside>
         </div>
       </div>
+
+      {/* Gallery Photo Lightbox Modal */}
+      {enlargedGalleryUrl && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={enlargedGalleryUrl.caption}
+          className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-4"
+          onClick={() => setEnlargedGalleryUrl(null)}
+        >
+          <div
+            className="relative max-w-4xl w-full bg-slate-950 rounded-2xl overflow-hidden border border-slate-800"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-4 py-3 border-b border-slate-800 text-white">
+              <p className="text-xs sm:text-sm font-medium truncate pr-4">
+                {enlargedGalleryUrl.caption}
+              </p>
+              <button
+                type="button"
+                aria-label="Close photo preview"
+                onClick={() => setEnlargedGalleryUrl(null)}
+                className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 transition-colors"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="bg-black flex items-center justify-center max-h-[80vh]">
+              <img
+                src={enlargedGalleryUrl.url}
+                alt={enlargedGalleryUrl.caption}
+                referrerPolicy="no-referrer"
+                className="max-h-[80vh] w-auto max-w-full object-contain"
+              />
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Video Tour Modal */}
       {showVideoModal && (

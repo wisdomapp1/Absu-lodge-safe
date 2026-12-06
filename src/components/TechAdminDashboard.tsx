@@ -43,10 +43,13 @@ import {
   BootstrappedAdminAccount,
   isSugAdminRole,
   isSuperAdminRole,
+  ManagedAccountSummary,
 } from '../domain/types';
 import {
+  canPermanentlyDeleteAccount,
   canRoleManageAdminAccount,
   validateAdminInvitationInput,
+  validatePermanentDeletionRequest,
 } from '../domain/validation';
 import { countUnreadSupportForViewer } from '../domain/support';
 import { AgentManagementPanel } from './AgentManagementPanel';
@@ -75,6 +78,12 @@ export function TechAdminDashboard() {
     inviteSugAdminAsTech,
     inviteTechAdminAsTech,
     manageAdminAccessAsTech,
+    managedAccounts,
+    accountDeletionHistory,
+    isLoadingManagedAccounts,
+    managedAccountsError,
+    fetchManagedAccountsAsTech,
+    permanentlyDeleteAccountAsTech,
     bankChangeRequests,
     beneficiaryAccounts,
     commissionAllocations,
@@ -164,14 +173,93 @@ export function TechAdminDashboard() {
   const [gateLat, setGateLat] = useState(String(settings.absuMainGateLat));
   const [gateLng, setGateLng] = useState(String(settings.absuMainGateLng));
   const [gateLabel, setGateLabel] = useState(settings.absuMainGateLabel);
+  const [gatePlaceId, setGatePlaceId] = useState(settings.absuMainGatePlaceId || '');
+
+  useEffect(() => {
+    setCommPct(String(settings.agentCommissionPct));
+    setInfraFeeNaira(String(Math.round(settings.infrastructureFeeKobo / 100)));
+    setInspFeeNaira(String(Math.round(settings.inspectionFeeKobo / 100)));
+    setLockMins(String(settings.reservationWindowMinutes));
+    setGateLat(String(settings.absuMainGateLat));
+    setGateLng(String(settings.absuMainGateLng));
+    setGateLabel(settings.absuMainGateLabel);
+    setGatePlaceId(settings.absuMainGatePlaceId || '');
+  }, [settings]);
+
+  // Account Management (Permanent Deletion + Deletion History) State
+  const [accountSubTab, setAccountSubTab] = useState<
+    'student' | 'agent' | 'sug_admin' | 'sug_president' | 'history'
+  >('student');
+  const [accountSearch, setAccountSearch] = useState('');
+  const [deleteTargetAccount, setDeleteTargetAccount] = useState<ManagedAccountSummary | null>(null);
+  const [deleteStep, setDeleteStep] = useState<1 | 2>(1);
+  const [deleteReason, setDeleteReason] = useState('');
+  const [deleteConfirmEmail, setDeleteConfirmEmail] = useState('');
+  const [deleteConfirmChecked, setDeleteConfirmChecked] = useState(false);
+  const [deleteModalError, setDeleteModalError] = useState<string | null>(null);
+  const [isDeletingAccount, setIsDeletingAccount] = useState(false);
 
   useEffect(() => {
     if (currentUser && isSuperAdminRole(currentUser.role) && !currentUser.isDemo) {
       void fetchAdminDirectoryAsTech();
+      if (tab === 'accounts') {
+        void fetchManagedAccountsAsTech();
+      }
     }
   }, [currentUser?.uid, currentUser?.isDemo, tab]);
 
   const summary = useMemo(() => summarizeFinancialLedger(bookings), [bookings]);
+
+  const accountCategoryCounts = useMemo(() => {
+    const counts = {
+      student: 0,
+      agent: 0,
+      sug_admin: 0,
+      sug_president: 0,
+      tech_protected: 0,
+      history: accountDeletionHistory.length,
+    };
+    for (const acc of managedAccounts) {
+      counts[acc.category] += 1;
+    }
+    return counts;
+  }, [managedAccounts, accountDeletionHistory.length]);
+
+  const activeTechCount = useMemo(
+    () => managedAccounts.filter((a) => a.hasProtectedTechRole && a.isActive).length,
+    [managedAccounts]
+  );
+
+  const filteredManagedAccounts = useMemo(() => {
+    if (accountSubTab === 'history') return [];
+    const q = accountSearch.trim().toLowerCase();
+    return managedAccounts.filter((acc) => {
+      if (acc.category !== accountSubTab) return false;
+      if (!q) return true;
+      return (
+        acc.fullName.toLowerCase().includes(q) ||
+        acc.email.toLowerCase().includes(q) ||
+        (acc.whatsappNumber || '').toLowerCase().includes(q) ||
+        (acc.officeTitle || '').toLowerCase().includes(q) ||
+        acc.allRoles.some((r) => r.toLowerCase().includes(q)) ||
+        acc.userId.toLowerCase().includes(q)
+      );
+    });
+  }, [managedAccounts, accountSubTab, accountSearch]);
+
+  const filteredDeletionHistory = useMemo(() => {
+    const q = accountSearch.trim().toLowerCase();
+    if (!q) return accountDeletionHistory;
+    return accountDeletionHistory.filter(
+      (rec) =>
+        rec.targetNameSnapshot.toLowerCase().includes(q) ||
+        rec.targetEmailSnapshot.toLowerCase().includes(q) ||
+        rec.targetRole.toLowerCase().includes(q) ||
+        rec.deletedByName.toLowerCase().includes(q) ||
+        rec.reason.toLowerCase().includes(q) ||
+        rec.outcome.toLowerCase().includes(q)
+    );
+  }, [accountDeletionHistory, accountSearch]);
 
   const sugInvitations = useMemo(() => {
     const q = adminSearch.trim().toLowerCase();
@@ -233,6 +321,7 @@ export function TechAdminDashboard() {
       absuMainGateLat: Number(gateLat),
       absuMainGateLng: Number(gateLng),
       absuMainGateLabel: gateLabel.trim() || settings.absuMainGateLabel,
+      absuMainGatePlaceId: gatePlaceId.trim() || undefined,
     });
     if (!res.ok) {
       showToast('error', res.error || 'Could not update platform settings.');
@@ -338,6 +427,74 @@ export function TechAdminDashboard() {
     if (!res.ok && res.error) {
       showToast('error', res.error);
     }
+  };
+
+  const openPermanentDeleteModal = (account: ManagedAccountSummary) => {
+    setDeleteTargetAccount(account);
+    setDeleteStep(1);
+    setDeleteReason('');
+    setDeleteConfirmEmail('');
+    setDeleteConfirmChecked(false);
+    setDeleteModalError(null);
+  };
+
+  const closePermanentDeleteModal = () => {
+    if (isDeletingAccount) return;
+    setDeleteTargetAccount(null);
+    setDeleteStep(1);
+    setDeleteReason('');
+    setDeleteConfirmEmail('');
+    setDeleteConfirmChecked(false);
+    setDeleteModalError(null);
+  };
+
+  const handleAdvanceDeleteStep = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!deleteTargetAccount) return;
+    setDeleteModalError(null);
+    const step1Check = validatePermanentDeletionRequest({
+      actorRole: currentUser.role,
+      actorUid: currentUser.uid,
+      actorActive: currentUser.isActive !== false,
+      targetUid: deleteTargetAccount.userId,
+      targetEmail: deleteTargetAccount.email,
+      targetRoles: deleteTargetAccount.allRoles,
+      reason: deleteReason,
+      confirmEmail: deleteConfirmEmail,
+      confirmPermanentDelete: true,
+      activeTechAdminCount: activeTechCount > 0 ? activeTechCount : undefined,
+    });
+    if (!step1Check.valid) {
+      setDeleteModalError(step1Check.error || 'Please complete both verification fields.');
+      return;
+    }
+    setDeleteStep(2);
+  };
+
+  const handleConfirmPermanentDelete = async () => {
+    if (!deleteTargetAccount) return;
+    setDeleteModalError(null);
+    setIsDeletingAccount(true);
+    const res = await permanentlyDeleteAccountAsTech({
+      targetUserId: deleteTargetAccount.userId,
+      targetEmail: deleteTargetAccount.email,
+      targetRoles: deleteTargetAccount.allRoles,
+      reason: deleteReason,
+      confirmEmail: deleteConfirmEmail,
+      confirmPermanentDelete: deleteConfirmChecked,
+    });
+    setIsDeletingAccount(false);
+
+    if (!res.ok) {
+      setDeleteModalError(res.error || 'Permanent deletion failed.');
+      return;
+    }
+
+    setDeleteTargetAccount(null);
+    setDeleteStep(1);
+    setDeleteReason('');
+    setDeleteConfirmEmail('');
+    setDeleteConfirmChecked(false);
   };
 
   const openConfirmLink = (token: string) => {
@@ -796,11 +953,11 @@ export function TechAdminDashboard() {
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  ABSU Main Gate Latitude
+                  ABSU Main Gate Latitude (Verified Entrance)
                 </label>
                 <input
                   type="number"
-                  step="0.0001"
+                  step="0.000001"
                   required
                   value={gateLat}
                   onChange={(e) => setGateLat(e.target.value)}
@@ -809,11 +966,11 @@ export function TechAdminDashboard() {
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  ABSU Main Gate Longitude
+                  ABSU Main Gate Longitude (Verified Entrance)
                 </label>
                 <input
                   type="number"
-                  step="0.0001"
+                  step="0.000001"
                   required
                   value={gateLng}
                   onChange={(e) => setGateLng(e.target.value)}
@@ -822,7 +979,7 @@ export function TechAdminDashboard() {
               </div>
               <div className="sm:col-span-2">
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Campus Origin Landmark Label
+                  Official Starting Location Label (Shared by All Lodges)
                 </label>
                 <input
                   required
@@ -830,6 +987,33 @@ export function TechAdminDashboard() {
                   onChange={(e) => setGateLabel(e.target.value)}
                   className="w-full px-3 py-2.5 text-sm border border-slate-200 rounded-xl"
                 />
+              </div>
+              <div className="sm:col-span-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                  <label className="block text-xs font-medium text-slate-700">
+                    Google Maps Place ID (Optional — Verified Origin Anchor)
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setGateLat('5.827783');
+                      setGateLng('7.395959');
+                      setGateLabel('Abia State University (ABSU), Uturu — Main Entrance / School Gate');
+                    }}
+                    className="text-[11px] font-semibold text-[#15803D] hover:underline"
+                  >
+                    Use Verified ABSU Main Gate (5.827783, 7.395959)
+                  </button>
+                </div>
+                <input
+                  value={gatePlaceId}
+                  onChange={(e) => setGatePlaceId(e.target.value)}
+                  placeholder="Optional Google Place ID (e.g. ChIJ...)"
+                  className="w-full px-3 py-2.5 text-sm font-mono border border-slate-200 rounded-xl"
+                />
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Only Technicians / Super Admins can update this central starting point. Agents and students cannot modify the school gate origin.
+                </p>
               </div>
             </div>
 
@@ -1491,6 +1675,313 @@ export function TechAdminDashboard() {
                             )}
                           </div>
                         )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* ACCOUNT MANAGEMENT (PERMANENT DELETION & DELETION HISTORY) */}
+        {tab === 'accounts' && (
+          <div className="space-y-6">
+            {currentUser.isDemo && (
+              <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 flex items-start gap-3 text-xs text-amber-950">
+                <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-bold">Live Technician Session Required</p>
+                  <p className="mt-0.5 text-amber-900">
+                    Permanent Supabase Auth deletion (<span className="font-mono">auth.admin.deleteUser</span>) and immutable deletion history require a live authenticated Technician / Super Admin Supabase session.
+                  </p>
+                </div>
+              </div>
+            )}
+
+            <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                <div>
+                  <h2 className="text-lg font-display font-bold text-[#111827] flex items-center gap-2">
+                    <ShieldAlert className="w-5 h-5 text-rose-700" />
+                    <span>Account Management &amp; Permanent Account Deletion</span>
+                  </h2>
+                  <p className="text-xs text-slate-600 mt-1 max-w-3xl leading-relaxed">
+                    Permanently remove eligible <strong className="text-[#111827]">Student</strong>,{' '}
+                    <strong className="text-[#111827]">Agent</strong>,{' '}
+                    <strong className="text-[#111827]">SUG Administrator</strong>, and{' '}
+                    <strong className="text-[#111827]">SUG President</strong> accounts from Supabase Auth via{' '}
+                    <span className="font-mono">delete-user-account</span>. Bookings, payments, transactions, 40/35/25 allocations, landlords, lodges, rooms, payment evidence, and audit logs are preserved.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={isLoadingManagedAccounts}
+                  onClick={() => void fetchManagedAccountsAsTech()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-slate-700 border border-slate-200 rounded-xl hover:bg-slate-50 disabled:opacity-50 self-start lg:self-auto shrink-0"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isLoadingManagedAccounts ? 'animate-spin' : ''}`} />
+                  <span>{isLoadingManagedAccounts ? 'Loading Accounts...' : 'Refresh Directory'}</span>
+                </button>
+              </div>
+
+              <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 text-xs text-slate-700 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Protected Technical Accounts (<span className="font-mono">tech_admin</span> /{' '}
+                  <span className="font-mono">tech_manager</span> /{' '}
+                  <span className="font-mono">super_admin</span>):{' '}
+                  <strong className="text-[#111827]">{accountCategoryCounts.tech_protected}</strong>{' '}
+                  (including multi-role technician accounts — permanently locked against deletion).
+                </span>
+                <span className="text-emerald-800 font-semibold">
+                  10% Agent Fee · ₦3,000 Inspection Fee · 40/35/25 Split Ledger Preserved
+                </span>
+              </div>
+
+              {/* 5 Category Views */}
+              <div className="flex flex-wrap gap-2">
+                {(
+                  [
+                    { id: 'student', label: 'Students', count: accountCategoryCounts.student },
+                    { id: 'agent', label: 'Agents', count: accountCategoryCounts.agent },
+                    { id: 'sug_admin', label: 'SUG Administrators', count: accountCategoryCounts.sug_admin },
+                    { id: 'sug_president', label: 'SUG President', count: accountCategoryCounts.sug_president },
+                    { id: 'history', label: 'Deleted Accounts / Deletion History', count: accountCategoryCounts.history },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setAccountSubTab(item.id)}
+                    className={`inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-xl transition-colors ${
+                      accountSubTab === item.id
+                        ? item.id === 'history'
+                          ? 'bg-[#111827] text-white'
+                          : 'bg-[#16A34A] text-white'
+                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                    }`}
+                  >
+                    <span>{item.label}</span>
+                    <span
+                      className={`px-1.5 py-0.5 text-[11px] font-mono rounded-md ${
+                        accountSubTab === item.id
+                          ? 'bg-white/20 text-white'
+                          : 'bg-white text-slate-700'
+                      }`}
+                    >
+                      {item.count}
+                    </span>
+                  </button>
+                ))}
+              </div>
+
+              <div className="relative">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="search"
+                  value={accountSearch}
+                  onChange={(e) => setAccountSearch(e.target.value)}
+                  placeholder={
+                    accountSubTab === 'history'
+                      ? 'Search deletion history by target name, email, role, technician, or reason...'
+                      : 'Search by full name, email, WhatsApp, office title, or role...'
+                  }
+                  aria-label="Search accounts or deletion history"
+                  className="w-full pl-9 pr-3 py-2.5 text-xs border border-slate-200 rounded-xl"
+                />
+              </div>
+
+              {managedAccountsError && (
+                <div className="bg-rose-50 border border-rose-200 rounded-xl p-3.5 text-xs text-rose-800 flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{managedAccountsError}</span>
+                </div>
+              )}
+
+              {accountSubTab !== 'history' ? (
+                filteredManagedAccounts.length === 0 ? (
+                  <div className="border border-dashed border-slate-200 rounded-2xl p-8 text-center space-y-1">
+                    <p className="text-sm font-semibold text-[#111827]">
+                      {isLoadingManagedAccounts
+                        ? 'Loading real user accounts from Supabase Auth...'
+                        : 'No matching accounts found in this view'}
+                    </p>
+                    <p className="text-xs text-slate-500">
+                      Click Refresh Directory if you recently invited or registered an account.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {filteredManagedAccounts.map((acc) => {
+                      const authz = canPermanentlyDeleteAccount({
+                        actorRole: currentUser.role,
+                        actorUid: currentUser.uid,
+                        actorActive: currentUser.isActive !== false,
+                        targetUid: acc.userId,
+                        targetRoles: acc.allRoles,
+                        activeTechAdminCount: activeTechCount > 0 ? activeTechCount : undefined,
+                      });
+                      const allowDeleteButton = acc.deletable && authz.allowed;
+
+                      return (
+                        <div
+                          key={acc.userId}
+                          className="border border-slate-200 rounded-2xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 text-xs"
+                        >
+                          <div className="space-y-1.5 min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-sm font-bold text-[#111827]">{acc.fullName}</span>
+                              {acc.allRoles.map((r) => (
+                                <span
+                                  key={`${acc.userId}-${r}`}
+                                  className={`px-2 py-0.5 rounded font-mono text-[11px] font-bold ${
+                                    r === 'tech_admin' || r === 'tech_manager' || r === 'super_admin'
+                                      ? 'bg-[#111827] text-white'
+                                      : r === 'sug_president'
+                                      ? 'bg-emerald-900 text-white'
+                                      : r === 'sug_admin'
+                                      ? 'bg-emerald-100 text-emerald-900'
+                                      : r === 'agent'
+                                      ? 'bg-blue-50 text-blue-800'
+                                      : 'bg-slate-100 text-slate-700'
+                                  }`}
+                                >
+                                  {r}
+                                </span>
+                              ))}
+                              <span
+                                className={`px-2 py-0.5 rounded font-bold uppercase text-[11px] ${
+                                  acc.accountStatus === 'active'
+                                    ? 'bg-green-50 text-[#15803D]'
+                                    : acc.accountStatus === 'pending_invite'
+                                    ? 'bg-amber-50 text-amber-800'
+                                    : 'bg-rose-50 text-rose-800'
+                                }`}
+                              >
+                                {acc.accountStatus.replace('_', ' ')}
+                              </span>
+                            </div>
+
+                            <p className="text-slate-700 break-all">
+                              Email: <span className="font-mono font-semibold">{acc.email || '—'}</span>
+                              {acc.whatsappNumber && (
+                                <>
+                                  {' · '}WhatsApp: <span className="font-mono">{acc.whatsappNumber}</span>
+                                </>
+                              )}
+                              {acc.officeTitle && (
+                                <>
+                                  {' · '}Office: <strong>{acc.officeTitle}</strong>
+                                </>
+                              )}
+                            </p>
+
+                            <p className="text-slate-500 font-mono tabular-nums flex flex-wrap gap-x-3 gap-y-1">
+                              <span>Registered: {acc.registeredAt.slice(0, 10)}</span>
+                              {acc.lastSignInAt && (
+                                <span>Last Sign-In: {acc.lastSignInAt.slice(0, 16).replace('T', ' ')}</span>
+                              )}
+                              <span>ID: {acc.userId.slice(0, 8)}…</span>
+                            </p>
+
+                            {!allowDeleteButton && (
+                              <p className="text-amber-800 font-semibold">
+                                {acc.protectionReason || authz.reason}
+                              </p>
+                            )}
+                          </div>
+
+                          <div className="shrink-0">
+                            {allowDeleteButton ? (
+                              <button
+                                type="button"
+                                onClick={() => openPermanentDeleteModal(acc)}
+                                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-rose-700 hover:bg-rose-800 rounded-xl whitespace-nowrap"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                <span>Permanently Delete Account</span>
+                              </button>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-slate-600 bg-slate-100 border border-slate-200 rounded-xl">
+                                <Lock className="w-3.5 h-3.5" />
+                                <span>Protected</span>
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )
+              ) : filteredDeletionHistory.length === 0 ? (
+                <div className="border border-dashed border-slate-200 rounded-2xl p-8 text-center space-y-1">
+                  <p className="text-sm font-semibold text-[#111827]">
+                    No account deletion audit records found
+                  </p>
+                  <p className="text-xs text-slate-500">
+                    Every permanent deletion attempt (succeeded, failed, or rejected) is recorded permanently in <span className="font-mono">account_deletion_audit</span>.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {filteredDeletionHistory.map((rec) => {
+                    const preservedEntries = Object.entries(rec.recordsPreservedSummary || {}).filter(
+                      ([, count]) => Number(count) > 0
+                    );
+                    return (
+                      <div
+                        key={rec.auditId}
+                        className="border border-slate-200 rounded-2xl p-4 space-y-2 text-xs bg-slate-50/50"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-bold text-[#111827]">
+                              {rec.targetNameSnapshot}
+                            </span>
+                            <span className="px-2 py-0.5 rounded bg-slate-200 text-slate-800 font-mono text-[11px]">
+                              {rec.targetRole}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded font-bold uppercase text-[11px] ${
+                                rec.outcome === 'succeeded'
+                                  ? 'bg-emerald-100 text-[#15803D]'
+                                  : rec.outcome === 'failed'
+                                  ? 'bg-rose-100 text-rose-800'
+                                  : 'bg-amber-100 text-amber-800'
+                              }`}
+                            >
+                              {rec.outcome}
+                            </span>
+                          </div>
+                          <span className="font-mono text-slate-500 tabular-nums">
+                            {rec.createdAt.slice(0, 19).replace('T', ' ')}
+                          </span>
+                        </div>
+
+                        <p className="text-slate-700">
+                          Target Account: <span className="font-mono">{rec.targetEmailSnapshot}</span> (Masked:{' '}
+                          <span className="font-mono">{rec.targetEmailMasked}</span>) · Roles Snapshot:{' '}
+                          <span className="font-mono">{rec.targetRolesSnapshot.join(', ')}</span>
+                        </p>
+                        <p className="text-slate-700">
+                          Deleted By: <strong>{rec.deletedByName}</strong> (
+                          <span className="font-mono">{rec.deletedByRole}</span>) · Reason:{' '}
+                          <strong>&ldquo;{rec.reason}&rdquo;</strong>
+                        </p>
+
+                        {rec.errorMessage && (
+                          <p className="text-rose-700 font-semibold">Error: {rec.errorMessage}</p>
+                        )}
+
+                        <p className="text-slate-500 font-mono">
+                          Preserved Business Records:{' '}
+                          {preservedEntries.length > 0
+                            ? preservedEntries.map(([k, v]) => `${k}=${v}`).join(', ')
+                            : '0 linked records (audit trail preserved)'}
+                          {rec.storageObjectsPreserved > 0
+                            ? ` · storageObjectsPreserved=${rec.storageObjectsPreserved}`
+                            : ''}
+                        </p>
                       </div>
                     );
                   })}
@@ -2364,6 +2855,195 @@ export function TechAdminDashboard() {
                   : `Confirm ${confirmAgentKycAction.decision}`}
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Two-Step High-Friction Confirmation Modal: Permanently Delete Account */}
+      {deleteTargetAccount && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="perm-delete-modal-title"
+          className="fixed inset-0 z-50 bg-black/65 flex items-start sm:items-center justify-center p-4 overflow-y-auto"
+        >
+          <div className="bg-white rounded-2xl max-w-lg w-full p-6 space-y-4 border border-rose-200 shadow-2xl my-auto">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-xl bg-rose-100 text-rose-700 flex items-center justify-center shrink-0">
+                  <Trash2 className="w-5 h-5" />
+                </div>
+                <div>
+                  <p className="text-[11px] font-bold uppercase text-rose-700">
+                    Step {deleteStep} of 2 · Irreversible Action
+                  </p>
+                  <h3 id="perm-delete-modal-title" className="text-lg font-display font-bold text-[#111827]">
+                    Permanently Delete Account
+                  </h3>
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="Close permanent deletion modal"
+                disabled={isDeletingAccount}
+                onClick={closePermanentDeleteModal}
+                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg disabled:opacity-40"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 text-xs space-y-1">
+              <p className="font-bold text-[#111827]">{deleteTargetAccount.fullName}</p>
+              <p className="font-mono text-slate-700 break-all">{deleteTargetAccount.email}</p>
+              <p className="text-slate-600">
+                Assigned Roles:{' '}
+                <span className="font-mono font-semibold">{deleteTargetAccount.allRoles.join(', ')}</span>{' '}
+                · Registered: {deleteTargetAccount.registeredAt.slice(0, 10)}
+              </p>
+            </div>
+
+            <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3.5 text-xs text-emerald-950 space-y-1">
+              <p className="font-bold">What Happens When You Permanently Delete</p>
+              <p>
+                Supabase Auth credentials, sessions, profile, and role records are permanently erased via{' '}
+                <span className="font-mono">auth.admin.deleteUser()</span>. This person will never be able to sign in or recover this account.
+              </p>
+              <p className="text-emerald-800 font-semibold">
+                Preserved Safely: Bookings, Paystack transactions, 40/35/25 allocations, settlements, refunds, landlords, lodges, rooms, payment evidence, and immutable audit logs.
+              </p>
+            </div>
+
+            {deleteStep === 1 ? (
+              <form onSubmit={handleAdvanceDeleteStep} className="space-y-4">
+                <div>
+                  <label
+                    htmlFor="perm-delete-reason"
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Mandatory Reason for Permanent Deletion <span className="text-rose-600">*</span>
+                  </label>
+                  <textarea
+                    id="perm-delete-reason"
+                    required
+                    rows={2}
+                    value={deleteReason}
+                    onChange={(e) => setDeleteReason(e.target.value)}
+                    placeholder="e.g. Verified spam agent / graduated student deletion request / revoked SUG official"
+                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-xl"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="perm-delete-email"
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Type Target Account Email (<span className="font-mono">{deleteTargetAccount.email}</span>) to Confirm{' '}
+                    <span className="text-rose-600">*</span>
+                  </label>
+                  <input
+                    id="perm-delete-email"
+                    type="email"
+                    required
+                    autoComplete="off"
+                    value={deleteConfirmEmail}
+                    onChange={(e) => setDeleteConfirmEmail(e.target.value)}
+                    placeholder={deleteTargetAccount.email}
+                    className="w-full px-3 py-2.5 text-xs font-mono border border-slate-200 rounded-xl"
+                  />
+                </div>
+
+                {deleteModalError && (
+                  <div className="bg-rose-50 border border-rose-200 rounded-xl p-3 text-xs text-rose-800 flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{deleteModalError}</span>
+                  </div>
+                )}
+
+                <div className="flex flex-col-reverse sm:flex-row justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={closePermanentDeleteModal}
+                    className="px-4 py-2.5 text-xs font-semibold text-slate-700 border border-slate-200 rounded-xl hover:bg-slate-50"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="px-5 py-2.5 text-xs font-bold text-white bg-rose-700 hover:bg-rose-800 rounded-xl"
+                  >
+                    Continue to Final Confirmation
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <div className="space-y-4">
+                <div className="border border-rose-200 bg-rose-50/70 rounded-xl p-3.5 text-xs space-y-1.5 text-rose-950">
+                  <p className="font-bold">Final Verification Summary</p>
+                  <p>
+                    Account: <span className="font-mono font-bold">{deleteTargetAccount.email}</span>
+                  </p>
+                  <p>
+                    Reason: <strong>&ldquo;{deleteReason.trim()}&rdquo;</strong>
+                  </p>
+                </div>
+
+                <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={deleteConfirmChecked}
+                    onChange={(e) => setDeleteConfirmChecked(e.target.checked)}
+                    className="mt-0.5 rounded border-slate-300 text-rose-700 focus:ring-rose-600"
+                  />
+                  <span>
+                    I understand this permanently deletes the Supabase Auth account and cannot be undone, while financial, booking, property, and audit history remain preserved.
+                  </span>
+                </label>
+
+                {deleteModalError && (
+                  <div className="bg-rose-50 border border-rose-200 rounded-xl p-3 text-xs text-rose-800 flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{deleteModalError}</span>
+                  </div>
+                )}
+
+                <div className="flex flex-col-reverse sm:flex-row justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    disabled={isDeletingAccount}
+                    onClick={() => {
+                      setDeleteModalError(null);
+                      setDeleteStep(1);
+                    }}
+                    className="px-4 py-2.5 text-xs font-semibold text-slate-700 border border-slate-200 rounded-xl hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    Back
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isDeletingAccount}
+                    onClick={closePermanentDeleteModal}
+                    className="px-4 py-2.5 text-xs font-semibold text-slate-700 border border-slate-200 rounded-xl hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!deleteConfirmChecked || isDeletingAccount}
+                    onClick={() => void handleConfirmPermanentDelete()}
+                    className="inline-flex items-center justify-center gap-1.5 px-5 py-2.5 text-xs font-bold text-white bg-rose-700 hover:bg-rose-800 rounded-xl disabled:opacity-50"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>
+                      {isDeletingAccount
+                        ? 'Deleting Permanently...'
+                        : 'Permanently Delete Account'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

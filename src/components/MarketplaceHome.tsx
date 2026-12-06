@@ -13,6 +13,10 @@ import { useMarketplace } from '../context/MarketplaceContext';
 import heroCampusImg from '../assets/images/hero_absu_campus_lodge_1795094436025.jpg';
 import { formatNairaFromKobo, nairaToKobo } from '../domain/finance';
 import { isSuperAdminRole, LocationArea, PropertyCategory } from '../domain/types';
+import {
+  RENT_PROTECTION_RULE_COPY,
+  resolveRentProtectionRuleCta,
+} from '../domain/rentProtectionRule';
 import { RENT_PROTECTION_BANNER_TEXT } from '../domain/validation';
 import { LodgeCard } from './LodgeCard';
 
@@ -43,12 +47,19 @@ export function MarketplaceHome() {
     openPropertyDetails,
     announcements,
     setActivePage,
+    navigateToHomeSection,
     setAuthModalOpen,
     currentUser,
+    authReady,
     isLoadingData,
     dataError,
     retryDataSync,
   } = useMarketplace();
+
+  const rentProtectionCta = resolveRentProtectionRuleCta({
+    authReady,
+    currentUser,
+  });
 
   const [searchQuery, setSearchQuery] = useState('');
   const [locationFilter, setLocationFilter] = useState<LocationArea | 'All'>('All');
@@ -592,33 +603,56 @@ export function MarketplaceHome() {
 
         {/* Student Safety Box */}
         <div className="bg-[#111827] text-white rounded-2xl p-6 sm:p-8 grid lg:grid-cols-12 gap-6 items-center">
-          <div className="lg:col-span-8 space-y-2">
+          <div className="lg:col-span-8 space-y-2.5">
             <div className="inline-flex items-center gap-2 text-emerald-400 text-xs font-semibold">
-              <ShieldAlert className="w-4 h-4" />
-              <span>ABSU Student Rent Protection Rule</span>
+              <ShieldAlert className="w-4 h-4 shrink-0" />
+              <span>{RENT_PROTECTION_RULE_COPY.eyebrow}</span>
             </div>
             <h3 className="text-xl font-display font-bold">
-              Rent is paid DIRECT to the unlocked Verified Landlord Bank Account — never to an agent.
+              {RENT_PROTECTION_RULE_COPY.headline}
             </h3>
             <p className="text-sm text-slate-300 leading-relaxed">
-              Verified Landlord Bank Details unlock only after Platform Charges clear online. If an agent asks for rent or extra fees, or if anything differs upon move-in, request a refund during the 48-hour hold to freeze Agent Fee splits immediately.
+              {RENT_PROTECTION_RULE_COPY.unlockDetail}
+            </p>
+            <p className="text-sm text-slate-300 leading-relaxed">
+              {RENT_PROTECTION_RULE_COPY.disputeDetail}
             </p>
           </div>
           <div className="lg:col-span-4 flex flex-wrap lg:justify-end gap-3">
             <button
               type="button"
               onClick={() => setActivePage('policies')}
-              className="min-h-[48px] px-4 py-2.5 text-xs font-semibold bg-white text-[#111827] rounded-xl hover:bg-slate-100 transition-colors"
+              className="min-h-[48px] px-4 py-2.5 text-xs font-semibold bg-white text-[#111827] rounded-xl hover:bg-slate-100 transition-colors whitespace-nowrap"
             >
               Read Refund Policy
             </button>
-            <button
-              type="button"
-              onClick={() => setAuthModalOpen(true)}
-              className="min-h-[48px] px-4 py-2.5 text-xs font-semibold bg-[#16A34A] text-white rounded-xl hover:bg-[#15803D] transition-colors"
-            >
-              Register / Sign In
-            </button>
+            {rentProtectionCta.status === 'loading' ? (
+              <div
+                role="status"
+                aria-live="polite"
+                aria-busy="true"
+                className="min-h-[48px] px-4 py-2.5 text-xs font-semibold bg-slate-800 text-slate-300 border border-slate-700 rounded-xl inline-flex items-center gap-2 whitespace-nowrap"
+              >
+                <span className="w-3.5 h-3.5 border-2 border-emerald-400 border-t-transparent rounded-full animate-spin shrink-0" />
+                <span>{rentProtectionCta.label}</span>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  if (rentProtectionCta.action === 'open-auth') {
+                    setAuthModalOpen(true);
+                  } else if (rentProtectionCta.action === 'browse-lodges') {
+                    navigateToHomeSection(rentProtectionCta.targetSectionId);
+                  } else {
+                    setActivePage(rentProtectionCta.targetPage);
+                  }
+                }}
+                className="min-h-[48px] px-4 py-2.5 text-xs font-semibold bg-[#16A34A] text-white rounded-xl hover:bg-[#15803D] transition-colors whitespace-nowrap"
+              >
+                {rentProtectionCta.label}
+              </button>
+            )}
           </div>
         </div>
       </section>
