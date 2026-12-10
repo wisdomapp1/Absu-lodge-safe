@@ -793,13 +793,14 @@ export function LodgeDirectionsAndStreetView({
               <div className="h-64 sm:h-80 w-full rounded-2xl overflow-hidden border border-slate-200">
                 <GoogleMap
                   defaultCenter={property.coordinates}
-                  defaultZoom={16}
+                  defaultZoom={16.5}
+                  defaultMapTypeId="hybrid"
                   mapId="DEMO_MAP_ID"
                   internalUsageAttributionIds={ATTRIBUTION_IDS}
                   gestureHandling="greedy"
                   zoomControl={true}
                   fullscreenControl={true}
-                  mapTypeControl={false}
+                  mapTypeControl={true}
                   streetViewControl={false}
                   className="w-full h-full"
                 >

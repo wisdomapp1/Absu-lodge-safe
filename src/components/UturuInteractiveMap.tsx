@@ -3,19 +3,47 @@ import {
   LngLatBounds,
   Map as MapLibreMap,
   Marker as MapLibreMarker,
+  setWorkerUrl,
   type GeoJSONSource,
   type MapMouseEvent,
 } from 'maplibre-gl';
+import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import 'maplibre-gl/dist/maplibre-gl.css';
-import { LocateFixed, Minus, Plus } from 'lucide-react';
-import { MAP_TILE_CONFIG } from '../config/mapsConfig';
+import {
+  AlertTriangle,
+  LocateFixed,
+  Map as MapIcon,
+  Minus,
+  Plus,
+  RefreshCw,
+  Satellite,
+} from 'lucide-react';
+import {
+  buildSatelliteHybridStyle,
+  MAP_TILE_CONFIG,
+  SATELLITE_TILE_CONFIG,
+  type MapLayerMode,
+} from '../config/mapsConfig';
 import {
   isValidCoordinate,
-  isWithinUturuArea,
   UTURU_AREA_BOUNDS,
   VERIFIED_ABSU_MAIN_GATE,
 } from '../domain/maps';
-import { UTURU_GAZETTEER } from '../domain/uturuSearch';
+
+let workerConfigured = false;
+function ensureMapLibreWorkerConfigured(): void {
+  if (workerConfigured || typeof window === 'undefined') return;
+  try {
+    const resolved = new URL(maplibreWorkerUrl, window.location.href).href;
+    setWorkerUrl(resolved);
+    workerConfigured = true;
+  } catch {
+    if (maplibreWorkerUrl) {
+      setWorkerUrl(maplibreWorkerUrl);
+      workerConfigured = true;
+    }
+  }
+}
 
 export interface UturuInteractiveMapProps {
   mode: 'picker' | 'preview';
@@ -27,17 +55,27 @@ export interface UturuInteractiveMapProps {
   lodgeTitle?: string;
 }
 
-function canCreateWebGLContext(): boolean {
-  if (typeof window === 'undefined' || typeof document === 'undefined') return false;
+function checkWebGL2Support(): { supported: boolean; reason?: string } {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return { supported: false, reason: 'Browser graphics environment is not available.' };
+  }
   try {
     const canvas = document.createElement('canvas');
-    const gl =
-      canvas.getContext('webgl2', { failIfMajorPerformanceCaveat: false }) ||
-      canvas.getContext('webgl', { failIfMajorPerformanceCaveat: false }) ||
-      canvas.getContext('experimental-webgl');
-    return Boolean(gl);
+    const gl2 = canvas.getContext('webgl2', { failIfMajorPerformanceCaveat: false });
+    if (!gl2) {
+      return {
+        supported: false,
+        reason:
+          'WebGL2 hardware/browser graphics context is disabled or unsupported in this browser. Enable WebGL / hardware acceleration in Chrome settings and retry.',
+      };
+    }
+    gl2.getExtension('WEBGL_lose_context')?.loseContext();
+    return { supported: true };
   } catch {
-    return false;
+    return {
+      supported: false,
+      reason: 'Could not initialize WebGL2 graphics context for the interactive map.',
+    };
   }
 }
 
@@ -48,7 +86,7 @@ function createGatePinElement(label: string): HTMLElement {
 
   const badge = document.createElement('div');
   badge.className =
-    'px-2 py-0.5 rounded-md bg-[#111827] text-white text-[10px] font-bold shadow-md whitespace-nowrap mb-1 border border-white/80';
+    'px-2 py-0.5 rounded-md bg-[#111827] text-white text-[10px] font-bold shadow-md whitespace-nowrap mb-1 border border-white/90';
   badge.textContent = 'ABSU School Gate';
 
   const dot = document.createElement('div');
@@ -69,8 +107,8 @@ function createLodgePinElement(title: string, draggable: boolean): HTMLElement {
     draggable ? 'cursor-grab active:cursor-grabbing' : ''
   }`;
   wrap.title = title;
-  // Touch-friendly drag target on mobile Chrome
-  wrap.style.padding = '6px';
+  // Touch-friendly drag target on Android Chrome
+  wrap.style.padding = '8px';
 
   const badge = document.createElement('div');
   badge.className =
@@ -89,300 +127,8 @@ function createLodgePinElement(title: string, draggable: boolean): HTMLElement {
   return wrap;
 }
 
-/**
- * Interactive SVG campus/axis coordinate map used ONLY if WebGL/vector tiles
- * cannot initialize on a device. Still allows zoom, pan, tap-to-place, and marker drag.
- */
-function UturuFallbackInteractiveSvgMap({
-  mode,
-  gateOrigin,
-  pinCoords,
-  hasSelectedPin,
-  focusViewport,
-  onSelectCoordinate,
-  lodgeTitle,
-}: {
-  mode: 'picker' | 'preview';
-  gateOrigin: { lat: number; lng: number; label?: string };
-  pinCoords?: { lat: number; lng: number } | null;
-  hasSelectedPin: boolean;
-  focusViewport?: { lat: number; lng: number; zoom?: number; tick: number } | null;
-  onSelectCoordinate?: (coords: { lat: number; lng: number }) => void;
-  lodgeTitle?: string;
-}) {
-  const svgRef = useRef<SVGSVGElement | null>(null);
-  const [zoomScale, setZoomScale] = useState(1);
-  const [panOffset, setPanOffset] = useState({ dLat: 0, dLng: 0 });
-
-  useEffect(() => {
-    if (!focusViewport) return;
-    setPanOffset({
-      dLat: focusViewport.lat - gateOrigin.lat,
-      dLng: focusViewport.lng - gateOrigin.lng,
-    });
-    setZoomScale(focusViewport.zoom && focusViewport.zoom >= 16.5 ? 1.5 : 1.15);
-  }, [focusViewport, gateOrigin.lat, gateOrigin.lng]);
-  const dragStateRef = useRef<{
-    type: 'pin' | 'pan' | null;
-    startX: number;
-    startY: number;
-    origDLat: number;
-    origDLng: number;
-    moved: boolean;
-  }>({ type: null, startX: 0, startY: 0, origDLat: 0, origDLng: 0, moved: false });
-
-  const baseLatSpan = 0.022;
-  const baseLngSpan = 0.036;
-  const latSpan = baseLatSpan / zoomScale;
-  const lngSpan = baseLngSpan / zoomScale;
-  const centerLat = gateOrigin.lat + panOffset.dLat;
-  const centerLng = gateOrigin.lng + panOffset.dLng;
-
-  const minLat = centerLat - latSpan / 2;
-  const maxLat = centerLat + latSpan / 2;
-  const minLng = centerLng - lngSpan / 2;
-  const maxLng = centerLng + lngSpan / 2;
-
-  const project = useCallback(
-    (lat: number, lng: number) => {
-      const x = ((lng - minLng) / (maxLng - minLng)) * 600;
-      const y = ((maxLat - lat) / (maxLat - minLat)) * 320;
-      return { x, y };
-    },
-    [minLat, maxLat, minLng, maxLng]
-  );
-
-  const unproject = useCallback(
-    (clientX: number, clientY: number) => {
-      const el = svgRef.current;
-      if (!el) return null;
-      const rect = el.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return null;
-      const nx = (clientX - rect.left) / rect.width;
-      const ny = (clientY - rect.top) / rect.height;
-      const lng = minLng + nx * (maxLng - minLng);
-      const lat = maxLat - ny * (maxLat - minLat);
-      return {
-        lat: Number(lat.toFixed(6)),
-        lng: Number(lng.toFixed(6)),
-      };
-    },
-    [minLng, maxLng, maxLat, minLat]
-  );
-
-  const gatePt = project(gateOrigin.lat, gateOrigin.lng);
-  const validPin = pinCoords && isValidCoordinate(pinCoords) ? pinCoords : null;
-  const pinPt = hasSelectedPin && validPin ? project(validPin.lat, validPin.lng) : null;
-
-  const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
-    dragStateRef.current = {
-      type: 'pan',
-      startX: e.clientX,
-      startY: e.clientY,
-      origDLat: panOffset.dLat,
-      origDLng: panOffset.dLng,
-      moved: false,
-    };
-  };
-
-  const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
-    const st = dragStateRef.current;
-    if (!st.type) return;
-    const dx = e.clientX - st.startX;
-    const dy = e.clientY - st.startY;
-    if (Math.hypot(dx, dy) > 4) {
-      st.moved = true;
-    }
-    if (st.type === 'pin' && mode === 'picker' && onSelectCoordinate) {
-      const coords = unproject(e.clientX, e.clientY);
-      if (coords && isWithinUturuArea(coords)) {
-        onSelectCoordinate(coords);
-      }
-      return;
-    }
-    if (st.type === 'pan' && st.moved && svgRef.current) {
-      const rect = svgRef.current.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        const dLng = -(dx / rect.width) * lngSpan;
-        const dLat = (dy / rect.height) * latSpan;
-        const nextLat = Math.max(
-          UTURU_AREA_BOUNDS.minLat,
-          Math.min(UTURU_AREA_BOUNDS.maxLat, gateOrigin.lat + st.origDLat + dLat)
-        );
-        const nextLng = Math.max(
-          UTURU_AREA_BOUNDS.minLng,
-          Math.min(UTURU_AREA_BOUNDS.maxLng, gateOrigin.lng + st.origDLng + dLng)
-        );
-        setPanOffset({
-          dLat: nextLat - gateOrigin.lat,
-          dLng: nextLng - gateOrigin.lng,
-        });
-      }
-    }
-  };
-
-  const handlePointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
-    const st = dragStateRef.current;
-    const wasTap = st.type === 'pan' && !st.moved;
-    dragStateRef.current.type = null;
-    if (wasTap && mode === 'picker' && onSelectCoordinate) {
-      const coords = unproject(e.clientX, e.clientY);
-      if (coords && isWithinUturuArea(coords)) {
-        onSelectCoordinate(coords);
-      }
-    }
-  };
-
-  return (
-    <div className="relative h-72 sm:h-80 w-full rounded-xl overflow-hidden border border-slate-200 bg-[#EEF4EE] select-none">
-      <svg
-        ref={svgRef}
-        viewBox="0 0 600 320"
-        preserveAspectRatio="none"
-        className="w-full h-full touch-none cursor-crosshair"
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
-        onPointerLeave={() => {
-          dragStateRef.current.type = null;
-        }}
-      >
-        <rect x="0" y="0" width="600" height="320" fill="#EDF3EC" />
-        {/* Primary Uturu campus & Okigwe-Uturu corridors */}
-        <path
-          d={`M ${project(5.839, 7.375).x} ${project(5.839, 7.375).y} L ${project(5.834, 7.386).x} ${project(5.834, 7.386).y} L ${gatePt.x} ${gatePt.y} L ${project(5.827, 7.408).x} ${project(5.827, 7.408).y} L ${project(5.8265, 7.424).x} ${project(5.8265, 7.424).y}`}
-          stroke="#FFFFFF"
-          strokeWidth="10"
-          fill="none"
-          strokeLinecap="round"
-        />
-        <path
-          d={`M ${project(5.839, 7.375).x} ${project(5.839, 7.375).y} L ${project(5.834, 7.386).x} ${project(5.834, 7.386).y} L ${gatePt.x} ${gatePt.y} L ${project(5.827, 7.408).x} ${project(5.827, 7.408).y} L ${project(5.8265, 7.424).x} ${project(5.8265, 7.424).y}`}
-          stroke="#CBD5E1"
-          strokeWidth="2"
-          fill="none"
-          strokeDasharray="6 4"
-        />
-        <path
-          d={`M ${gatePt.x} ${gatePt.y} L ${project(5.8304, 7.3911).x} ${project(5.8304, 7.3911).y} M ${gatePt.x} ${gatePt.y} L ${project(5.8229, 7.3992).x} ${project(5.8229, 7.3992).y}`}
-          stroke="#FFFFFF"
-          strokeWidth="6"
-          fill="none"
-          strokeLinecap="round"
-        />
-
-        {/* Landmarks */}
-        {UTURU_GAZETTEER.filter((g) => !g.isSchoolGate).map((place) => {
-          const p = project(place.lat, place.lng);
-          return (
-            <g key={place.id}>
-              <circle cx={p.x} cy={p.y} r="3.5" fill="#64748B" />
-              <text
-                x={p.x + 6}
-                y={p.y + 3}
-                fontSize="9"
-                fontWeight="600"
-                fill="#334155"
-              >
-                {place.label.split('/')[0].trim()}
-              </text>
-            </g>
-          );
-        })}
-
-        {/* Route connector line */}
-        {pinPt && (
-          <line
-            x1={gatePt.x}
-            y1={gatePt.y}
-            x2={pinPt.x}
-            y2={pinPt.y}
-            stroke="#16A34A"
-            strokeWidth="2.5"
-            strokeDasharray="5 4"
-          />
-        )}
-
-        {/* Black ABSU School Gate Pin */}
-        <g>
-          <circle cx={gatePt.x} cy={gatePt.y} r="7" fill="#111827" stroke="#FFFFFF" strokeWidth="2.5" />
-          <text
-            x={gatePt.x}
-            y={gatePt.y - 11}
-            textAnchor="middle"
-            fontSize="10"
-            fontWeight="700"
-            fill="#111827"
-          >
-            ABSU School Gate
-          </text>
-        </g>
-
-        {/* Green Lodge Entrance Pin */}
-        {pinPt && (
-          <g
-            className={mode === 'picker' ? 'cursor-grab' : ''}
-            onPointerDown={(e) => {
-              if (mode !== 'picker') return;
-              e.stopPropagation();
-              dragStateRef.current.type = 'pin';
-              dragStateRef.current.moved = false;
-            }}
-          >
-            <circle cx={pinPt.x} cy={pinPt.y} r="14" fill="#16A34A" fillOpacity="0.2" />
-            <circle cx={pinPt.x} cy={pinPt.y} r="8.5" fill="#16A34A" stroke="#FFFFFF" strokeWidth="3" />
-            <text
-              x={pinPt.x}
-              y={pinPt.y - 13}
-              textAnchor="middle"
-              fontSize="10"
-              fontWeight="700"
-              fill="#15803D"
-            >
-              {lodgeTitle || 'Lodge Entrance'}
-            </text>
-          </g>
-        )}
-      </svg>
-
-      {/* Zoom & Center Controls */}
-      <div className="absolute top-3 right-3 flex flex-col gap-1.5 z-10">
-        <button
-          type="button"
-          aria-label="Zoom in map"
-          onClick={() => setZoomScale((z) => Math.min(4, Number((z * 1.4).toFixed(2))))}
-          className="w-10 h-10 bg-white/95 hover:bg-white border border-slate-300 rounded-lg shadow flex items-center justify-center text-[#111827]"
-        >
-          <Plus className="w-4 h-4" />
-        </button>
-        <button
-          type="button"
-          aria-label="Zoom out map"
-          onClick={() => setZoomScale((z) => Math.max(0.7, Number((z / 1.4).toFixed(2))))}
-          className="w-10 h-10 bg-white/95 hover:bg-white border border-slate-300 rounded-lg shadow flex items-center justify-center text-[#111827]"
-        >
-          <Minus className="w-4 h-4" />
-        </button>
-        <button
-          type="button"
-          aria-label="Center map on ABSU School Gate"
-          onClick={() => {
-            setZoomScale(1);
-            setPanOffset({ dLat: 0, dLng: 0 });
-          }}
-          className="w-10 h-10 bg-white/95 hover:bg-white border border-slate-300 rounded-lg shadow flex items-center justify-center text-[#16A34A]"
-        >
-          <LocateFixed className="w-4 h-4" />
-        </button>
-      </div>
-
-      <div className="absolute bottom-2 left-2 right-2 flex items-center justify-between gap-2 pointer-events-none">
-        <span className="px-2 py-0.5 rounded bg-white/90 border border-slate-200 text-[10px] font-medium text-slate-700">
-          ABSU / Uturu Interactive Grid (Tap to pin, drag to pan)
-        </span>
-      </div>
-    </div>
-  );
+function getStyleForLayer(layer: MapLayerMode) {
+  return layer === 'satellite' ? buildSatelliteHybridStyle() : MAP_TILE_CONFIG.styleUrl;
 }
 
 export function UturuInteractiveMap({
@@ -401,11 +147,31 @@ export function UturuInteractiveMap({
   const onSelectRef = useRef(onSelectCoordinate);
   onSelectRef.current = onSelectCoordinate;
 
-  const [useFallbackCanvas, setUseFallbackCanvas] = useState<boolean>(() => !canCreateWebGLContext());
-  const [mapReady, setMapReady] = useState(false);
+  const [activeLayer, setActiveLayer] = useState<MapLayerMode>('satellite');
+  const activeLayerRef = useRef<MapLayerMode>('satellite');
+  const [retryTick, setRetryTick] = useState(0);
+  const [mapState, setMapState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [errorDetail, setErrorDetail] = useState<string | null>(null);
+  const [currentZoom, setCurrentZoom] = useState<number>(16);
+
+  const effectivePinRef = useRef<{ lat: number; lng: number } | null>(null);
+  const satelliteTileLoadedRef = useRef(false);
+  const satelliteErrorCountRef = useRef(0);
+  const layerReadyRef = useRef(false);
+  const hasFittedPreviewBoundsRef = useRef(false);
+  const loadTimeoutRef = useRef<number | null>(null);
+  const disposedRef = useRef(false);
 
   const validPin = pinCoords && isValidCoordinate(pinCoords) ? pinCoords : null;
   const effectivePin = hasSelectedPin && validPin ? validPin : null;
+  effectivePinRef.current = effectivePin;
+
+  const clearPendingTimeout = useCallback(() => {
+    if (loadTimeoutRef.current !== null) {
+      window.clearTimeout(loadTimeoutRef.current);
+      loadTimeoutRef.current = null;
+    }
+  }, []);
 
   const syncPreviewRouteLine = useCallback(
     (map: MapLibreMap, dest: { lat: number; lng: number } | null) => {
@@ -423,58 +189,156 @@ export function UturuInteractiveMap({
         },
       };
 
-      const existingSource = map.getSource(sourceId) as GeoJSONSource | undefined;
-      if (existingSource) {
-        existingSource.setData(geojson);
-      } else {
-        map.addSource(sourceId, { type: 'geojson', data: geojson });
-        map.addLayer({
-          id: 'absu-route-line-layer',
-          type: 'line',
-          source: sourceId,
-          layout: { 'line-cap': 'round', 'line-join': 'round' },
-          paint: {
-            'line-color': '#16A34A',
-            'line-width': 4,
-            'line-dasharray': [2, 1.5],
-          },
-        });
+      try {
+        const existingSource = map.getSource(sourceId) as GeoJSONSource | undefined;
+        if (existingSource) {
+          existingSource.setData(geojson);
+        } else {
+          map.addSource(sourceId, { type: 'geojson', data: geojson });
+        }
+        if (!map.getLayer('absu-route-line-casing')) {
+          map.addLayer({
+            id: 'absu-route-line-casing',
+            type: 'line',
+            source: sourceId,
+            layout: { 'line-cap': 'round', 'line-join': 'round' },
+            paint: {
+              'line-color': '#ffffff',
+              'line-width': 6.5,
+              'line-opacity': 0.92,
+            },
+          });
+        }
+        if (!map.getLayer('absu-route-line-layer')) {
+          map.addLayer({
+            id: 'absu-route-line-layer',
+            type: 'line',
+            source: sourceId,
+            layout: { 'line-cap': 'round', 'line-join': 'round' },
+            paint: {
+              'line-color': '#16A34A',
+              'line-width': 3.5,
+              'line-dasharray': [2, 1.5],
+            },
+          });
+        }
+      } catch (err) {
+        console.warn('[UturuInteractiveMap] Route overlay skipped:', err);
       }
     },
     [mode, gateOrigin.lat, gateOrigin.lng]
   );
 
-  // Initialize MapLibre GL JS + OpenFreeMap vector tiles
-  useEffect(() => {
-    if (useFallbackCanvas || !containerRef.current) return;
+  const startLayerTimeout = useCallback(
+    (layer: MapLayerMode, map: MapLibreMap) => {
+      clearPendingTimeout();
+      loadTimeoutRef.current = window.setTimeout(() => {
+        if (disposedRef.current || activeLayerRef.current !== layer || layerReadyRef.current) {
+          return;
+        }
+        if (layer === 'satellite' && !satelliteTileLoadedRef.current) {
+          console.error(
+            '[UturuInteractiveMap] Satellite imagery timed out:',
+            SATELLITE_TILE_CONFIG.tileUrl
+          );
+          setMapState('error');
+          setErrorDetail(
+            'Satellite imagery took too long to load from Esri World Imagery. Check your internet connection, tap Retry Satellite, or switch to Street Map.'
+          );
+        } else if (layer === 'street' && !map.isStyleLoaded()) {
+          console.error('[UturuInteractiveMap] Street map timed out:', MAP_TILE_CONFIG.styleUrl);
+          setMapState('error');
+          setErrorDetail(
+            'Street map tiles took too long to load from OpenFreeMap. Check your internet connection and tap Retry.'
+          );
+        }
+      }, 20000);
+    },
+    [clearPendingTimeout]
+  );
 
-    let loaded = false;
+  const markLayerReady = useCallback(
+    (map: MapLibreMap) => {
+      if (disposedRef.current || layerReadyRef.current) return;
+      layerReadyRef.current = true;
+      clearPendingTimeout();
+      setMapState('ready');
+      setErrorDetail(null);
+      map.resize();
+
+      const dest = effectivePinRef.current;
+      if (mode === 'preview' && dest) {
+        syncPreviewRouteLine(map, dest);
+        if (!hasFittedPreviewBoundsRef.current) {
+          hasFittedPreviewBoundsRef.current = true;
+          const bounds = new LngLatBounds(
+            [Math.min(gateOrigin.lng, dest.lng), Math.min(gateOrigin.lat, dest.lat)],
+            [Math.max(gateOrigin.lng, dest.lng), Math.max(gateOrigin.lat, dest.lat)]
+          );
+          map.fitBounds(bounds, { padding: 56, maxZoom: 17, duration: 300 });
+        }
+      }
+    },
+    [clearPendingTimeout, gateOrigin.lat, gateOrigin.lng, mode, syncPreviewRouteLine]
+  );
+
+  // Initialize genuine MapLibre GL JS vector/raster map once per mode or manual full retry
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+
+    const webglCheck = checkWebGL2Support();
+    if (!webglCheck.supported) {
+      setMapState('error');
+      setErrorDetail(
+        webglCheck.reason || 'WebGL2 is required to display the interactive satellite map.'
+      );
+      return;
+    }
+
+    ensureMapLibreWorkerConfigured();
+    disposedRef.current = false;
+    satelliteTileLoadedRef.current = false;
+    satelliteErrorCountRef.current = 0;
+    layerReadyRef.current = false;
+    hasFittedPreviewBoundsRef.current = false;
+    setMapState('loading');
+    setErrorDetail(null);
+
+    const startingLayer = activeLayerRef.current;
+    const initialZoom = effectivePinRef.current ? 17 : 16;
+    setCurrentZoom(initialZoom);
+
     let map: MapLibreMap;
     try {
-      const initialCenter: [number, number] = effectivePin
-        ? [effectivePin.lng, effectivePin.lat]
+      const initialCenter: [number, number] = effectivePinRef.current
+        ? [effectivePinRef.current.lng, effectivePinRef.current.lat]
         : [gateOrigin.lng, gateOrigin.lat];
 
       map = new MapLibreMap({
-        container: containerRef.current,
-        style: MAP_TILE_CONFIG.styleUrl,
+        container,
+        style: getStyleForLayer(startingLayer),
         center: initialCenter,
-        zoom: effectivePin ? 16 : 15.2,
-        minZoom: 12,
+        zoom: initialZoom,
+        minZoom: 11,
         maxZoom: 19,
         maxBounds: [
-          [UTURU_AREA_BOUNDS.minLng - 0.04, UTURU_AREA_BOUNDS.minLat - 0.04],
-          [UTURU_AREA_BOUNDS.maxLng + 0.04, UTURU_AREA_BOUNDS.maxLat + 0.04],
+          [UTURU_AREA_BOUNDS.minLng - 0.08, UTURU_AREA_BOUNDS.minLat - 0.08],
+          [UTURU_AREA_BOUNDS.maxLng + 0.08, UTURU_AREA_BOUNDS.maxLat + 0.08],
         ],
         attributionControl: false,
         cooperativeGestures: false,
       });
-    } catch {
-      setUseFallbackCanvas(true);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error('[UturuInteractiveMap] Map initialization failed:', err);
+      setMapState('error');
+      setErrorDetail(`Unable to start interactive map engine: ${msg}`);
       return;
     }
 
     mapRef.current = map;
+    startLayerTimeout(startingLayer, map);
 
     const gateMarker = new MapLibreMarker({
       element: createGatePinElement(gateOrigin.label || 'ABSU School Gate'),
@@ -492,32 +356,133 @@ export function UturuInteractiveMap({
       });
     };
     map.on('click', handleMapClick);
+    map.on('zoomend', () => {
+      setCurrentZoom(Number(map.getZoom().toFixed(1)));
+    });
 
-    const loadTimeout = window.setTimeout(() => {
-      if (!loaded) {
-        setUseFallbackCanvas(true);
+    const handleStyleSync = () => {
+      if (disposedRef.current) return;
+      if (mode === 'preview' && effectivePinRef.current && map.isStyleLoaded()) {
+        syncPreviewRouteLine(map, effectivePinRef.current);
       }
-    }, 9000);
+      if (activeLayerRef.current === 'street' && map.isStyleLoaded()) {
+        markLayerReady(map);
+      }
+      if (activeLayerRef.current === 'satellite' && satelliteTileLoadedRef.current) {
+        markLayerReady(map);
+      }
+    };
 
-    map.on('load', () => {
-      loaded = true;
-      window.clearTimeout(loadTimeout);
-      setMapReady(true);
-      map.resize();
-      if (mode === 'preview' && effectivePin) {
-        syncPreviewRouteLine(map, effectivePin);
-        const bounds = new LngLatBounds(
-          [Math.min(gateOrigin.lng, effectivePin.lng), Math.min(gateOrigin.lat, effectivePin.lat)],
-          [Math.max(gateOrigin.lng, effectivePin.lng), Math.max(gateOrigin.lat, effectivePin.lat)]
-        );
-        map.fitBounds(bounds, { padding: 56, maxZoom: 16.5, duration: 300 });
+    map.on('load', handleStyleSync);
+    map.on('styledata', handleStyleSync);
+    map.on('idle', () => {
+      if (disposedRef.current) return;
+      if (
+        activeLayerRef.current === 'satellite' &&
+        !satelliteTileLoadedRef.current &&
+        satelliteErrorCountRef.current === 0 &&
+        Boolean(map.getSource(SATELLITE_TILE_CONFIG.sourceId)) &&
+        map.isSourceLoaded(SATELLITE_TILE_CONFIG.sourceId)
+      ) {
+        satelliteTileLoadedRef.current = true;
+      }
+      handleStyleSync();
+    });
+
+    map.on('sourcedata', (ev) => {
+      if (disposedRef.current) return;
+      const srcEvent = ev as {
+        sourceId?: string;
+        isSourceLoaded?: boolean;
+        tile?: { state?: string };
+      };
+      if (
+        activeLayerRef.current === 'satellite' &&
+        srcEvent.sourceId === SATELLITE_TILE_CONFIG.sourceId
+      ) {
+        if (
+          srcEvent.tile?.state === 'loaded' ||
+          (srcEvent.isSourceLoaded &&
+            satelliteErrorCountRef.current === 0 &&
+            map.isSourceLoaded(SATELLITE_TILE_CONFIG.sourceId))
+        ) {
+          satelliteTileLoadedRef.current = true;
+          markLayerReady(map);
+        }
       }
     });
 
-    map.on('error', () => {
-      if (!loaded) {
-        window.clearTimeout(loadTimeout);
-        setUseFallbackCanvas(true);
+    map.on('error', (ev) => {
+      const errEvt = ev as { error?: { message?: string; status?: number }; sourceId?: string };
+      const errObj = errEvt?.error;
+      const msg = errObj?.message || '';
+      console.warn('[UturuInteractiveMap] MapLibre error event:', ev);
+
+      const isFatalWorkerError =
+        msg.includes('Worker failed to load') ||
+        msg.includes('Failed to fetch worker script') ||
+        /worker.*(fail|error|load|fetch|404)/i.test(msg);
+      const isFatalGpuError =
+        msg.includes('GPUInitializationError') ||
+        msg.includes('WebGL') ||
+        msg.includes('webgl');
+
+      if (!disposedRef.current && (isFatalWorkerError || isFatalGpuError)) {
+        clearPendingTimeout();
+        setMapState('error');
+        setErrorDetail(
+          isFatalWorkerError
+            ? 'Map rendering worker failed to load. Tap Retry or refresh the page.'
+            : 'Browser WebGL2 graphics initialization failed. Enable hardware acceleration and tap Retry.'
+        );
+        return;
+      }
+
+      if (activeLayerRef.current === 'satellite') {
+        const isSatelliteSourceError =
+          errEvt.sourceId === SATELLITE_TILE_CONFIG.sourceId ||
+          msg.includes('arcgisonline') ||
+          msg.includes('arcgis') ||
+          msg.includes('World_Imagery');
+
+        if (isSatelliteSourceError) {
+          satelliteErrorCountRef.current += 1;
+          const fatalStatus =
+            errObj?.status === 401 ||
+            errObj?.status === 403 ||
+            errObj?.status === 404 ||
+            errObj?.status === 500;
+          if (
+            !disposedRef.current &&
+            !satelliteTileLoadedRef.current &&
+            (fatalStatus || satelliteErrorCountRef.current >= 2 || msg.includes('Failed to fetch'))
+          ) {
+            clearPendingTimeout();
+            setMapState('error');
+            setErrorDetail(
+              'Satellite aerial imagery could not load right now. You can retry Satellite or switch to Street Map.'
+            );
+          }
+        }
+        return;
+      }
+
+      const isFatalStreetStyleError =
+        !layerReadyRef.current &&
+        !map.isStyleLoaded() &&
+        (msg.includes('Failed to fetch') ||
+          msg.includes('NetworkError') ||
+          msg.includes('style') ||
+          errObj?.status === 404 ||
+          errObj?.status === 403 ||
+          errObj?.status === 500);
+
+      if (!disposedRef.current && isFatalStreetStyleError) {
+        clearPendingTimeout();
+        setMapState('error');
+        setErrorDetail(
+          'Unable to download OpenFreeMap street map tiles right now. Check your connection and tap Retry.'
+        );
       }
     });
 
@@ -527,12 +492,13 @@ export function UturuInteractiveMap({
             map.resize();
           })
         : null;
-    if (resizeObserver && containerRef.current) {
-      resizeObserver.observe(containerRef.current);
-    }
+    resizeObserver?.observe(container);
+    const rafId = window.requestAnimationFrame(() => map.resize());
 
     return () => {
-      window.clearTimeout(loadTimeout);
+      disposedRef.current = true;
+      window.cancelAnimationFrame(rafId);
+      clearPendingTimeout();
       resizeObserver?.disconnect();
       gateMarker.remove();
       lodgeMarkerRef.current?.remove();
@@ -540,11 +506,43 @@ export function UturuInteractiveMap({
       gateMarkerRef.current = null;
       map.remove();
       mapRef.current = null;
-      setMapReady(false);
     };
-    // Intentionally initialize once per mode/fallback state
+    // Initialize once per mode or explicit user retry
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [useFallbackCanvas, mode]);
+  }, [mode, retryTick]);
+
+  // Instant layer switch between Satellite Hybrid (DEFAULT) and Street Map without page reload
+  const handleLayerSwitch = useCallback(
+    (nextLayer: MapLayerMode) => {
+      if (nextLayer === activeLayerRef.current && mapState !== 'error') {
+        return;
+      }
+
+      activeLayerRef.current = nextLayer;
+      setActiveLayer(nextLayer);
+      setErrorDetail(null);
+
+      const map = mapRef.current;
+      if (!map) {
+        setRetryTick((t) => t + 1);
+        return;
+      }
+
+      satelliteTileLoadedRef.current = false;
+      satelliteErrorCountRef.current = 0;
+      layerReadyRef.current = false;
+      setMapState('loading');
+      startLayerTimeout(nextLayer, map);
+
+      try {
+        map.setStyle(getStyleForLayer(nextLayer));
+      } catch (err) {
+        console.error('[UturuInteractiveMap] Failed to switch map layer:', err);
+        setRetryTick((t) => t + 1);
+      }
+    },
+    [mapState, startLayerTimeout]
+  );
 
   // Keep ABSU School Gate marker synced
   useEffect(() => {
@@ -554,7 +552,7 @@ export function UturuInteractiveMap({
   // Keep Draggable Lodge Entrance Pin synced
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || useFallbackCanvas) return;
+    if (!map || mapState === 'error') return;
 
     if (!effectivePin) {
       lodgeMarkerRef.current?.remove();
@@ -585,7 +583,7 @@ export function UturuInteractiveMap({
       lodgeMarkerRef.current.setLngLat([effectivePin.lng, effectivePin.lat]);
     }
 
-    if (mode === 'preview' && mapReady) {
+    if (mode === 'preview' && mapState === 'ready') {
       syncPreviewRouteLine(map, effectivePin);
     }
   }, [
@@ -593,8 +591,7 @@ export function UturuInteractiveMap({
     effectivePin?.lng,
     lodgeTitle,
     mode,
-    useFallbackCanvas,
-    mapReady,
+    mapState,
     syncPreviewRouteLine,
   ]);
 
@@ -602,7 +599,7 @@ export function UturuInteractiveMap({
   const lastPanKeyRef = useRef<string>('');
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || useFallbackCanvas || !effectivePin) return;
+    if (!map || mapState === 'error' || !effectivePin) return;
     const key = `${effectivePin.lat.toFixed(5)},${effectivePin.lng.toFixed(5)}`;
     if (lastPanKeyRef.current === key) return;
     lastPanKeyRef.current = key;
@@ -610,91 +607,181 @@ export function UturuInteractiveMap({
     if (mode === 'picker') {
       map.easeTo({
         center: [effectivePin.lng, effectivePin.lat],
-        zoom: Math.max(map.getZoom(), 16.3),
+        zoom: Math.max(map.getZoom(), 17),
         duration: 450,
       });
     }
-  }, [effectivePin?.lat, effectivePin?.lng, mode, useFallbackCanvas]);
+  }, [effectivePin?.lat, effectivePin?.lng, mode, mapState]);
 
   const lastShortcutTickRef = useRef<number>(0);
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || useFallbackCanvas || !focusViewport) return;
+    if (!map || mapState === 'error' || !focusViewport) return;
     if (focusViewport.tick === lastShortcutTickRef.current) return;
     lastShortcutTickRef.current = focusViewport.tick;
     map.easeTo({
       center: [focusViewport.lng, focusViewport.lat],
-      zoom: focusViewport.zoom ?? 16,
+      zoom: focusViewport.zoom ?? 16.8,
       duration: 500,
     });
-  }, [focusViewport, useFallbackCanvas]);
+  }, [focusViewport, mapState]);
 
-  if (useFallbackCanvas) {
-    return (
-      <UturuFallbackInteractiveSvgMap
-        mode={mode}
-        gateOrigin={gateOrigin}
-        pinCoords={pinCoords}
-        hasSelectedPin={hasSelectedPin}
-        focusViewport={focusViewport}
-        onSelectCoordinate={onSelectCoordinate}
-        lodgeTitle={lodgeTitle}
-      />
-    );
-  }
+  const attributionText =
+    activeLayer === 'satellite'
+      ? SATELLITE_TILE_CONFIG.attributionText
+      : MAP_TILE_CONFIG.attributionText;
 
   return (
     <div
-      className="relative h-72 sm:h-80 w-full rounded-xl overflow-hidden border border-slate-200 bg-slate-100"
-      style={{ minHeight: '288px' }}
+      data-active-layer={activeLayer}
+      data-map-state={mapState}
+      className="relative h-[360px] sm:h-[440px] w-full rounded-xl overflow-hidden border border-slate-300 bg-[#0f172a]"
+      style={{ minHeight: '360px' }}
     >
       <div
         ref={containerRef}
         data-testid="uturu-maplibre-canvas"
         className="w-full h-full"
+        style={{ width: '100%', height: '100%' }}
       />
 
-      {/* Explicit touch-friendly Zoom & Re-center buttons for Android Chrome */}
-      <div className="absolute top-3 right-3 flex flex-col gap-1.5 z-10">
+      {/* Layer Switcher: Satellite (Default) vs Street Map */}
+      <div
+        role="group"
+        aria-label="Map layer switcher"
+        className="absolute top-3 left-3 z-20 inline-flex items-center gap-1 p-1 rounded-xl bg-white/95 backdrop-blur-sm border border-slate-300 shadow-md"
+      >
         <button
           type="button"
-          aria-label="Zoom in map"
-          onClick={() => mapRef.current?.zoomIn({ duration: 200 })}
-          className="w-10 h-10 bg-white/95 hover:bg-white border border-slate-300 rounded-lg shadow-md flex items-center justify-center text-[#111827]"
+          aria-pressed={activeLayer === 'satellite'}
+          onClick={() => handleLayerSwitch('satellite')}
+          className={`min-h-[36px] px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-colors ${
+            activeLayer === 'satellite'
+              ? 'bg-[#111827] text-white shadow-sm'
+              : 'text-slate-700 hover:bg-slate-100'
+          }`}
         >
-          <Plus className="w-4 h-4" />
+          <Satellite className="w-3.5 h-3.5 shrink-0" />
+          <span>Satellite</span>
         </button>
         <button
           type="button"
-          aria-label="Zoom out map"
-          onClick={() => mapRef.current?.zoomOut({ duration: 200 })}
-          className="w-10 h-10 bg-white/95 hover:bg-white border border-slate-300 rounded-lg shadow-md flex items-center justify-center text-[#111827]"
+          aria-pressed={activeLayer === 'street'}
+          onClick={() => handleLayerSwitch('street')}
+          className={`min-h-[36px] px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-colors ${
+            activeLayer === 'street'
+              ? 'bg-[#16A34A] text-white shadow-sm'
+              : 'text-slate-700 hover:bg-slate-100'
+          }`}
         >
-          <Minus className="w-4 h-4" />
-        </button>
-        <button
-          type="button"
-          aria-label="Center map on ABSU School Gate"
-          title="Center on ABSU School Gate"
-          onClick={() =>
-            mapRef.current?.easeTo({
-              center: [gateOrigin.lng, gateOrigin.lat],
-              zoom: 15.5,
-              duration: 450,
-            })
-          }
-          className="w-10 h-10 bg-white/95 hover:bg-white border border-slate-300 rounded-lg shadow-md flex items-center justify-center text-[#16A34A]"
-        >
-          <LocateFixed className="w-4 h-4" />
+          <MapIcon className="w-3.5 h-3.5 shrink-0" />
+          <span>Street</span>
         </button>
       </div>
 
-      {/* Required OpenStreetMap + OpenMapTiles attribution */}
-      <div className="absolute bottom-1.5 right-1.5 z-10 pointer-events-none">
-        <span className="px-2 py-0.5 rounded bg-white/90 text-[10px] text-slate-600 shadow-sm border border-slate-200/80">
-          {MAP_TILE_CONFIG.attributionText}
-        </span>
-      </div>
+      {mapState === 'loading' && (
+        <div className="absolute top-16 left-3 z-10 px-3 py-1.5 rounded-lg bg-white/95 border border-slate-200 shadow-sm text-[11px] font-semibold text-slate-700 flex items-center gap-2 pointer-events-none">
+          <span className="w-2.5 h-2.5 rounded-full bg-[#16A34A] animate-pulse inline-block" />
+          <span>
+            {activeLayer === 'satellite'
+              ? 'Loading Uturu satellite imagery...'
+              : 'Loading Uturu street map...'}
+          </span>
+        </div>
+      )}
+
+      {mapState === 'error' && (
+        <div
+          role="alert"
+          className="absolute inset-0 z-10 bg-slate-900/90 backdrop-blur-[2px] p-5 pt-16 flex flex-col items-center justify-center text-center gap-3"
+        >
+          <div className="w-10 h-10 rounded-full bg-amber-100 text-amber-800 flex items-center justify-center">
+            <AlertTriangle className="w-5 h-5" />
+          </div>
+          <div className="max-w-md space-y-1">
+            <p className="text-sm font-bold text-white">
+              {activeLayer === 'satellite'
+                ? 'Satellite Imagery Could Not Load'
+                : 'Street Map Could Not Load'}
+            </p>
+            <p className="text-xs text-slate-200 leading-relaxed">
+              {errorDetail ||
+                (activeLayer === 'satellite'
+                  ? 'Aerial imagery failed to load right now. Retry Satellite or switch to Street Map.'
+                  : 'OpenFreeMap street tiles failed to render right now. Check your connection and try again.')}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => handleLayerSwitch(activeLayer)}
+              className="min-h-[44px] px-4 py-2 inline-flex items-center gap-2 text-xs font-bold text-white bg-[#16A34A] hover:bg-[#15803D] rounded-xl shadow-sm"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>{activeLayer === 'satellite' ? 'Retry Satellite' : 'Retry Street Map'}</span>
+            </button>
+            {activeLayer === 'satellite' && (
+              <button
+                type="button"
+                onClick={() => handleLayerSwitch('street')}
+                className="min-h-[44px] px-4 py-2 inline-flex items-center gap-2 text-xs font-bold text-[#111827] bg-white hover:bg-slate-100 rounded-xl shadow-sm"
+              >
+                <MapIcon className="w-3.5 h-3.5" />
+                <span>Switch to Street Map</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Explicit touch-friendly Zoom & Re-center buttons for Android Chrome */}
+      {mapState !== 'error' && (
+        <div className="absolute top-3 right-3 flex flex-col gap-1.5 z-10">
+          <button
+            type="button"
+            aria-label="Zoom in map"
+            onClick={() => mapRef.current?.zoomIn({ duration: 200 })}
+            className="w-10 h-10 bg-white/95 hover:bg-white border border-slate-300 rounded-lg shadow-md flex items-center justify-center text-[#111827]"
+          >
+            <Plus className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            aria-label="Zoom out map"
+            onClick={() => mapRef.current?.zoomOut({ duration: 200 })}
+            className="w-10 h-10 bg-white/95 hover:bg-white border border-slate-300 rounded-lg shadow-md flex items-center justify-center text-[#111827]"
+          >
+            <Minus className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            aria-label="Center map on ABSU School Gate"
+            title="Center on ABSU School Gate"
+            onClick={() =>
+              mapRef.current?.easeTo({
+                center: [gateOrigin.lng, gateOrigin.lat],
+                zoom: 16.2,
+                duration: 450,
+              })
+            }
+            className="w-10 h-10 bg-white/95 hover:bg-white border border-slate-300 rounded-lg shadow-md flex items-center justify-center text-[#16A34A]"
+          >
+            <LocateFixed className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Zoom readout + Required Map Provider Attribution */}
+      {mapState !== 'error' && (
+        <div className="absolute bottom-1.5 left-1.5 right-1.5 z-10 flex items-center justify-between gap-2 pointer-events-none">
+          <span className="px-2 py-0.5 rounded bg-white/90 text-[10px] font-mono text-slate-700 shadow-sm border border-slate-200/80 shrink-0">
+            Zoom {currentZoom}x
+          </span>
+          <span className="px-2 py-0.5 rounded bg-white/90 text-[10px] text-slate-700 shadow-sm border border-slate-200/80 truncate">
+            {attributionText}
+          </span>
+        </div>
+      )}
     </div>
   );
 }
