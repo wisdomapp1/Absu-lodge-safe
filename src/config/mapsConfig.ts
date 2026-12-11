@@ -6,6 +6,7 @@ export interface MapTileProviderConfig {
   id: 'openfreemap';
   name: string;
   styleUrl: string;
+  maxCameraZoom: number;
   attributionText: string;
   requiresApiKey: boolean;
   costSummary: string;
@@ -16,7 +17,11 @@ export interface SatelliteTileProviderConfig {
   name: string;
   sourceId: 'esri-world-imagery';
   tileUrl: string;
+  tileSize: 256;
   maxNativeZoom: number;
+  maxCameraZoom: number;
+  verifiedSensorSummary: string;
+  verifiedSampleDate: string;
   attributionText: string;
   arcgisApiKeyConfigured: boolean;
   requiresCommercialApiKeyForProductionScale: boolean;
@@ -87,6 +92,16 @@ export function resolveArcGisSatelliteTileUrl(explicitKey?: string): {
 
 const resolvedSatellite = resolveArcGisSatelliteTileUrl();
 
+/**
+ * Verified directly against Esri World Imagery MapServer metadata & tilemap at ABSU Uturu
+ * (School Gate 5.827783, 7.395959 and ABSU Stadium 5.826681, 7.3958):
+ * - Server returns 256x256 JPEG tiles (not 512px)
+ * - Underlying sensor imagery is Vantor WorldView-2 0.5m (captured 2022-01-25)
+ * - MaxMapLevel = 18 (z=18 returns real tiles; z=19 returns tilemap [0] blank placeholder)
+ * - With 256px tiles, MapLibre computes tileZoom = round(cameraZoom + log2(512/256)) = round(cameraZoom + 1),
+ *   so cameraZoom 17.0 displays z=18 at exact 1:1 native clarity, while maxCameraZoom 21 lets users
+ *   freely digital-zoom closer by reusing cached z=18 tiles without fetching blank z=19+ tiles.
+ */
 export const SATELLITE_TILE_CONFIG: SatelliteTileProviderConfig = {
   id: 'esri-world-imagery',
   name: resolvedSatellite.arcgisApiKeyConfigured
@@ -94,9 +109,11 @@ export const SATELLITE_TILE_CONFIG: SatelliteTileProviderConfig = {
     : 'Esri World Imagery',
   sourceId: 'esri-world-imagery',
   tileUrl: resolvedSatellite.tileUrl,
-  // Verified against Uturu tiles: native Esri aerial imagery is available up to z=18
-  // (z=19 returns "Map data not yet available"); MapLibre cleanly overzooms z=18 up to z=19.
+  tileSize: 256,
   maxNativeZoom: 18,
+  maxCameraZoom: 21,
+  verifiedSensorSummary: 'WorldView-2 0.5m imagery (max genuine Esri tile zoom 18 at Uturu)',
+  verifiedSampleDate: '2022-01-25',
   attributionText:
     'Powered by Esri · Source: Esri, Vantor, Earthstar Geographics, GIS User Community · © OpenStreetMap contributors',
   arcgisApiKeyConfigured: resolvedSatellite.arcgisApiKeyConfigured,
@@ -107,10 +124,15 @@ export const MAP_TILE_CONFIG: MapTileProviderConfig = {
   id: 'openfreemap',
   name: 'OpenFreeMap (MapLibre Vector Tiles)',
   styleUrl: readOptionalViteEnv('VITE_MAP_STYLE_URL') || DEFAULT_OPENFREEMAP_STYLE_URL,
+  maxCameraZoom: 19,
   attributionText: '© OpenStreetMap contributors · © OpenMapTiles · OpenFreeMap',
   requiresApiKey: false,
   costSummary: 'Free public vector tiles ($0, no API key or billing card required)',
 };
+
+export function getMaxCameraZoomForLayer(layer: MapLayerMode): number {
+  return layer === 'satellite' ? SATELLITE_TILE_CONFIG.maxCameraZoom : MAP_TILE_CONFIG.maxCameraZoom;
+}
 
 export const GEOCODING_CONFIG: GeocodingProviderConfig = {
   primaryName: 'Uturu Local Gazetteer + Photon (Komoot)',
@@ -122,7 +144,7 @@ export const GEOCODING_CONFIG: GeocodingProviderConfig = {
 
 /**
  * Builds a genuine MapLibre Hybrid Satellite style:
- * - Base layer: real aerial/satellite photographs from Esri World Imagery (z0-z18, overzoomed to z19)
+ * - Base layer: real aerial/satellite photographs from Esri World Imagery (256px, z0-z18)
  * - Overlay: subtle semi-transparent road alignments + high-contrast road, campus, and place labels
  *   from OpenFreeMap OpenMapTiles vector tiles so agents and students see both compounds and street names.
  */
@@ -137,7 +159,7 @@ export function buildSatelliteHybridStyle(
       'esri-world-imagery': {
         type: 'raster',
         tiles: [tileUrl],
-        tileSize: 256,
+        tileSize: SATELLITE_TILE_CONFIG.tileSize,
         minzoom: 0,
         maxzoom: SATELLITE_TILE_CONFIG.maxNativeZoom,
         attribution: SATELLITE_TILE_CONFIG.attributionText,
@@ -161,7 +183,8 @@ export function buildSatelliteHybridStyle(
         source: 'esri-world-imagery',
         paint: {
           'raster-opacity': 1,
-          'raster-fade-duration': 200,
+          'raster-fade-duration': 150,
+          'raster-resampling': 'linear',
         },
       },
       {

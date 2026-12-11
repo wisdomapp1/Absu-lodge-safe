@@ -41,6 +41,7 @@ import {
   validateStorageFile,
 } from './src/domain/storage.ts';
 import { resolveServerAuthIdentity } from './src/domain/authRole.ts';
+import { canViewCommissionSplit, sanitizeBookingForViewer } from './src/domain/policies.ts';
 import {
   buildVerifiedPlatformPolicyBrief,
   canViewerAccessTicket,
@@ -367,12 +368,13 @@ async function startServer() {
     });
   });
 
-  // Backend validation for Supabase Storage uploads across the 5 existing buckets
+  // Backend validation for Supabase Storage uploads across existing buckets
   app.post('/api/storage/validate-upload', rateLimit(120), (req, res) => {
     const { fileName, mimeType, sizeBytes, kind } = req.body || {};
     const validKinds: UploadTargetKind[] = [
       'lodge_photo',
       'room_photo',
+      'room_video',
       'walkthrough_video',
       'road_photo',
       'road_video',
@@ -400,11 +402,34 @@ async function startServer() {
   });
 
   // Authoritative server-side kobo calculation for Direct Online Booking
-  app.post('/api/finance/calculate', rateLimit(120), (req, res) => {
+  app.post('/api/finance/calculate', rateLimit(120), async (req, res) => {
     try {
+      const actor = await resolveSupportActorFromRequest(req);
       const yearlyRentKobo = Number(req.body?.yearlyRentKobo);
       const breakdown = calculateDirectBookingBreakdown(yearlyRentKobo, serverSettings);
-      res.json({ breakdown, settings: serverSettings });
+      if (canViewCommissionSplit(actor.role)) {
+        res.json({ breakdown, settings: serverSettings });
+      } else {
+        res.json({
+          breakdown: {
+            yearlyRentKobo: breakdown.yearlyRentKobo,
+            agentCommissionKobo: breakdown.agentCommissionKobo,
+            inspectionFeeKobo: breakdown.inspectionFeeKobo,
+            infrastructureFeeKobo: breakdown.infrastructureFeeKobo,
+            totalBookingFeeKobo: breakdown.totalBookingFeeKobo,
+            totalPayableKobo: breakdown.totalPayableKobo,
+            processingFeeEstimateKobo: breakdown.processingFeeEstimateKobo,
+          },
+          settings: {
+            agentCommissionPct: serverSettings.agentCommissionPct,
+            inspectionFeeKobo: serverSettings.inspectionFeeKobo,
+            infrastructureFeeKobo: serverSettings.infrastructureFeeKobo,
+            reservationWindowMinutes: serverSettings.reservationWindowMinutes,
+            holdDurationHours: serverSettings.holdDurationHours,
+            paymentMode: serverSettings.paymentMode,
+          },
+        });
+      }
     } catch (err: any) {
       res.status(400).json({ error: err?.message || 'Invalid financial inputs.' });
     }
@@ -639,7 +664,7 @@ async function startServer() {
         if (psRes.ok && psData?.status) {
           return res.status(201).json({
             mode: 'paystack',
-            booking: newBooking,
+            booking: sanitizeBookingForViewer(newBooking, 'student'),
             amountKobo: breakdown.totalPayableKobo,
             metadata,
             accessCode: psData.data.access_code,
@@ -652,7 +677,7 @@ async function startServer() {
         mode: 'paystack_test_simulation',
         notice:
           'Test Mode Active: Paystack transaction simulated because PAYSTACK_SECRET_KEY is not configured in server secrets.',
-        booking: newBooking,
+        booking: sanitizeBookingForViewer(newBooking, 'student'),
         amountKobo: breakdown.totalPayableKobo,
         metadata,
       });
@@ -663,6 +688,7 @@ async function startServer() {
 
   // Server-side payment verification: unlocks Verified Landlord Bank Details ONLY after verification
   app.post('/api/payments/verify', rateLimit(60), async (req, res) => {
+    const actor = await resolveSupportActorFromRequest(req);
     const { bookingReference, outcome } = req.body || {};
     if (!bookingReference) {
       return res.status(400).json({ error: 'bookingReference is required.' });
@@ -674,7 +700,11 @@ async function startServer() {
     }
 
     if (booking.paymentStatus === 'Held' || booking.paymentStatus === 'Settled') {
-      return res.json({ verified: true, duplicate: true, booking });
+      return res.json({
+        verified: true,
+        duplicate: true,
+        booking: sanitizeBookingForViewer(booking, actor.role),
+      });
     }
 
     const now = new Date().toISOString();
@@ -691,9 +721,11 @@ async function startServer() {
           booking.paymentStatus = 'Failed';
           booking.paymentHoldStatus = 'failed';
           booking.updatedAt = now;
-          return res
-            .status(400)
-            .json({ verified: false, error: 'Paystack verification failed.', booking });
+          return res.status(400).json({
+            verified: false,
+            error: 'Paystack verification failed.',
+            booking: sanitizeBookingForViewer(booking, actor.role),
+          });
         }
       } catch (err: any) {
         return res
@@ -718,7 +750,7 @@ async function startServer() {
         status: 'failed',
         createdAt: now,
       });
-      return res.json({ verified: false, booking });
+      return res.json({ verified: false, booking: sanitizeBookingForViewer(booking, actor.role) });
     }
 
     const splitAt = computeSplitAtIso(now, serverSettings.holdDurationHours);
@@ -831,7 +863,7 @@ async function startServer() {
     return res.json({
       verified: true,
       duplicate: result.duplicate,
-      booking,
+      booking: sanitizeBookingForViewer(booking, actor.role),
       transaction: verifiedTransaction,
     });
   });
@@ -1345,13 +1377,13 @@ async function startServer() {
 
     const systemInstruction = [
       'You are "ABSU LodgeSafe Assistant", the official Customer Care AI for ABSU LodgeSafe (Abia State University, Uturu student accommodation marketplace).',
-      buildVerifiedPlatformPolicyBrief(serverSettings),
+      buildVerifiedPlatformPolicyBrief(serverSettings, actor.role),
       `CURRENT AUTHENTICATED ROLE SCOPE: ${getRoleDisplayLabel(actor.role)} (${actor.role}) | User: ${actor.fullName}`,
       scopedContext ? `SCOPED WORKSPACE CONTEXT:\n${scopedContext}` : '',
       'STRICT ROLE & PRIVACY RULES:',
-      '- Visitors/Guests: Only public marketplace rules and how-to guidance. Never expose any user records.',
-      '- Students: Can only reference their own scoped bookings/disputes/transactions provided above. NEVER reveal landlord bank account numbers (NUBANs), agent NINs, or other students\' records.',
-      '- Lodge Agents: Help with lodge uploads across the 5 Supabase Storage buckets (lodge-images, room-images, lodge-videos, road-media, property-documents), SUG approval pipeline, 40% Agent Fee, and locked landlord bank change rules. Never bypass SUG/admin approval.',
+      '- Visitors/Guests: Only public marketplace rules and how-to guidance. Never expose any user records, internal commission split ratios, or admin governance policies.',
+      '- Students: Can only reference their own scoped bookings/disputes/transactions provided above. NEVER reveal landlord bank account numbers (NUBANs) before booking unlock, agent NINs, internal commission split ratios (40%/35%/25%), or admin governance details.',
+      '- Lodge Agents: Help with lodge uploads across the 5 Supabase Storage buckets (lodge-images, room-images, lodge-videos, road-media, property-documents), SUG approval pipeline, 40% Agent Fee share rules, and locked landlord bank change rules. Never bypass SUG/admin approval.',
       '- SUG Administrators: Help with SUG dashboard, lodge approvals, 35% SUG share monitoring, agent invitations, complaints review, and SUG support queue. NEVER expose Technician-only webhook logs, server secrets, API keys, or non-SUG internal tickets.',
       '- Technicians / Super Admins: Full operational & diagnostics guidance. NEVER output secrets, API keys, or credentials.',
       'ESCALATION POLICY:',

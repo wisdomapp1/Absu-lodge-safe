@@ -30,12 +30,20 @@ test('exact welcome and escalation messages match required copy', () => {
   );
 });
 
-test('verified platform brief accurately reflects 10% Agent Fee split and ₦3,000 Inspection Fee', () => {
-  const brief = buildVerifiedPlatformPolicyBrief();
-  assert.match(brief, /10% Agent Fee/);
-  assert.match(brief, /40% Verified Agent, 35% ABSU SUG Treasury, 25% Technical Team/);
-  assert.match(brief, /₦3,000 Inspection\/Platform Fee/);
-  assert.match(brief, /Annual rent is NEVER paid to ABSU LodgeSafe or any agent/i);
+test('verified platform brief enforces role-scoped split isolation and accurate fees', () => {
+  const guestBrief = buildVerifiedPlatformPolicyBrief(undefined, 'guest');
+  assert.match(guestBrief, /10% Agent Fee/);
+  assert.match(guestBrief, /₦3,000 Inspection Fee/);
+  assert.doesNotMatch(guestBrief, /40%|35%|25%/);
+  assert.match(guestBrief, /Annual rent is NEVER paid to ABSU LodgeSafe or any agent/i);
+
+  const studentBrief = buildVerifiedPlatformPolicyBrief(undefined, 'student');
+  assert.doesNotMatch(studentBrief, /40%|35%|25%/);
+
+  const agentBrief = buildVerifiedPlatformPolicyBrief(undefined, 'agent');
+  assert.match(agentBrief, /10% Agent Fee/);
+  assert.match(agentBrief, /40% Verified Agent, 35% ABSU SUG Treasury, 25% Technical Team/);
+  assert.match(agentBrief, /₦3,000 Inspection Fee/);
 });
 
 test('sanitizeUserContextForAi redacts landlord bank NUBAN and enforces cross-user isolation', () => {

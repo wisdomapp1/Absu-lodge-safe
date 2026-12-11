@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React from 'react';
 import { Building2, MapPin, ShieldCheck, Star } from 'lucide-react';
 import {
   calculateDirectBookingBreakdown,
@@ -6,6 +6,7 @@ import {
   formatNairaFromKobo,
 } from '../domain/finance';
 import { PlatformSettings, PropertyListing } from '../domain/types';
+import { SignedStorageImage } from './SignedStorageMedia';
 
 interface LodgeCardProps {
   property: PropertyListing;
@@ -22,7 +23,9 @@ export function LodgeCard({
   agentVerified,
   onViewDetails,
 }: LodgeCardProps) {
-  const [imgError, setImgError] = useState(false);
+  const coverMedia =
+    property.media?.find((m) => m.type === 'image' && m.category === 'exterior') ||
+    property.media?.find((m) => m.type === 'image');
 
   const availableRoomsList = (property.rooms || []).filter((r) => r.status === 'Available');
   const availableCount =
@@ -45,20 +48,19 @@ export function LodgeCard({
   return (
     <article className="bg-white border border-slate-200 rounded-2xl overflow-hidden flex flex-col transition-transform duration-200 hover:-translate-y-0.5 hover:border-[#16A34A]/50">
       <div className="relative aspect-[4/3] bg-slate-100 overflow-hidden">
-        {!imgError && property.coverImageUrl ? (
-          <img
-            src={property.coverImageUrl}
-            alt={property.title}
-            referrerPolicy="no-referrer"
-            onError={() => setImgError(true)}
-            className="w-full h-full object-cover"
-          />
-        ) : (
-          <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-emerald-50 to-slate-100 text-emerald-900 p-4 text-center">
-            <Building2 className="w-8 h-8 mb-2 opacity-70" />
-            <span className="text-xs font-medium">{property.title}</span>
-          </div>
-        )}
+        <SignedStorageImage
+          src={property.coverImageUrl || coverMedia?.url}
+          storageBucket={coverMedia?.storageBucket}
+          storagePath={coverMedia?.storagePath}
+          alt={property.title}
+          className="w-full h-full object-cover"
+          fallback={
+            <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-emerald-50 to-slate-100 text-emerald-900 p-4 text-center">
+              <Building2 className="w-8 h-8 mb-2 opacity-70" />
+              <span className="text-xs font-medium">{property.title}</span>
+            </div>
+          }
+        />
       </div>
 
       <div className="p-5 flex flex-col flex-1 justify-between gap-4">
@@ -67,7 +69,7 @@ export function LodgeCard({
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500">
             <span className="font-medium text-slate-800">{property.locationArea}</span>
             <span aria-hidden="true">·</span>
-            <span>{property.category}</span>
+            <span>{property.accommodationType || property.category}</span>
             <span aria-hidden="true">·</span>
             <span className={isAvailable ? 'text-[#15803D] font-medium' : 'text-rose-700 font-medium'}>
               {isAvailable ? `${availableCount} Room${availableCount === 1 ? '' : 's'} Free` : 'Fully Taken'}

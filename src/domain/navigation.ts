@@ -1,4 +1,4 @@
-import { isSugAdminRole, isSuperAdminRole, UserRole } from './types';
+import { isSugAdminRole, isSuperAdminRole, type UserRole } from './types.ts';
 
 export type ActivePage =
   | 'home'
@@ -26,7 +26,7 @@ export type StudentSection =
   | 'profile'
   | 'support';
 
-export type AgentSection = 'lodges' | 'landlords' | 'alerts' | 'earnings' | 'profile' | 'support';
+export type AgentSection = 'lodges' | 'landlords' | 'alerts' | 'earnings' | 'policies' | 'profile' | 'support';
 
 export type SugSection =
   | 'overview'
@@ -34,6 +34,7 @@ export type SugSection =
   | 'lodges'
   | 'bookings'
   | 'disputes'
+  | 'policies_mgmt'
   | 'notifications'
   | 'announcements'
   | 'support';
@@ -48,6 +49,7 @@ export type TechSection =
   | 'lodges'
   | 'splits'
   | 'refunds'
+  | 'policies_mgmt'
   | 'support_inbox'
   | 'diagnostics';
 
@@ -67,6 +69,7 @@ export type DashboardSectionIconKey =
   | 'agents'
   | 'accounts'
   | 'disputes'
+  | 'policies'
   | 'announcements'
   | 'settings'
   | 'splits'
@@ -106,6 +109,7 @@ export const AGENT_SECTION_LABELS: Record<AgentSection, string> = {
   landlords: 'Landlords',
   alerts: 'Booking Alerts',
   earnings: 'My Earnings',
+  policies: 'Policies & Guidelines',
   profile: 'Profile',
   support: 'Support',
 };
@@ -116,6 +120,7 @@ export const SUG_SECTION_LABELS: Record<SugSection, string> = {
   lodges: 'Lodge Approval',
   bookings: 'Bookings & SUG 35%',
   disputes: 'Complaints Review',
+  policies_mgmt: 'Policy Management',
   notifications: 'Notifications',
   announcements: 'SUG Notices',
   support: 'Support Queue',
@@ -131,6 +136,7 @@ export const TECH_SECTION_LABELS: Record<TechSection, string> = {
   lodges: 'Lodges Audit',
   splits: '48h Splits',
   refunds: 'Refunds',
+  policies_mgmt: 'Policy Management',
   support_inbox: 'Customer Support Inbox',
   diagnostics: 'Webhooks, Notifs & Logs',
 };
@@ -162,6 +168,7 @@ const VALID_AGENT_SECTIONS = new Set<AgentSection>([
   'landlords',
   'alerts',
   'earnings',
+  'policies',
   'profile',
   'support',
 ]);
@@ -172,6 +179,7 @@ const VALID_SUG_SECTIONS = new Set<SugSection>([
   'lodges',
   'bookings',
   'disputes',
+  'policies_mgmt',
   'notifications',
   'announcements',
   'support',
@@ -187,6 +195,7 @@ const VALID_TECH_SECTIONS = new Set<TechSection>([
   'lodges',
   'splits',
   'refunds',
+  'policies_mgmt',
   'support_inbox',
   'diagnostics',
 ]);
@@ -254,6 +263,7 @@ export function getDashboardMenuForRole(
         badgeCount: unread > 0 ? unread : undefined,
       },
       { kind: 'section', page: 'agent-dashboard', section: 'earnings', label: 'My Earnings', iconKey: 'earnings' },
+      { kind: 'section', page: 'agent-dashboard', section: 'policies', label: 'Policies & Guidelines', iconKey: 'policies' },
       { kind: 'section', page: 'agent-dashboard', section: 'profile', label: 'Profile', iconKey: 'profile' },
       {
         kind: 'section',
@@ -286,6 +296,7 @@ export function getDashboardMenuForRole(
       { kind: 'section', page: 'tech-dashboard', section: 'settings', label: 'Platform Settings', iconKey: 'settings' },
       { kind: 'section', page: 'tech-dashboard', section: 'splits', label: '48h Splits', iconKey: 'splits' },
       { kind: 'section', page: 'tech-dashboard', section: 'refunds', label: 'Refunds', iconKey: 'refunds' },
+      { kind: 'section', page: 'tech-dashboard', section: 'policies_mgmt', label: 'Policy Management', iconKey: 'policies' },
       {
         kind: 'section',
         page: 'tech-dashboard',
@@ -314,6 +325,7 @@ export function getDashboardMenuForRole(
       },
       { kind: 'section', page: 'sug-dashboard', section: 'bookings', label: 'Bookings & SUG 35%', iconKey: 'bookings' },
       { kind: 'section', page: 'sug-dashboard', section: 'disputes', label: 'Complaints Review', iconKey: 'disputes' },
+      { kind: 'section', page: 'sug-dashboard', section: 'policies_mgmt', label: 'Policy Management', iconKey: 'policies' },
       {
         kind: 'section',
         page: 'sug-dashboard',

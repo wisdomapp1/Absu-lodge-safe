@@ -15,6 +15,16 @@ Deno.serve(async (req) => {
       return jsonResponse({ error: 'Valid invited admin session is required.' }, 401);
     }
 
+    const body = await req.json().catch(() => ({}));
+    const agreedPolicies = body?.agreedPolicies !== false && Boolean(body?.agreedPolicies ?? true);
+    const acceptedPolicyVersionIds: string[] = Array.isArray(body?.acceptedPolicyVersionIds)
+      ? body.acceptedPolicyVersionIds.map((v: unknown) => String(v || '').trim()).filter(Boolean)
+      : [];
+
+    if (body && Object.prototype.hasOwnProperty.call(body, 'agreedPolicies') && !agreedPolicies) {
+      return jsonResponse({ error: 'You must accept the mandatory Administrative Governance & Security Policies before activating your account.' }, 400);
+    }
+
     const supabase = getServiceClient();
     const nowIso = new Date().toISOString();
     const normalizedEmail = user.email.toLowerCase();
@@ -194,6 +204,36 @@ Deno.serve(async (req) => {
         password_setup_completed: true,
       },
     });
+
+    if (acceptedPolicyVersionIds.length > 0) {
+      const { data: vers } = await supabase
+        .from('policy_versions')
+        .select('id, policy_id, version_number')
+        .in('id', acceptedPolicyVersionIds)
+        .eq('status', 'published');
+      const polIds = Array.from(new Set((vers || []).map((v) => String(v.policy_id))));
+      const { data: docs } = polIds.length
+        ? await supabase.from('policy_documents').select('id, slug, title').in('id', polIds)
+        : { data: [] };
+      const docMap = new Map((docs || []).map((d) => [String(d.id), d]));
+      for (const v of vers || []) {
+        const doc = docMap.get(String(v.policy_id));
+        if (!doc) continue;
+        await supabase.from('policy_acceptances').insert({
+          user_id: user.id,
+          user_email_snapshot: normalizedEmail,
+          user_name_snapshot: invitation.full_name,
+          user_role: assignedRole,
+          policy_id: doc.id,
+          policy_slug: doc.slug,
+          policy_title: doc.title,
+          policy_version_id: v.id,
+          version_number: v.version_number,
+          acceptance_context: 'admin_onboarding',
+          related_entity_id: String(invitation.id),
+        });
+      }
+    }
 
     await supabase.from('audit_logs').insert({
       actor_id: user.id,

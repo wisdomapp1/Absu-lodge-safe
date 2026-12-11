@@ -244,19 +244,39 @@ export function countUnreadSupportForViewer(
   ).length;
 }
 
-export function buildVerifiedPlatformPolicyBrief(settings: PlatformSettings = DEFAULT_PLATFORM_SETTINGS): string {
-  const infraNaira = Math.round((settings.infrastructureFeeKobo + settings.inspectionFeeKobo) / 100);
-  return [
+export function buildVerifiedPlatformPolicyBrief(
+  settings: PlatformSettings = DEFAULT_PLATFORM_SETTINGS,
+  viewerRole: UserRole | 'guest' = 'guest'
+): string {
+  const inspectionNaira = Math.round((settings.infrastructureFeeKobo + settings.inspectionFeeKobo) / 100);
+  const canSeeInternalSplit =
+    viewerRole !== 'guest' && viewerRole !== 'student';
+
+  const lines = [
     'VERIFIED ABSU LODGESAFE PLATFORM FACTS (AUTHORITATIVE):',
     '1. Purpose: Official SUG-supervised student accommodation marketplace for Abia State University (ABSU), Uturu.',
-    '2. Zero Rent Collection Rule: Annual rent is NEVER paid to ABSU LodgeSafe or any agent. Verified Landlord Bank Details unlock in the Student Dashboard ONLY after Platform Charges succeed via Paystack.',
-    `3. Fees & Split: Online Platform Charges = ${settings.agentCommissionPct}% Agent Fee (split ${settings.agentSharePct}% Verified Agent, ${settings.sugSharePct}% ABSU SUG Treasury, ${settings.platformSharePct}% Technical Team) + ₦${infraNaira.toLocaleString('en-NG')} Inspection/Platform Fee (100% Platform Operating account).`,
+    '2. Zero Rent Collection Rule: Annual rent is NEVER paid to ABSU LodgeSafe or any agent. Verified Landlord Bank Details unlock in the Student Dashboard ONLY after booking charges succeed via Paystack.',
+    canSeeInternalSplit
+      ? `3. Fees & Split: Student online charges = ${settings.agentCommissionPct}% Agent Fee (internal allocation: ${settings.agentSharePct}% Verified Agent, ${settings.sugSharePct}% ABSU SUG Treasury, ${settings.platformSharePct}% Technical Team) + ₦${inspectionNaira.toLocaleString('en-NG')} Inspection Fee.`
+      : `3. Student-Facing Fees: Online booking charges = ${settings.agentCommissionPct}% Agent Fee + ₦${inspectionNaira.toLocaleString('en-NG')} Inspection Fee. Annual rent is paid directly to the verified landlord. NEVER disclose internal commission splits or revenue-sharing percentages to students or public visitors.`,
     `4. Room Lock & Confirmation: Selecting a room initiates a ${settings.reservationWindowMinutes}-minute atomic reservation lock. Submitting direct rent transfer proof pauses expiry in Rent Payment Verification while the landlord confirms via single-use tokenized link (or Super Admin fallback).`,
-    '5. 48-Hour Protection Hold & Refunds: Online Platform Charges enter a 48-hour hold window. Physical inspection is OPTIONAL. If misrepresentation, ghost agent, unavailable room, or non-authorization occurs, students can file a refund dispute inside My Bookings -> Refund Requests for SUG investigation and Super Admin Paystack refund.',
+    '5. 48-Hour Protection Hold & Refunds: Online booking charges enter a 48-hour protection hold window. Physical inspection is optional. If misrepresentation, ghost agent, unavailable room, or non-authorization occurs, students can file a refund dispute inside My Bookings -> Refund Requests for SUG investigation and Super Admin Paystack refund.',
     '6. Invitation-Only Roles: Students sign up via email/password + Nigerian WhatsApp number. Agents cannot self-register; they must be invited by SUG Admin or Super Admin via Supabase Auth invite and pass NIN/bank KYC verification. SUG Admins/Presidents and Technicians are strictly invited by Super Admin.',
-    '7. 5 Official Supabase Storage Buckets for Agents: lodge-images (public exterior photos), room-images (public room/bath/kitchen photos), lodge-videos (public walkthrough videos), road-media (public approach road photos/videos), property-documents (PRIVATE verification docs signed via Edge Function for agent & admins only).',
-    '8. Governance Boundaries: SUG Admins handle lodge approvals, road/media review, bookings/35% share monitoring, agent invitations, complaints review, and SUG-queue support. Only Super Admins/Technicians manage Paystack keys, fees/settings, 48h settlement splits, Paystack refund execution, landlord bank-change approvals, admin role governance, and system diagnostics.',
-  ].join('\n');
+  ];
+
+  if (canSeeInternalSplit) {
+    lines.push(
+      '7. 5 Official Supabase Storage Buckets for Agents: lodge-images (public exterior photos), room-images (public room/bath/kitchen photos), lodge-videos (public walkthrough videos), road-media (public approach road photos/videos), property-documents (PRIVATE verification docs signed via Edge Function for agent & admins only).'
+    );
+  }
+
+  if (isSugAdminRole(viewerRole) || isSuperAdminRole(viewerRole)) {
+    lines.push(
+      '8. Governance Boundaries: SUG Admins handle lodge approvals, road/media review, bookings & SUG 35% share monitoring, agent invitations, complaints review, and SUG-queue support. Only Super Admins/Technicians manage Paystack keys, fees/settings, 48h settlement splits, Paystack refund execution, landlord bank-change approvals, admin role governance, and system diagnostics.'
+    );
+  }
+
+  return lines.join('\n');
 }
 
 export function sanitizeUserContextForAi(params: {

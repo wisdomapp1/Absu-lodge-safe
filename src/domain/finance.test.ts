@@ -205,16 +205,17 @@ test('validates duplicate webhook protection, Google Maps deep link, media rules
   assert.equal(dup.logEntry.status, 'ignored_duplicate');
 
   assert.equal(validateMediaUpload({ name: 'room.jpg', type: 'image/jpeg', size: 1024 * 1024 }).valid, true);
+  assert.equal(validateMediaUpload({ name: 'room.avif', type: 'image/avif', size: 2 * 1024 * 1024 }).valid, true);
   assert.equal(validateMediaUpload({ name: 'tour.mp4', type: 'video/mp4', size: 10 * 1024 * 1024 }).valid, true);
   assert.equal(validateMediaUpload({ name: 'malware.exe', type: 'application/octet-stream', size: 100 }).valid, false);
 
-  assert.equal(validateLodgeMediaRequirements([{ type: 'image' }, { type: 'image' }]).valid, false);
+  assert.equal(validateLodgeMediaRequirements([{ type: 'image', category: 'exterior' }, { type: 'image', category: 'room' }]).valid, false);
   assert.equal(
     validateLodgeMediaRequirements([
-      { type: 'image' },
-      { type: 'image' },
-      { type: 'image' },
-      { type: 'video' },
+      { type: 'image', category: 'exterior' },
+      { type: 'image', category: 'room' },
+      { type: 'image', category: 'room' },
+      { type: 'video', category: 'room' },
     ]).valid,
     true
   );

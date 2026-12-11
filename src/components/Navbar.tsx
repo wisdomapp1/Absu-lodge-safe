@@ -7,6 +7,7 @@ import {
   ChevronUp,
   CreditCard,
   DollarSign,
+  FileText,
   Gavel,
   HelpCircle,
   Landmark,
@@ -65,6 +66,8 @@ function renderMenuIcon(iconKey: DashboardSectionIconKey) {
       return <UserCog className={cls} />;
     case 'disputes':
       return <Gavel className={cls} />;
+    case 'policies':
+      return <FileText className={cls} />;
     case 'announcements':
       return <Megaphone className={cls} />;
     case 'settings':

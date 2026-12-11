@@ -53,6 +53,7 @@ import {
 } from '../domain/validation';
 import { countUnreadSupportForViewer } from '../domain/support';
 import { AgentManagementPanel } from './AgentManagementPanel';
+import { PolicyManagementPanel } from './PolicyManagementPanel';
 import { SupportInboxPanel } from './SupportInboxPanel';
 
 const ADMIN_INVITE_FILTERS: { id: 'all' | AdminInvitationStatus; label: string }[] = [
@@ -2007,31 +2008,41 @@ export function TechAdminDashboard() {
                   className="border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
                 >
                   <div className="space-y-1.5">
-                    <p className="text-sm font-bold text-[#111827]">{p.title}</p>
+                    <p className="text-sm font-bold text-[#111827]">
+                      {p.title}{' '}
+                      <span className="text-xs font-normal text-slate-500">
+                        ({p.accommodationType || p.category})
+                      </span>
+                    </p>
                     <p className="text-slate-600">
                       Status: <strong>{p.lodgeStatus}</strong> · Agent: {p.agentName} · Landlord: {p.landlordName} ({p.landlordPhone}) · Rooms: {p.rooms?.length || p.availableRooms}
                     </p>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="inline-flex items-center gap-1 font-semibold text-[#15803D]">
-                        <Lock className="w-3 h-3" />
-                        <span>Docs:</span>
-                      </span>
-                      {p.propertyDocuments && p.propertyDocuments.length > 0 ? (
-                        p.propertyDocuments.map((doc) => (
-                          <button
-                            key={doc.id}
-                            type="button"
-                            onClick={() => void handleOpenPrivateDoc(doc.fileName, doc.storagePath)}
-                            className="inline-flex items-center gap-1 px-2 py-0.5 bg-emerald-50 border border-emerald-200 rounded font-medium text-[#111827] hover:border-[#16A34A]"
-                          >
-                            <FileText className="w-3 h-3 text-[#16A34A]" />
-                            <span>{doc.fileName}</span>
-                          </button>
-                        ))
-                      ) : (
-                        <span className="font-mono text-slate-500">{p.landlordAuthorizationDoc}</span>
-                      )}
-                    </div>
+                    {((p.propertyDocuments && p.propertyDocuments.length > 0) ||
+                      (p.landlordAuthorizationDoc &&
+                        p.landlordAuthorizationDoc !== 'Not Required' &&
+                        p.landlordAuthorizationDoc !== 'Signed_Landlord_Authorization.pdf')) && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="inline-flex items-center gap-1 font-semibold text-[#15803D]">
+                          <Lock className="w-3 h-3" />
+                          <span>Docs:</span>
+                        </span>
+                        {p.propertyDocuments && p.propertyDocuments.length > 0 ? (
+                          p.propertyDocuments.map((doc) => (
+                            <button
+                              key={doc.id}
+                              type="button"
+                              onClick={() => void handleOpenPrivateDoc(doc.fileName, doc.storagePath)}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 bg-emerald-50 border border-emerald-200 rounded font-medium text-[#111827] hover:border-[#16A34A]"
+                            >
+                              <FileText className="w-3 h-3 text-[#16A34A]" />
+                              <span>{doc.fileName}</span>
+                            </button>
+                          ))
+                        ) : (
+                          <span className="font-mono text-slate-500">{p.landlordAuthorizationDoc}</span>
+                        )}
+                      </div>
+                    )}
                   </div>
                   <button
                     type="button"
@@ -2430,6 +2441,8 @@ export function TechAdminDashboard() {
             </div>
           </div>
         )}
+
+        {tab === 'policies_mgmt' && <PolicyManagementPanel />}
 
         {tab === 'support_inbox' && <SupportInboxPanel mode="tech_central" />}
       </div>

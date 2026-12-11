@@ -26,16 +26,26 @@ export type {
   ServerAuthIdentity,
 };
 
+import { validateSupabaseAnonKeyForFrontend } from '../domain/storage';
+
 export const TARGET_SUPABASE_PROJECT_REF = 'jjidjcnyknoavmefrrpi';
 export const TARGET_SUPABASE_URL = `https://${TARGET_SUPABASE_PROJECT_REF}.supabase.co`;
 
+function cleanEnvValue(raw: unknown): string | undefined {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .trim();
+  return cleaned || undefined;
+}
+
 const envSupabaseUrl =
   typeof import.meta !== 'undefined' && import.meta.env
-    ? String(import.meta.env.VITE_SUPABASE_URL || '').trim() || undefined
+    ? cleanEnvValue(import.meta.env.VITE_SUPABASE_URL)
     : undefined;
 const envSupabaseAnonKey =
   typeof import.meta !== 'undefined' && import.meta.env
-    ? String(import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim() || undefined
+    ? cleanEnvValue(import.meta.env.VITE_SUPABASE_ANON_KEY)
     : undefined;
 const isProdEnv =
   typeof import.meta !== 'undefined' && Boolean(import.meta.env?.PROD);
@@ -64,18 +74,11 @@ const resolvedSupabaseUrl = isLikelyValidSupabaseUrl(envSupabaseUrl)
   ? ''
   : TARGET_SUPABASE_URL;
 
+const validatedAnonKeyResult = validateSupabaseAnonKeyForFrontend(envSupabaseAnonKey);
+const resolvedSupabaseAnonKey = validatedAnonKeyResult.cleanKey || '';
+
 function isLikelyValidAnonKey(key?: string): boolean {
-  if (!key) return false;
-  const trimmed = key.trim();
-  if (
-    trimmed.includes('YOUR_') ||
-    trimmed.includes('MY_') ||
-    trimmed.includes('PLACEHOLDER') ||
-    trimmed.length < 30
-  ) {
-    return false;
-  }
-  return trimmed.startsWith('eyJ') || trimmed.startsWith('sb_publishable_');
+  return validateSupabaseAnonKeyForFrontend(key).valid;
 }
 
 export function getSupabaseDiagnostics() {
@@ -119,7 +122,7 @@ export function getSupabasePublicConfig(): {
 } {
   return {
     url: resolvedSupabaseUrl,
-    anonKey: envSupabaseAnonKey?.trim() || '',
+    anonKey: resolvedSupabaseAnonKey,
     configured: isSupabaseConfigured(),
   };
 }
@@ -127,9 +130,9 @@ export function getSupabasePublicConfig(): {
 let cachedClient: SupabaseClient | null = null;
 
 export function getSupabaseClient(): SupabaseClient | null {
-  if (!isSupabaseConfigured()) return null;
+  if (!isSupabaseConfigured() || !resolvedSupabaseAnonKey) return null;
   if (!cachedClient) {
-    cachedClient = createClient(resolvedSupabaseUrl, envSupabaseAnonKey!, {
+    cachedClient = createClient(resolvedSupabaseUrl, resolvedSupabaseAnonKey, {
       auth: {
         persistSession: true,
         autoRefreshToken: true,

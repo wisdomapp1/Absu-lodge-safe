@@ -2,11 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   areCoordinatesNearlyIdentical,
+  buildGoogleMapsNavigationUrl,
+  buildGoogleMapsViewLocationUrl,
   buildGoogleStreetViewPanoramaUrl,
   buildOfficialGoogleMapsDirectionsUrl,
   calculateHaversineDistanceKm,
   calculateHaversineDistanceMeters,
   inferUturuLocationArea,
+  isDistinctLodgeEntranceCoordinate,
   isValidCoordinate,
   isWithinUturuArea,
   LEGACY_UNVERIFIED_GATE_COORDS,
@@ -101,29 +104,35 @@ test('infers Uturu neighborhood area automatically from address or map pin coord
   assert.equal(inferUturuLocationArea(null, 'Uturu Central Lodge'), 'Uturu');
 });
 
-test('requires at least 3 genuine photos including at least 1 approach-road photo for agent submission', () => {
-  const withoutRoad = validateLodgeMediaRequirements(
-    [
-      { type: 'image', category: 'exterior' },
-      { type: 'image', category: 'room' },
-      { type: 'image', category: 'bathroom' },
-    ],
-    { requireRoadImage: true }
-  );
-  assert.equal(withoutRoad.valid, false);
-  assert.equal(withoutRoad.roadImageCount, 0);
+test('requires 1 entrance photo, 2–4 room photos, and 1 room video for agent submission', () => {
+  const missingVideo = validateLodgeMediaRequirements([
+    { type: 'image', category: 'exterior' },
+    { type: 'image', category: 'room' },
+    { type: 'image', category: 'room' },
+  ]);
+  assert.equal(missingVideo.valid, false);
+  assert.equal(missingVideo.entrancePhotoCount, 1);
+  assert.equal(missingVideo.roomPhotoCount, 2);
+  assert.equal(missingVideo.videoCount, 0);
 
-  const withRoad = validateLodgeMediaRequirements(
-    [
-      { type: 'image', category: 'exterior' },
-      { type: 'image', category: 'room' },
-      { type: 'image', category: 'road' },
-    ],
-    { requireRoadImage: true }
-  );
-  assert.equal(withRoad.valid, true);
-  assert.equal(withRoad.imageCount, 3);
-  assert.equal(withRoad.roadImageCount, 1);
+  const tooFewRoomPhotos = validateLodgeMediaRequirements([
+    { type: 'image', category: 'exterior' },
+    { type: 'image', category: 'room' },
+    { type: 'video', category: 'room' },
+  ]);
+  assert.equal(tooFewRoomPhotos.valid, false);
+
+  const completeMedia = validateLodgeMediaRequirements([
+    { type: 'image', category: 'exterior' },
+    { type: 'image', category: 'room' },
+    { type: 'image', category: 'room' },
+    { type: 'video', category: 'room' },
+  ]);
+  assert.equal(completeMedia.valid, true);
+  assert.equal(completeMedia.imageCount, 3);
+  assert.equal(completeMedia.entrancePhotoCount, 1);
+  assert.equal(completeMedia.roomPhotoCount, 2);
+  assert.equal(completeMedia.videoCount, 1);
 });
 
 test('computes real Haversine straight-line distance & official Google Maps URLs across distinct lodges', () => {
@@ -171,4 +180,29 @@ test('computes real Haversine straight-line distance & official Google Maps URLs
   assert.equal(isValidCoordinate({ lat: 0, lng: 0 }), false);
   const resolved = resolveActiveGateOrigin(null);
   assert.equal(resolved.lat, VERIFIED_ABSU_MAIN_GATE.lat);
+});
+
+test('universal Google Maps view & directions URLs strictly use exact lodge coordinates and block missing/gate pins', () => {
+  const lodgePin = { lat: 5.827644, lng: 7.398424 };
+
+  const viewUrl = buildGoogleMapsViewLocationUrl(lodgePin);
+  assert.equal(
+    viewUrl,
+    'https://www.google.com/maps/search/?api=1&query=5.827644%2C7.398424'
+  );
+
+  const dirUrl = buildGoogleMapsNavigationUrl(lodgePin);
+  assert.equal(
+    dirUrl,
+    'https://www.google.com/maps/dir/?api=1&destination=5.827644%2C7.398424&travelmode=driving'
+  );
+
+  // Invalid, missing, outside-Uturu, or ABSU School Gate coordinates must never generate a misleading link
+  assert.equal(isDistinctLodgeEntranceCoordinate(null), false);
+  assert.equal(buildGoogleMapsViewLocationUrl({ lat: 0, lng: 0 }), null);
+  assert.equal(buildGoogleMapsNavigationUrl({ lat: 0, lng: 0 }), null);
+  assert.equal(buildGoogleMapsViewLocationUrl(VERIFIED_ABSU_MAIN_GATE), null);
+  assert.equal(buildGoogleMapsNavigationUrl(VERIFIED_ABSU_MAIN_GATE), null);
+  assert.equal(buildGoogleMapsViewLocationUrl(LEGACY_UNVERIFIED_GATE_COORDS), null);
+  assert.equal(buildGoogleMapsViewLocationUrl({ lat: 6.5244, lng: 3.3792 }), null); // Lagos
 });

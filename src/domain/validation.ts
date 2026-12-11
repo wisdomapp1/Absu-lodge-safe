@@ -5,10 +5,17 @@ import type {
   PaymentEventLog,
 } from './types.ts';
 
-export const ALLOWED_IMAGE_MIME_TYPES = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+export const ALLOWED_IMAGE_MIME_TYPES = [
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'image/avif',
+];
 export const ALLOWED_VIDEO_MIME_TYPES = ['video/mp4', 'video/quicktime', 'video/webm'];
-export const MAX_IMAGE_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB
-export const MAX_VIDEO_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB
+// Live Supabase Storage buckets have file_size_limit = NULL; do not enforce an arbitrary 50 MB app-level block.
+export const MAX_IMAGE_SIZE_BYTES: number | null = null;
+export const MAX_VIDEO_SIZE_BYTES: number | null = null;
 
 export const INSPECTION_TIME_SLOTS: InspectionTimeSlot[] = [
   'Morning: 9am–12pm',
@@ -30,23 +37,26 @@ export function validateMediaUpload(file: {
   const mime = file.type.toLowerCase();
   const ext = file.name.split('.').pop()?.toLowerCase() || '';
 
-  if (ALLOWED_IMAGE_MIME_TYPES.includes(mime) || ['jpg', 'jpeg', 'png', 'webp'].includes(ext)) {
-    if (file.size > MAX_IMAGE_SIZE_BYTES) {
-      return { valid: false, error: `${file.name} exceeds 5 MB image limit.` };
+  if (
+    ALLOWED_IMAGE_MIME_TYPES.includes(mime) ||
+    ['jpg', 'jpeg', 'png', 'webp', 'avif'].includes(ext)
+  ) {
+    if (file.size <= 0) {
+      return { valid: false, error: `${file.name} is empty.` };
     }
     return { valid: true, kind: 'image' };
   }
 
   if (ALLOWED_VIDEO_MIME_TYPES.includes(mime) || ['mp4', 'mov', 'webm'].includes(ext)) {
-    if (file.size > MAX_VIDEO_SIZE_BYTES) {
-      return { valid: false, error: `${file.name} exceeds 25 MB video limit.` };
+    if (file.size <= 0) {
+      return { valid: false, error: `${file.name} is empty.` };
     }
     return { valid: true, kind: 'video' };
   }
 
   return {
     valid: false,
-    error: `Unsupported file type for ${file.name}. Allowed formats: JPG, JPEG, PNG, WebP, MP4, MOV, WebM.`,
+    error: `Unsupported file type for ${file.name}. Allowed formats: JPG, JPEG, PNG, WebP, AVIF, MP4, MOV, WebM.`,
   };
 }
 
@@ -253,48 +263,111 @@ export function validateInspectionContact(input: {
   return { valid: true };
 }
 
+export function validateLodgeTypeText(value: string): {
+  valid: boolean;
+  normalized: string;
+  error?: string;
+} {
+  const normalized = value.trim().replace(/\s+/g, ' ');
+  if (!normalized || normalized.length < 2) {
+    return {
+      valid: false,
+      normalized,
+      error: 'Please enter the lodge type (for example: Self Contain, Studio Room, or 2-Bedroom Flat).',
+    };
+  }
+  if (normalized.length > 80) {
+    return {
+      valid: false,
+      normalized,
+      error: 'Lodge type must be 80 characters or fewer.',
+    };
+  }
+  return { valid: true, normalized };
+}
+
 export function validateLodgeMediaRequirements(
   media: { type: 'image' | 'video'; category?: string }[],
-  options?: { requireRoadImage?: boolean }
+  _options?: { requireRoadImage?: boolean }
 ): {
   valid: boolean;
   imageCount: number;
+  entrancePhotoCount: number;
+  roomPhotoCount: number;
   roadImageCount: number;
   videoCount: number;
   error?: string;
 } {
-  const imageCount = media.filter((m) => m.type === 'image').length;
-  const roadImageCount = media.filter((m) => m.type === 'image' && m.category === 'road').length;
-  const videoCount = media.filter((m) => m.type === 'video').length;
+  const entrancePhotoCount = media.filter(
+    (m) => m.type === 'image' && m.category === 'exterior'
+  ).length;
+  const roomPhotoCount = media.filter(
+    (m) =>
+      m.type === 'image' &&
+      m.category !== 'exterior' &&
+      m.category !== 'road'
+  ).length;
+  const roadImageCount = media.filter(
+    (m) => m.type === 'image' && m.category === 'road'
+  ).length;
+  const imageCount = entrancePhotoCount + roomPhotoCount;
+  const videoCount = media.filter(
+    (m) => m.type === 'video' && m.category !== 'road'
+  ).length;
 
-  if (imageCount < 3 || imageCount > 18) {
+  if (entrancePhotoCount !== 1) {
     return {
       valid: false,
       imageCount,
+      entrancePhotoCount,
+      roomPhotoCount,
       roadImageCount,
       videoCount,
-      error: `Please upload at least 3 genuine photographs (max 18; currently ${imageCount} uploaded).`,
+      error:
+        entrancePhotoCount === 0
+          ? 'Please upload 1 Lodge Entrance Photo before submitting.'
+          : `Only 1 Lodge Entrance Photo is allowed (currently ${entrancePhotoCount}).`,
     };
   }
-  if (options?.requireRoadImage && roadImageCount < 1) {
+
+  if (roomPhotoCount < 2 || roomPhotoCount > 4) {
     return {
       valid: false,
       imageCount,
+      entrancePhotoCount,
+      roomPhotoCount,
       roadImageCount,
       videoCount,
-      error: 'Please upload at least 1 clear approach-road photograph (road-media) so students can inspect road access before booking.',
+      error:
+        roomPhotoCount < 2
+          ? `Please upload between 2 and 4 Room Photos (currently ${roomPhotoCount} uploaded).`
+          : `Maximum 4 Room Photos allowed (currently ${roomPhotoCount} uploaded).`,
     };
   }
-  if (videoCount > 4) {
+
+  if (videoCount !== 1) {
     return {
       valid: false,
       imageCount,
+      entrancePhotoCount,
+      roomPhotoCount,
       roadImageCount,
       videoCount,
-      error: `Maximum 4 walkthrough/road videos allowed (currently ${videoCount} uploaded).`,
+      error:
+        videoCount === 0
+          ? 'Please upload 1 Room Interior Video before submitting.'
+          : `Only 1 Room Interior Video is allowed (currently ${videoCount}).`,
     };
   }
-  return { valid: true, imageCount, roadImageCount, videoCount };
+
+  return {
+    valid: true,
+    imageCount,
+    entrancePhotoCount,
+    roomPhotoCount,
+    roadImageCount,
+    videoCount,
+  };
 }
 
 export function isInspectionConfirmationEligible(

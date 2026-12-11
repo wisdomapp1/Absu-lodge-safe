@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { useMarketplace } from '../context/MarketplaceContext';
+import { getMandatoryPoliciesForContext } from '../domain/policies';
 import {
   validateEmailAddress,
   validateNigerianWhatsApp,
@@ -40,6 +41,8 @@ export function AuthModal() {
     registerStudentAccount,
     resendStudentVerificationEmail,
     logoutUser,
+    policies,
+    openPoliciesPage,
   } = useMarketplace();
 
   const [tab, setTab] = useState<'signin' | 'student-reg' | 'agent-signin'>('signin');
@@ -67,8 +70,14 @@ export function AuthModal() {
   const [showStuPw, setShowStuPw] = useState(false);
   const [stuRegError, setStuRegError] = useState<string | null>(null);
   const [stuRegLoading, setStuRegLoading] = useState(false);
+  const [stuAgreedPolicies, setStuAgreedPolicies] = useState(false);
   const [resendLoading, setResendLoading] = useState(false);
   const [resendInfo, setResendInfo] = useState<string | null>(null);
+
+  const mandatorySignupPolicies = React.useMemo(
+    () => getMandatoryPoliciesForContext(policies, 'student_signup', 'student'),
+    [policies]
+  );
 
   // Agent Sign In Form (Invitation Only)
   const [agentEmail, setAgentEmail] = useState('');
@@ -124,6 +133,14 @@ export function AuthModal() {
       setStuRegError(matchCheck.error || 'Passwords do not match.');
       return;
     }
+    if (!stuAgreedPolicies) {
+      setStuRegError('You must review and agree to the mandatory ABSU LodgeSafe policies to register.');
+      return;
+    }
+
+    const acceptedPolicyVersionIds = mandatorySignupPolicies
+      .map((p) => p.publishedVersion?.versionId)
+      .filter((id): id is string => Boolean(id));
 
     setStuRegLoading(true);
     const res = await registerStudentAccount({
@@ -132,6 +149,7 @@ export function AuthModal() {
       whatsappNumber: stuWhatsapp,
       password: stuPassword,
       confirmPassword: stuConfirmPassword,
+      acceptedPolicyVersionIds,
     });
     setStuRegLoading(false);
 
@@ -146,6 +164,7 @@ export function AuthModal() {
       setStuWhatsapp('');
       setStuPassword('');
       setStuConfirmPassword('');
+      setStuAgreedPolicies(false);
     }
   };
 
@@ -691,6 +710,53 @@ export function AuthModal() {
                     </div>
                   </div>
 
+                  <div className="bg-slate-50 border border-slate-200 rounded-xl p-3">
+                    <label className="flex items-start gap-2.5 cursor-pointer">
+                      <input
+                        id="stu-reg-policies"
+                        type="checkbox"
+                        checked={stuAgreedPolicies}
+                        onChange={(e) => {
+                          setStuAgreedPolicies(e.target.checked);
+                          if (stuRegError) setStuRegError(null);
+                        }}
+                        className="mt-0.5 w-4 h-4 accent-[#16A34A]"
+                      />
+                      <span className="text-xs text-slate-700 leading-relaxed">
+                        I have read and agree to the{' '}
+                        {mandatorySignupPolicies.length > 0 ? (
+                          mandatorySignupPolicies.map((p, idx) => (
+                            <React.Fragment key={p.document.policyId}>
+                              {idx > 0 && (idx === mandatorySignupPolicies.length - 1 ? ', and ' : ', ')}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setAuthModalOpen(false);
+                                  openPoliciesPage(p.document.slug);
+                                }}
+                                className="font-semibold text-[#15803D] underline hover:text-[#16A34A]"
+                              >
+                                {p.document.title} (v{p.publishedVersion?.versionNumber || '1.0.0'})
+                              </button>
+                            </React.Fragment>
+                          ))
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAuthModalOpen(false);
+                              openPoliciesPage('terms-and-conditions');
+                            }}
+                            className="font-semibold text-[#15803D] underline hover:text-[#16A34A]"
+                          >
+                            ABSU LodgeSafe Terms &amp; Policies
+                          </button>
+                        )}
+                        . <span className="text-rose-600">*</span>
+                      </span>
+                    </label>
+                  </div>
+
                   {stuRegError && (
                     <div className="bg-rose-50 border border-rose-200 rounded-xl p-3 text-xs text-rose-800 flex items-start gap-2">
                       <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
@@ -714,8 +780,8 @@ export function AuthModal() {
 
                   <button
                     type="submit"
-                    disabled={stuRegLoading}
-                    className="w-full min-h-[48px] py-3 bg-[#16A34A] hover:bg-[#15803D] text-white text-sm font-bold rounded-xl disabled:opacity-60"
+                    disabled={stuRegLoading || !stuAgreedPolicies}
+                    className="w-full min-h-[48px] py-3 bg-[#16A34A] hover:bg-[#15803D] text-white text-sm font-bold rounded-xl disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     {stuRegLoading ? 'Creating Student Account...' : 'Create Student Account'}
                   </button>

@@ -23,12 +23,13 @@ import {
 import { useMarketplace } from '../context/MarketplaceContext';
 import { calculateDirectBookingBreakdown, formatNairaFromKobo } from '../domain/finance';
 import { resolveActiveGateOrigin } from '../domain/maps';
-import { MediaCategory } from '../domain/types';
+import { MediaCategory, StorageBucketName } from '../domain/types';
 import { LodgeDirectionsAndStreetView } from './GoogleMapsLodgeExperience';
+import { SignedStorageImage, SignedStorageVideo } from './SignedStorageMedia';
 
 const GALLERY_CATEGORIES: { id: 'all' | MediaCategory; label: string }[] = [
   { id: 'all', label: 'All Photos' },
-  { id: 'exterior', label: 'Lodge Exterior' },
+  { id: 'exterior', label: 'Lodge Entrance' },
   { id: 'room', label: 'Rooms' },
   { id: 'road', label: 'Approach Road' },
   { id: 'kitchen', label: 'Kitchen' },
@@ -61,7 +62,12 @@ export function LodgeDetailsView() {
   const [selectedRoomId, setSelectedRoomId] = useState<string>('');
   const [reserving, setReserving] = useState(false);
   const [showVideoModal, setShowVideoModal] = useState(false);
-  const [enlargedGalleryUrl, setEnlargedGalleryUrl] = useState<{ url: string; caption: string } | null>(null);
+  const [enlargedGalleryUrl, setEnlargedGalleryUrl] = useState<{
+    url: string;
+    caption: string;
+    storageBucket?: StorageBucketName;
+    storagePath?: string;
+  } | null>(null);
   const [reportTarget, setReportTarget] = useState<'property' | 'agent' | null>(null);
   const [reportReason, setReportReason] = useState('');
   const [reviewRating, setReviewRating] = useState(5);
@@ -155,7 +161,10 @@ export function LodgeDetailsView() {
   );
 
   const safePhotoIdx = Math.min(activePhotoIndex, Math.max(0, photos.length - 1));
-  const currentImage = photos[safePhotoIdx]?.url || property.coverImageUrl;
+  const currentMedia = photos[safePhotoIdx];
+  const currentImage = currentMedia?.url || property.coverImageUrl;
+  const videoMedia = propertyMedia.find((m) => m.type === 'video');
+  const hasVideo = Boolean(property.videoTourUrl || videoMedia);
 
   const availableRoomsCount =
     rooms.length > 0 ? rooms.filter((r) => r.status === 'Available').length : property.availableRooms;
@@ -267,7 +276,7 @@ export function LodgeDetailsView() {
             <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
               <span className="font-semibold text-[#111827]">{property.locationArea}, Uturu</span>
               <span aria-hidden="true">·</span>
-              <span>{property.category}</span>
+              <span>{property.accommodationType || property.category}</span>
               <span aria-hidden="true">·</span>
               <span>{availableRoomsCount} room{availableRoomsCount === 1 ? '' : 's'} available</span>
               <span aria-hidden="true">·</span>
@@ -355,27 +364,38 @@ export function LodgeDetailsView() {
                 onTouchEnd={handleTouchEnd}
                 className="relative aspect-[16/10] bg-slate-100 rounded-2xl overflow-hidden border border-slate-200 select-none"
               >
-                {currentImage ? (
+                {(currentImage || currentMedia?.storagePath) ? (
                   <>
-                    <img
+                    <SignedStorageImage
                       src={currentImage}
+                      storageBucket={currentMedia?.storageBucket}
+                      storagePath={currentMedia?.storagePath}
                       alt={property.title}
-                      referrerPolicy="no-referrer"
                       onClick={() =>
                         setEnlargedGalleryUrl({
-                          url: currentImage,
-                          caption: photos[safePhotoIdx]?.caption || property.title,
+                          url: currentImage || '',
+                          caption: currentMedia?.caption || property.title,
+                          storageBucket: currentMedia?.storageBucket,
+                          storagePath: currentMedia?.storagePath,
                         })
                       }
                       className="w-full h-full object-cover cursor-zoom-in"
+                      fallback={
+                        <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-emerald-50 to-slate-100 text-emerald-900 p-6 text-center">
+                          <Building2 className="w-10 h-10 mb-2 opacity-70" />
+                          <span className="text-sm font-medium">{property.title}</span>
+                        </div>
+                      }
                     />
                     <button
                       type="button"
                       aria-label="Enlarge photo"
                       onClick={() =>
                         setEnlargedGalleryUrl({
-                          url: currentImage,
-                          caption: photos[safePhotoIdx]?.caption || property.title,
+                          url: currentImage || '',
+                          caption: currentMedia?.caption || property.title,
+                          storageBucket: currentMedia?.storageBucket,
+                          storagePath: currentMedia?.storagePath,
                         })
                       }
                       className="absolute top-3 right-3 inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-black/65 hover:bg-black/85 text-white text-xs font-medium rounded-lg transition-colors"
@@ -416,14 +436,14 @@ export function LodgeDetailsView() {
                   </>
                 )}
 
-                {property.videoTourUrl && (
+                {hasVideo && (
                   <button
                     type="button"
                     onClick={() => setShowVideoModal(true)}
                     className="absolute bottom-4 right-4 inline-flex items-center gap-2 px-4 py-2.5 bg-[#111827]/90 text-white text-xs font-semibold rounded-xl hover:bg-[#111827]"
                   >
                     <Play className="w-3.5 h-3.5" />
-                    <span>Watch Video Walkthrough</span>
+                    <span>Watch Room Video</span>
                   </button>
                 )}
               </div>
@@ -439,10 +459,11 @@ export function LodgeDetailsView() {
                         safePhotoIdx === idx ? 'border-[#16A34A]' : 'border-slate-200'
                       }`}
                     >
-                      <img
+                      <SignedStorageImage
                         src={m.url}
+                        storageBucket={m.storageBucket}
+                        storagePath={m.storagePath}
                         alt={m.caption}
-                        referrerPolicy="no-referrer"
                         className="w-full h-full object-cover"
                       />
                       {m.roomNumber && (
@@ -725,7 +746,9 @@ export function LodgeDetailsView() {
                   Direct Online Booking Breakdown
                 </p>
                 <h2 className="text-lg font-display font-bold text-[#111827] mt-1">
-                  {selectedRoom ? `${selectedRoom.roomNumber} · ${selectedRoom.roomType}` : property.category}
+                  {selectedRoom
+                    ? `${selectedRoom.roomNumber} · ${selectedRoom.roomType}`
+                    : property.accommodationType || property.category}
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
                   Pay Platform Charges now to unlock Verified Landlord Bank Details.
@@ -872,10 +895,11 @@ export function LodgeDetailsView() {
               </button>
             </div>
             <div className="bg-black flex items-center justify-center max-h-[80vh]">
-              <img
+              <SignedStorageImage
                 src={enlargedGalleryUrl.url}
+                storageBucket={enlargedGalleryUrl.storageBucket}
+                storagePath={enlargedGalleryUrl.storagePath}
                 alt={enlargedGalleryUrl.caption}
-                referrerPolicy="no-referrer"
                 className="max-h-[80vh] w-auto max-w-full object-contain"
               />
             </div>
@@ -889,7 +913,7 @@ export function LodgeDetailsView() {
           <div className="bg-white rounded-2xl max-w-2xl w-full overflow-hidden border border-slate-200">
             <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
               <h3 className="text-base font-display font-bold text-[#111827]">
-                Video Walkthrough — {property.title}
+                Room Video — {property.title}
               </h3>
               <button
                 type="button"
@@ -900,34 +924,26 @@ export function LodgeDetailsView() {
               </button>
             </div>
             <div className="p-5 space-y-4">
-              {property.videoTourUrl &&
-              (property.videoTourUrl.startsWith('blob:') ||
-                property.videoTourUrl.startsWith('http') ||
-                property.videoTourUrl.startsWith('data:')) ? (
-                <video
-                  controls
-                  autoPlay
-                  playsInline
-                  src={property.videoTourUrl}
-                  className="w-full aspect-video bg-black rounded-xl"
-                />
-              ) : (
-                <div className="relative aspect-video bg-slate-900 rounded-xl overflow-hidden flex flex-col items-center justify-center text-white p-6 text-center">
-                  <img
-                    src={property.coverImageUrl}
-                    alt="Video tour preview frame"
-                    referrerPolicy="no-referrer"
-                    className="absolute inset-0 w-full h-full object-cover opacity-35"
-                  />
-                  <div className="relative z-10 space-y-2 max-w-md">
-                    <Play className="w-10 h-10 mx-auto text-[#16A34A]" />
-                    <p className="text-sm font-semibold">MP4 Walkthrough Preview</p>
-                    <p className="text-xs text-slate-200">
-                      Walkthrough videos uploaded by agents stream directly from verified ABSU LodgeSafe Supabase Storage (`lodge-videos`).
-                    </p>
+              <SignedStorageVideo
+                controls
+                autoPlay
+                playsInline
+                src={property.videoTourUrl || videoMedia?.url}
+                storageBucket={videoMedia?.storageBucket}
+                storagePath={videoMedia?.storagePath}
+                className="w-full aspect-video bg-black rounded-xl"
+                fallback={
+                  <div className="relative aspect-video bg-slate-900 rounded-xl overflow-hidden flex flex-col items-center justify-center text-white p-6 text-center">
+                    <div className="relative z-10 space-y-2 max-w-md">
+                      <Play className="w-10 h-10 mx-auto text-[#16A34A]" />
+                      <p className="text-sm font-semibold">Room Video Unavailable</p>
+                      <p className="text-xs text-slate-200">
+                        Room videos uploaded by agents stream securely via signed URLs from ABSU LodgeSafe private storage.
+                      </p>
+                    </div>
                   </div>
-                </div>
-              )}
+                }
+              />
             </div>
           </div>
         </div>

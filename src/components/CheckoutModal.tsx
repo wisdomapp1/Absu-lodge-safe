@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  BookOpen,
   Building2,
   CheckCircle2,
   Clock,
@@ -16,6 +17,10 @@ import {
 } from 'lucide-react';
 import { useMarketplace } from '../context/MarketplaceContext';
 import { calculateDirectBookingBreakdown, formatNairaFromKobo } from '../domain/finance';
+import {
+  getMandatoryPoliciesForContext,
+  PolicyWithVersions,
+} from '../domain/policies';
 import { BookingRecord } from '../domain/types';
 import {
   buildStudentToAgentWhatsAppLink,
@@ -51,6 +56,8 @@ export function CheckoutModal() {
     settings,
     currentUser,
     agents,
+    policies,
+    openPoliciesPage,
     initializeAndVerifyBooking,
     submitDirectRentPaymentReport,
     navigateToDashboardSection,
@@ -61,11 +68,17 @@ export function CheckoutModal() {
 
   const [step, setStep] = useState<CheckoutStep>('policy');
   const [agreedPolicy, setAgreedPolicy] = useState(false);
+  const [previewPolicy, setPreviewPolicy] = useState<PolicyWithVersions | null>(null);
   const [inspectionRequested, setInspectionRequested] = useState(false);
   const [preferredDate, setPreferredDate] = useState(todayIso);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [countdownLabel, setCountdownLabel] = useState('30:00');
+
+  const mandatoryBookingPolicies = React.useMemo(
+    () => getMandatoryPoliciesForContext(policies, 'booking_checkout', 'student'),
+    [policies]
+  );
 
   // Step 3: Unlocked Landlord Bank & Transfer Proof State
   const [paidBooking, setPaidBooking] = useState<BookingRecord | null>(null);
@@ -137,6 +150,10 @@ export function CheckoutModal() {
     outcome: 'success' | 'fail',
     paystackReference?: string
   ) => {
+    const acceptedPolicyVersionIds = mandatoryBookingPolicies
+      .map((p) => p.publishedVersion?.versionId)
+      .filter((id): id is string => Boolean(id));
+
     setErrorMsg(null);
     setSubmitting(true);
     const res = await initializeAndVerifyBooking({
@@ -146,6 +163,7 @@ export function CheckoutModal() {
       inspectionRequested,
       inspectionDate: preferredDate || todayIso,
       agreedPolicy,
+      acceptedPolicyVersionIds,
       outcome,
       paystackReference,
     });
@@ -256,11 +274,9 @@ export function CheckoutModal() {
       `Status: ${bk.status} (${bk.paymentStatus})`,
       '--------------------------------------------------------------',
       `Agent Fee (${settings.agentCommissionPct}%): ${formatNairaFromKobo(bk.breakdown.agentCommissionKobo)}`,
-      `  -> Agent Share (40%): ${formatNairaFromKobo(bk.breakdown.agentEarningsKobo)}`,
-      `  -> ABSU SUG Share (35%): ${formatNairaFromKobo(bk.breakdown.sugAllocationKobo)}`,
-      `  -> Tech Team Share (25%): ${formatNairaFromKobo(bk.breakdown.platformAgentShareKobo)}`,
-      `Inspection Fee (100% Platform): ${formatNairaFromKobo(bk.breakdown.infrastructureFeeKobo + bk.breakdown.inspectionFeeKobo)}`,
-      `TOTAL PLATFORM CHARGES PAID ONLINE: ${formatNairaFromKobo(bk.breakdown.totalPayableKobo)}`,
+      `Inspection Fee: ${formatNairaFromKobo(bk.breakdown.infrastructureFeeKobo + bk.breakdown.inspectionFeeKobo)}`,
+      `TOTAL BOOKING FEES PAID ONLINE: ${formatNairaFromKobo(bk.breakdown.totalPayableKobo)}`,
+      `Annual Rent Payable Direct to Landlord: ${formatNairaFromKobo(bk.breakdown.yearlyRentKobo)}`,
       `Paystack Reference: ${bk.paystackReference || bk.bookingReference}`,
     ].join('\n');
     const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
@@ -409,8 +425,37 @@ export function CheckoutModal() {
                   onChange={(e) => setAgreedPolicy(e.target.checked)}
                   className="mt-0.5 w-4 h-4 accent-[#16A34A]"
                 />
-                <span className="text-xs sm:text-sm font-semibold text-[#111827]">
-                  I understand I am paying ONLY Platform Charges now, and will transfer Annual Rent directly to the unlocked Verified Landlord Bank Account.
+                <span className="text-xs sm:text-sm font-semibold text-[#111827] leading-relaxed">
+                  I understand I am paying ONLY the Agent Fee &amp; Inspection Fee now, will transfer Annual Rent directly to the unlocked Verified Landlord Bank Account, and agree to{' '}
+                  {mandatoryBookingPolicies.length > 0 ? (
+                    mandatoryBookingPolicies.map((p, idx) => (
+                      <React.Fragment key={p.document.policyId}>
+                        {idx > 0 && (idx === mandatoryBookingPolicies.length - 1 ? ', and ' : ', ')}
+                        <button
+                          type="button"
+                          onClick={(ev) => {
+                            ev.preventDefault();
+                            setPreviewPolicy(p);
+                          }}
+                          className="text-[#15803D] underline hover:text-[#16A34A]"
+                        >
+                          {p.document.title} (v{p.publishedVersion?.versionNumber || '1.0.0'})
+                        </button>
+                      </React.Fragment>
+                    ))
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={(ev) => {
+                        ev.preventDefault();
+                        openPoliciesPage('student-booking-and-payment-policy');
+                      }}
+                      className="text-[#15803D] underline hover:text-[#16A34A]"
+                    >
+                      ABSU LodgeSafe Booking &amp; Refund Policies
+                    </button>
+                  )}
+                  .
                 </span>
               </label>
 
@@ -836,6 +881,78 @@ export function CheckoutModal() {
           </div>
         )}
       </div>
+
+      {previewPolicy?.publishedVersion && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-[60] bg-black/70 flex items-center justify-center p-4"
+        >
+          <div className="bg-white rounded-2xl max-w-2xl w-full max-h-[85vh] flex flex-col border border-slate-200 shadow-2xl overflow-hidden text-[#111827]">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <BookOpen className="w-4 h-4 text-[#16A34A]" />
+                <div>
+                  <h3 className="text-sm font-display font-bold text-[#111827]">
+                    {previewPolicy.document.title}
+                  </h3>
+                  <p className="text-[11px] font-mono text-slate-500">
+                    Version {previewPolicy.publishedVersion.versionNumber} · Effective {previewPolicy.publishedVersion.effectiveDate}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPreviewPolicy(null)}
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100"
+                aria-label="Close policy preview"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 overflow-y-auto space-y-4 text-xs text-slate-700 leading-relaxed">
+              {previewPolicy.publishedVersion.sections.map((sec) => (
+                <div key={sec.id} className="space-y-1.5">
+                  <h4 className="text-sm font-bold text-[#111827]">
+                    {sec.number}. {sec.heading}
+                  </h4>
+                  {sec.paragraphs.map((p, i) => (
+                    <p key={i}>{p}</p>
+                  ))}
+                  {sec.bullets && sec.bullets.length > 0 && (
+                    <ul className="list-disc pl-5 space-y-1">
+                      {sec.bullets.map((b, i) => (
+                        <li key={i}>{b}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              ))}
+            </div>
+            <div className="px-5 py-3 border-t border-slate-200 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const slug = previewPolicy.document.slug;
+                  setPreviewPolicy(null);
+                  setCheckoutProperty(null);
+                  openPoliciesPage(slug);
+                }}
+                className="px-3.5 py-2 text-xs font-semibold text-[#15803D] border border-emerald-300 rounded-xl hover:bg-emerald-50"
+              >
+                Open Policy Centre
+              </button>
+              <button
+                type="button"
+                onClick={() => setPreviewPolicy(null)}
+                className="px-4 py-2 text-xs font-bold bg-[#16A34A] text-white rounded-xl"
+              >
+                Return to Booking
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

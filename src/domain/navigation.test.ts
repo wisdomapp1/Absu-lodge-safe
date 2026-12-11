@@ -31,14 +31,15 @@ test('agent, sug_admin, and super_admin menus remain strictly role-isolated', ()
   const agentMenu = getDashboardMenuForRole('agent', { unreadNotifications: 1, unreadSupport: 2 });
   assert.deepEqual(
     agentMenu.map((item) => item.label),
-    ['Lodges & Rooms', 'Landlords', 'Booking Alerts', 'My Earnings', 'Profile', 'Support', 'Log Out']
+    ['Lodges & Rooms', 'Landlords', 'Booking Alerts', 'My Earnings', 'Policies & Guidelines', 'Profile', 'Support', 'Log Out']
   );
-  assert.equal(agentMenu[5].kind === 'section' ? agentMenu[5].badgeCount : undefined, 2);
+  assert.equal(agentMenu[6].kind === 'section' ? agentMenu[6].badgeCount : undefined, 2);
   assert.ok(agentMenu.every((item) => item.kind === 'logout' || item.page === 'agent-dashboard'));
 
   const sugMenu = getDashboardMenuForRole('sug_admin', { pendingLodges: 3, unreadNotifications: 4, unreadSupport: 1 });
   assert.ok(sugMenu.some((item) => item.label === 'Agent Management'));
   assert.ok(sugMenu.some((item) => item.label === 'Lodge Approval' && item.kind === 'section' && item.badgeCount === 3));
+  assert.ok(sugMenu.some((item) => item.label === 'Policy Management' && item.kind === 'section'));
   assert.ok(sugMenu.some((item) => item.label === 'Support Queue' && item.kind === 'section' && item.badgeCount === 1));
   assert.ok(!sugMenu.some((item) => item.label === 'Refund Requests' || item.label === 'Platform Settings' || item.label === 'Support Inbox'));
   assert.ok(sugMenu.every((item) => item.kind === 'logout' || item.page === 'sug-dashboard'));
@@ -47,6 +48,7 @@ test('agent, sug_admin, and super_admin menus remain strictly role-isolated', ()
   const techLabels = techMenu.map((item) => item.label);
   assert.ok(techLabels.includes('Platform Settings'));
   assert.ok(techLabels.includes('48h Splits'));
+  assert.ok(techLabels.includes('Policy Management'));
   assert.ok(techLabels.includes('Support Inbox'));
   assert.ok(techMenu.some((item) => item.label === 'Support Inbox' && item.kind === 'section' && item.badgeCount === 5));
   assert.ok(techLabels.indexOf('Agents') > techLabels.indexOf('Overview & Ledger'));

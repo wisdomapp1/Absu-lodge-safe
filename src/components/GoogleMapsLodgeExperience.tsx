@@ -27,13 +27,16 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
-import type { PropertyListing, PropertyMediaItem } from '../domain/types';
+import type { PropertyListing, PropertyMediaItem, StorageBucketName } from '../domain/types';
 import {
   areCoordinatesNearlyIdentical,
+  buildGoogleMapsNavigationUrl,
+  buildGoogleMapsViewLocationUrl,
   buildGoogleStreetViewPanoramaUrl,
   buildOfficialGoogleMapsDirectionsUrl,
   calculateHaversineDistanceKm,
   calculateHaversineDistanceMeters,
+  isDistinctLodgeEntranceCoordinate,
   isValidCoordinate,
   isWithinUturuArea,
   type MapsTravelMode,
@@ -47,6 +50,7 @@ import {
   type UturuSearchPlace,
 } from '../domain/uturuSearch';
 import { UturuInteractiveMap } from './UturuInteractiveMap';
+import { SignedStorageImage, SignedStorageVideo } from './SignedStorageMedia';
 
 const ATTRIBUTION_IDS = ['gmp_mcp_codeassist_v1_aistudio'];
 
@@ -449,21 +453,21 @@ export function LodgeDirectionsAndStreetView({
     url: string;
     caption: string;
     label: string;
+    storageBucket?: StorageBucketName;
+    storagePath?: string;
   } | null>(null);
 
-  const [geoState, setGeoState] = useState<{
-    status: 'idle' | 'requesting' | 'ready' | 'error';
-    url?: string;
-    message?: string;
-  }>({ status: 'idle' });
-
-  const hasValidDestCoords = isValidCoordinate(property.coordinates);
   const effectiveOrigin = useMemo(
     () =>
       isValidCoordinate({ lat: originLat, lng: originLng })
         ? { lat: originLat, lng: originLng }
         : { lat: VERIFIED_ABSU_MAIN_GATE.lat, lng: VERIFIED_ABSU_MAIN_GATE.lng },
     [originLat, originLng]
+  );
+
+  const hasValidDestCoords = isDistinctLodgeEntranceCoordinate(
+    property.coordinates,
+    effectiveOrigin
   );
 
   // Genuine agent-uploaded approach-road media only (zero cover-photo fabrication)
@@ -488,7 +492,18 @@ export function LodgeDirectionsAndStreetView({
   const safeRoadIdx = roadItems.length > 0 ? Math.min(activeRoadIdx, roadItems.length - 1) : 0;
   const activeRoadItem = roadItems[safeRoadIdx];
 
-  const externalDirectionsHref = hasValidDestCoords
+  const viewInGoogleMapsUrl = hasValidDestCoords
+    ? buildGoogleMapsViewLocationUrl(property.coordinates, effectiveOrigin)
+    : null;
+
+  const getDirectionsUrl = hasValidDestCoords
+    ? buildGoogleMapsNavigationUrl(property.coordinates, {
+        travelMode: 'driving',
+        gateOrigin: effectiveOrigin,
+      })
+    : null;
+
+  const gateOriginDirectionsHref = hasValidDestCoords
     ? buildOfficialGoogleMapsDirectionsUrl({
         originLat: effectiveOrigin.lat,
         originLng: effectiveOrigin.lng,
@@ -497,101 +512,16 @@ export function LodgeDirectionsAndStreetView({
         destLng: property.coordinates.lng,
         travelMode,
       })
-    : '#';
-
-  const currentLocationDirectionsHref =
-    geoState.status === 'ready' && hasValidDestCoords && geoState.url ? geoState.url : null;
+    : null;
 
   const straightLineKm = useMemo(() => {
     if (!hasValidDestCoords) return null;
     return calculateHaversineDistanceKm(effectiveOrigin, property.coordinates);
   }, [hasValidDestCoords, effectiveOrigin, property.coordinates]);
 
-  const handleRequestCurrentLocationDirections = () => {
-    if (!hasValidDestCoords) {
-      setGeoState({
-        status: 'error',
-        message: 'Lodge coordinates are not yet confirmed on the map.',
-      });
-      return;
-    }
-    if (typeof navigator === 'undefined' || !navigator.geolocation) {
-      setGeoState({
-        status: 'error',
-        message: 'Location access is not supported on this browser. Use Get Directions in Google Maps from ABSU Main Gate instead.',
-      });
-      return;
-    }
-
-    setGeoState({
-      status: 'requesting',
-      message: 'Requesting your current GPS location from your browser (used once, never stored)...',
-    });
-
-    navigator.geolocation.getCurrentPosition(
-      (position) => {
-        const userLat = position.coords.latitude;
-        const userLng = position.coords.longitude;
-        const url = buildOfficialGoogleMapsDirectionsUrl({
-          originLat: userLat,
-          originLng: userLng,
-          destLat: property.coordinates.lat,
-          destLng: property.coordinates.lng,
-          travelMode,
-        });
-        setGeoState({
-          status: 'ready',
-          url,
-          message: `GPS location ready (${userLat.toFixed(4)}, ${userLng.toFixed(4)}). Tap below to open turn-by-turn directions in Google Maps.`,
-        });
-      },
-      (err) => {
-        const reason =
-          err.code === 1
-            ? 'Location permission was denied. You can still use Get Directions in Google Maps starting from ABSU Main Gate.'
-            : err.code === 3
-            ? 'GPS lookup timed out. Check device location settings or use the ABSU Main Gate directions link.'
-            : 'Unable to determine your current GPS position. Use the ABSU Main Gate directions link above.';
-        setGeoState({
-          status: 'error',
-          message: reason,
-        });
-      },
-      { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 }
-    );
-  };
-
   useEffect(() => {
     setActiveRoadIdx(0);
-    setGeoState({ status: 'idle' });
   }, [property.propertyId]);
-
-  // Keep current-location link updated when travel mode switches after GPS permission granted
-  useEffect(() => {
-    setGeoState((prev) => {
-      if (prev.status !== 'ready' || !prev.url || !hasValidDestCoords) return prev;
-      try {
-        const parsed = new URL(prev.url);
-        const rawOrigin = parsed.searchParams.get('origin') || '';
-        const [latStr, lngStr] = rawOrigin.split(',');
-        const userLat = Number(latStr);
-        const userLng = Number(lngStr);
-        if (!isValidCoordinate({ lat: userLat, lng: userLng })) return prev;
-        return {
-          ...prev,
-          url: buildOfficialGoogleMapsDirectionsUrl({
-            originLat: userLat,
-            originLng: userLng,
-            destLat: property.coordinates.lat,
-            destLng: property.coordinates.lng,
-            travelMode,
-          }),
-        };
-      } catch {
-        return prev;
-      }
-    });
-  }, [travelMode, hasValidDestCoords, property.coordinates.lat, property.coordinates.lng]);
 
   const savedVerifiedDistance =
     property.distanceFromGateKm && property.distanceFromGateKm > 0
@@ -668,63 +598,53 @@ export function LodgeDirectionsAndStreetView({
           </div>
         </div>
 
-        {/* Two Official Directions Action Buttons */}
-        <div className="flex flex-wrap items-center gap-2.5">
-          {hasValidDestCoords ? (
+        {/* Student External Google Maps Actions (Strictly Exact Entrance Coordinates) */}
+        <div className="space-y-2">
+          {hasValidDestCoords && viewInGoogleMapsUrl && getDirectionsUrl ? (
             <>
-              <a
-                href={externalDirectionsHref}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] text-xs font-bold text-white bg-[#16A34A] hover:bg-[#15803D] rounded-xl transition-colors"
-              >
-                <Navigation className="w-3.5 h-3.5" />
-                <span>GET DIRECTIONS IN GOOGLE MAPS</span>
-                <ExternalLink className="w-3.5 h-3.5" />
-              </a>
-              <button
-                type="button"
-                disabled={geoState.status === 'requesting'}
-                onClick={handleRequestCurrentLocationDirections}
-                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] text-xs font-bold text-[#111827] bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-xl transition-colors disabled:opacity-60"
-              >
-                <LocateFixed className="w-3.5 h-3.5 text-[#16A34A]" />
-                <span>
-                  {geoState.status === 'requesting'
-                    ? 'Locating GPS...'
-                    : 'DIRECTIONS FROM MY CURRENT LOCATION'}
-                </span>
-              </button>
+              <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2.5">
+                <a
+                  href={viewInGoogleMapsUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] text-xs font-bold text-[#111827] bg-white hover:bg-slate-100 border border-slate-300 rounded-xl shadow-sm transition-colors"
+                >
+                  <MapPin className="w-3.5 h-3.5 text-[#16A34A]" />
+                  <span>View in Google Maps</span>
+                  <ExternalLink className="w-3.5 h-3.5 text-slate-500" />
+                </a>
+                <a
+                  href={getDirectionsUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] text-xs font-bold text-white bg-[#16A34A] hover:bg-[#15803D] rounded-xl shadow-sm transition-colors"
+                >
+                  <Navigation className="w-3.5 h-3.5" />
+                  <span>Get Directions</span>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+                <span>Opens externally in the Google Maps app or your mobile browser.</span>
+                {gateOriginDirectionsHref && (
+                  <a
+                    href={gateOriginDirectionsHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="font-semibold text-[#15803D] hover:underline inline-flex items-center gap-1"
+                  >
+                    <span>Directions from ABSU School Gate in Google Maps</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                )}
+              </div>
             </>
           ) : (
             <div className="w-full bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-950">
-              Lodge entrance GPS coordinates have not been verified yet. Ask the agent or SUG team to confirm the entrance pin.
+              Lodge location is unavailable — the exact entrance coordinates have not been verified yet. Ask the agent or SUG team to confirm the entrance pin.
             </div>
           )}
         </div>
-
-        {geoState.status !== 'idle' && geoState.message && (
-          <div
-            className={`rounded-xl p-3 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2 border ${
-              geoState.status === 'error'
-                ? 'bg-rose-50 border-rose-200 text-rose-900'
-                : 'bg-emerald-50 border-emerald-200 text-emerald-950'
-            }`}
-          >
-            <span>{geoState.message}</span>
-            {currentLocationDirectionsHref && (
-              <a
-                href={currentLocationDirectionsHref}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#16A34A] text-white font-bold rounded-lg shrink-0 hover:bg-[#15803D]"
-              >
-                <span>Open GPS Route in Google Maps</span>
-                <ExternalLink className="w-3 h-3" />
-              </a>
-            )}
-          </div>
-        )}
       </div>
 
       {/* Distance & Travel Time Readout (Strictly Real Calculated Values Only) */}
@@ -874,23 +794,28 @@ export function LodgeDirectionsAndStreetView({
                   <div className="border border-slate-200 rounded-2xl overflow-hidden bg-slate-50">
                     <div className="aspect-[16/9] bg-slate-900 relative">
                       {activeRoadItem.type === 'video' ? (
-                        <video
+                        <SignedStorageVideo
                           controls
                           playsInline
                           src={activeRoadItem.url}
+                          storageBucket={activeRoadItem.storageBucket}
+                          storagePath={activeRoadItem.storagePath}
                           className="w-full h-full object-cover"
                         />
                       ) : (
                         <>
-                          <img
+                          <SignedStorageImage
                             src={activeRoadItem.url}
+                            storageBucket={activeRoadItem.storageBucket}
+                            storagePath={activeRoadItem.storagePath}
                             alt={activeRoadItem.caption || `Approach road to ${property.title}`}
-                            referrerPolicy="no-referrer"
                             onClick={() =>
                               setLightboxItem({
                                 url: activeRoadItem.url,
                                 caption: activeRoadItem.caption,
                                 label: 'Verified Agent Approach-Road Photo',
+                                storageBucket: activeRoadItem.storageBucket,
+                                storagePath: activeRoadItem.storagePath,
                               })
                             }
                             className="w-full h-full object-cover cursor-zoom-in"
@@ -902,6 +827,8 @@ export function LodgeDirectionsAndStreetView({
                                 url: activeRoadItem.url,
                                 caption: activeRoadItem.caption,
                                 label: 'Verified Agent Approach-Road Photo',
+                                storageBucket: activeRoadItem.storageBucket,
+                                storagePath: activeRoadItem.storagePath,
                               })
                             }
                             className="absolute top-3 right-3 inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-black/75 text-white text-[11px] font-semibold rounded-lg hover:bg-black"
@@ -964,6 +891,32 @@ export function LodgeDirectionsAndStreetView({
               pinCoords={property.coordinates}
               hasSelectedPin={true}
               lodgeTitle={property.title}
+              fullscreenFooterActions={
+                viewInGoogleMapsUrl && getDirectionsUrl ? (
+                  <>
+                    <a
+                      href={viewInGoogleMapsUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="min-h-[44px] px-3.5 py-2 inline-flex items-center gap-1.5 text-xs font-bold text-[#111827] bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-xl"
+                    >
+                      <MapPin className="w-3.5 h-3.5 text-[#16A34A]" />
+                      <span>View in Google Maps</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                    <a
+                      href={getDirectionsUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="min-h-[44px] px-3.5 py-2 inline-flex items-center gap-1.5 text-xs font-bold text-white bg-[#16A34A] hover:bg-[#15803D] rounded-xl"
+                    >
+                      <Navigation className="w-3.5 h-3.5" />
+                      <span>Get Directions</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  </>
+                ) : undefined
+              }
             />
 
             <div className="flex flex-wrap items-center gap-4 text-[11px] text-slate-600 px-1">
@@ -1006,23 +959,28 @@ export function LodgeDirectionsAndStreetView({
                 <div className="border border-slate-200 rounded-2xl overflow-hidden bg-slate-50">
                   <div className="aspect-[16/9] bg-slate-900 relative">
                     {activeRoadItem.type === 'video' ? (
-                      <video
+                      <SignedStorageVideo
                         controls
                         playsInline
                         src={activeRoadItem.url}
+                        storageBucket={activeRoadItem.storageBucket}
+                        storagePath={activeRoadItem.storagePath}
                         className="w-full h-full object-cover"
                       />
                     ) : (
                       <>
-                        <img
+                        <SignedStorageImage
                           src={activeRoadItem.url}
+                          storageBucket={activeRoadItem.storageBucket}
+                          storagePath={activeRoadItem.storagePath}
                           alt={activeRoadItem.caption || `Approach road to ${property.title}`}
-                          referrerPolicy="no-referrer"
                           onClick={() =>
                             setLightboxItem({
                               url: activeRoadItem.url,
                               caption: activeRoadItem.caption,
                               label: 'Verified Agent Approach-Road Photo',
+                              storageBucket: activeRoadItem.storageBucket,
+                              storagePath: activeRoadItem.storagePath,
                             })
                           }
                           className="w-full h-full object-cover cursor-zoom-in"
@@ -1034,6 +992,8 @@ export function LodgeDirectionsAndStreetView({
                               url: activeRoadItem.url,
                               caption: activeRoadItem.caption,
                               label: 'Verified Agent Approach-Road Photo',
+                              storageBucket: activeRoadItem.storageBucket,
+                              storagePath: activeRoadItem.storagePath,
                             })
                           }
                           className="absolute top-3 right-3 inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-black/75 text-white text-[11px] font-semibold rounded-lg hover:bg-black"
@@ -1100,20 +1060,23 @@ export function LodgeDirectionsAndStreetView({
                 onClick={() =>
                   setLightboxItem({
                     url: photo.url,
-                    caption: photo.caption || `${property.title} Exterior`,
-                    label: 'Lodge Exterior Photograph',
+                    caption: photo.caption || `${property.title} Entrance`,
+                    label: 'Lodge Entrance Photograph',
+                    storageBucket: photo.storageBucket,
+                    storagePath: photo.storagePath,
                   })
                 }
                 className="relative aspect-[4/3] rounded-xl overflow-hidden border border-slate-200 hover:border-[#16A34A] group"
               >
-                <img
+                <SignedStorageImage
                   src={photo.url}
+                  storageBucket={photo.storageBucket}
+                  storagePath={photo.storagePath}
                   alt={photo.caption}
-                  referrerPolicy="no-referrer"
                   className="w-full h-full object-cover"
                 />
                 <span className="absolute bottom-1 left-1 px-1.5 py-0.5 bg-black/70 text-white text-[9px] rounded">
-                  Exterior
+                  Entrance
                 </span>
               </button>
             ))}
@@ -1145,10 +1108,11 @@ export function LodgeDirectionsAndStreetView({
               </button>
             </div>
             <div className="bg-black max-h-[75vh] flex items-center justify-center overflow-hidden">
-              <img
+              <SignedStorageImage
                 src={lightboxItem.url}
+                storageBucket={lightboxItem.storageBucket}
+                storagePath={lightboxItem.storagePath}
                 alt={lightboxItem.caption}
-                referrerPolicy="no-referrer"
                 className="max-h-[75vh] w-auto object-contain"
               />
             </div>
@@ -1213,7 +1177,7 @@ export function AgentLocationMapPicker({
   const safeLat = isValidCoordinate({ lat, lng }) ? lat : gateOrigin.lat;
   const safeLng = isValidCoordinate({ lat, lng }) ? lng : gateOrigin.lng;
 
-  const panMapTo = (targetLat: number, targetLng: number, zoom = 16.2) => {
+  const panMapTo = (targetLat: number, targetLng: number, zoom = 17) => {
     setViewportShortcut((prev) => ({
       lat: targetLat,
       lng: targetLng,
@@ -1239,7 +1203,7 @@ export function AgentLocationMapPicker({
       return;
     }
     if (areCoordinatesNearlyIdentical(coords, gateOrigin, 15)) {
-      panMapTo(gateOrigin.lat, gateOrigin.lng, 16.8);
+      panMapTo(gateOrigin.lat, gateOrigin.lng, 17);
       setGeoStatus({
         tone: 'warning',
         text: 'Map centred on ABSU School Gate. Now tap or drag the green pin onto your actual lodge entrance.',
@@ -1253,7 +1217,7 @@ export function AgentLocationMapPicker({
   const handleSelectSearchResult = (place: UturuSearchPlace) => {
     setSearchTerm(place.label);
     setSearchResults([]);
-    panMapTo(place.lat, place.lng, 16.5);
+    panMapTo(place.lat, place.lng, 17);
 
     if (place.isSchoolGate || areCoordinatesNearlyIdentical(place, gateOrigin, 15)) {
       setSearchStatus({
@@ -1294,7 +1258,7 @@ export function AgentLocationMapPicker({
       }
 
       const top = outcome.results[0];
-      panMapTo(top.lat, top.lng, 16.5);
+      panMapTo(top.lat, top.lng, 17);
 
       if (top.isSchoolGate || areCoordinatesNearlyIdentical(top, gateOrigin, 15)) {
         setSearchStatus({
@@ -1363,7 +1327,7 @@ export function AgentLocationMapPicker({
         }
 
         if (evaluated.status === 'at_school_gate') {
-          panMapTo(gateOrigin.lat, gateOrigin.lng, 16.8);
+          panMapTo(gateOrigin.lat, gateOrigin.lng, 17);
           setGeoStatus({
             tone: 'warning',
             text:
@@ -1521,7 +1485,7 @@ export function AgentLocationMapPicker({
               <button
                 key={preset.label}
                 type="button"
-                onClick={() => panMapTo(preset.lat, preset.lng, 16.3)}
+                onClick={() => panMapTo(preset.lat, preset.lng, 17)}
                 className="min-h-[40px] px-3 py-1.5 text-xs font-medium bg-white border border-slate-200 rounded-xl hover:border-[#16A34A] text-slate-700"
               >
                 {preset.label}
@@ -1531,50 +1495,124 @@ export function AgentLocationMapPicker({
         )}
       </div>
 
-      {/* Always-Loaded Interactive Map (MapLibre GL JS + OpenFreeMap vector tiles) */}
-      <UturuInteractiveMap
-        mode="picker"
-        gateOrigin={gateOrigin}
-        pinCoords={{ lat: safeLat, lng: safeLng }}
-        hasSelectedPin={hasSelectedPin}
-        focusViewport={viewportShortcut}
-        onSelectCoordinate={(coords) =>
-          applyLodgePinSelection({ lat: coords.lat, lng: coords.lng })
-        }
-      />
+      {(() => {
+        const previewGoogleMapsUrl = hasSelectedPin
+          ? buildGoogleMapsViewLocationUrl({ lat: safeLat, lng: safeLng }, gateOrigin)
+          : null;
 
-      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
-        <span>Black pin: ABSU School Gate</span>
-        <span>Green pin: Your lodge entrance (tap map or drag pin to move)</span>
-      </div>
+        return (
+          <>
+            {/* Always-Loaded Interactive Map (MapLibre GL JS + Esri Satellite Hybrid / OpenFreeMap Street) */}
+            <UturuInteractiveMap
+              mode="picker"
+              gateOrigin={gateOrigin}
+              pinCoords={{ lat: safeLat, lng: safeLng }}
+              hasSelectedPin={hasSelectedPin}
+              focusViewport={viewportShortcut}
+              onSelectCoordinate={(coords) =>
+                applyLodgePinSelection({ lat: coords.lat, lng: coords.lng })
+              }
+              onRequestCurrentLocation={handleUseCurrentLocation}
+              locatingCurrent={locatingCurrent}
+              onConfirmLocation={() => onConfirmChange?.(true)}
+              statusNotice={geoStatus?.text || searchStatus?.text || null}
+              fullscreenFooterActions={
+                previewGoogleMapsUrl ? (
+                  <a
+                    href={previewGoogleMapsUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="min-h-[44px] px-3.5 py-2 inline-flex items-center gap-1.5 text-xs font-bold text-[#111827] bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-xl"
+                  >
+                    <MapPin className="w-3.5 h-3.5 text-[#16A34A]" />
+                    <span>Preview in Google Maps</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                ) : (
+                  <button
+                    type="button"
+                    disabled
+                    aria-disabled="true"
+                    className="min-h-[44px] px-3.5 py-2 inline-flex items-center gap-1.5 text-xs font-bold text-slate-400 bg-slate-100 border border-slate-200 rounded-xl cursor-not-allowed"
+                  >
+                    <MapPin className="w-3.5 h-3.5" />
+                    <span>Preview in Google Maps</span>
+                  </button>
+                )
+              }
+            />
 
-      {/* Selected Location Status & Simple 1-Tap Confirmation */}
-      {hasSelectedPin ? (
-        <div className="space-y-2.5">
-          <div className="flex items-center gap-2 bg-emerald-50 border border-emerald-200 rounded-xl px-3.5 py-2.5 text-xs sm:text-sm font-semibold text-[#15803D]">
-            <Check className="w-4 h-4 shrink-0" />
-            <span>✓ Lodge entrance location selected</span>
-          </div>
+            {/* Unmistakable Agent Google Maps Verification Bar Placed Directly Below Map */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 bg-white border border-slate-200 rounded-xl px-3.5 py-2.5 shadow-sm">
+              <div className="text-xs text-slate-700">
+                {previewGoogleMapsUrl ? (
+                  <span className="font-semibold text-[#15803D] inline-flex items-center gap-1.5">
+                    <Check className="w-4 h-4 shrink-0" />
+                    <span>Lodge entrance location selected — double-check your pin in Google Maps</span>
+                  </span>
+                ) : hasSelectedPin ? (
+                  <span className="font-medium text-amber-900">
+                    Move the green pin off ABSU School Gate to enable Google Maps preview.
+                  </span>
+                ) : (
+                  <span>
+                    Tap your lodge spot on the map above to enable{' '}
+                    <strong className="text-[#111827]">Preview in Google Maps</strong>.
+                  </span>
+                )}
+              </div>
+              {previewGoogleMapsUrl ? (
+                <a
+                  href={previewGoogleMapsUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="min-h-[44px] px-4 py-2 inline-flex items-center justify-center gap-1.5 text-xs font-bold text-white bg-[#111827] hover:bg-slate-800 rounded-xl shadow-sm transition-colors shrink-0"
+                >
+                  <MapPin className="w-3.5 h-3.5 text-[#4ADE80]" />
+                  <span>Preview in Google Maps</span>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  disabled
+                  aria-disabled="true"
+                  className="min-h-[44px] px-4 py-2 inline-flex items-center justify-center gap-1.5 text-xs font-bold text-slate-400 bg-slate-100 border border-slate-200 rounded-xl cursor-not-allowed shrink-0"
+                >
+                  <MapPin className="w-3.5 h-3.5" />
+                  <span>Preview in Google Maps</span>
+                </button>
+              )}
+            </div>
 
-          {onConfirmChange && (
-            <label className="flex items-center gap-3 min-h-[48px] bg-white border border-slate-200 rounded-xl px-3.5 py-2.5 cursor-pointer hover:border-[#16A34A] transition-colors">
-              <input
-                type="checkbox"
-                checked={pinConfirmed}
-                onChange={(e) => onConfirmChange(e.target.checked)}
-                className="w-5 h-5 rounded border-slate-300 text-[#16A34A] focus:ring-[#16A34A] shrink-0"
-              />
-              <span className="text-xs sm:text-sm font-medium text-[#111827]">
-                Yes, this pin marks the actual lodge entrance
-              </span>
-            </label>
-          )}
-        </div>
-      ) : (
-        <div className="bg-white border border-amber-200 rounded-xl px-3.5 py-3 text-xs text-amber-900">
-          Tap the lodge spot on the map, search a street, or tap <strong>Use My Current Location</strong> above before submitting.
-        </div>
-      )}
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+              <span>Black pin: ABSU School Gate</span>
+              <span>Green pin: Your lodge entrance (tap map or drag pin to move)</span>
+            </div>
+
+            {/* 1-Tap Confirmation */}
+            {hasSelectedPin ? (
+              onConfirmChange ? (
+                <label className="flex items-center gap-3 min-h-[48px] bg-white border border-slate-200 rounded-xl px-3.5 py-2.5 cursor-pointer hover:border-[#16A34A] transition-colors">
+                  <input
+                    type="checkbox"
+                    checked={pinConfirmed}
+                    onChange={(e) => onConfirmChange(e.target.checked)}
+                    className="w-5 h-5 rounded border-slate-300 text-[#16A34A] focus:ring-[#16A34A] shrink-0"
+                  />
+                  <span className="text-xs sm:text-sm font-medium text-[#111827]">
+                    Yes, this pin marks the actual lodge entrance
+                  </span>
+                </label>
+              ) : null
+            ) : (
+              <div className="bg-amber-50 border border-amber-200 rounded-xl px-3.5 py-2.5 text-xs text-amber-900">
+                Tap the lodge spot on the map, search a street, or tap <strong>Use My Current Location</strong> above before submitting.
+              </div>
+            )}
+          </>
+        );
+      })()}
     </div>
   );
 }

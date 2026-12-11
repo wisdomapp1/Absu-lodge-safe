@@ -1,12 +1,12 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   Building2,
   CheckCircle2,
   Clock,
   DoorOpen,
-  ExternalLink,
-  FileText,
   Film,
   ImagePlus,
   Landmark,
@@ -24,11 +24,12 @@ import { useMarketplace } from '../context/MarketplaceContext';
 import { calculateDirectBookingBreakdown, formatNairaFromKobo } from '../domain/finance';
 import { AGENT_SECTION_LABELS } from '../domain/navigation';
 import {
-  BUCKET_LIMITS,
+  formatStorageBytes,
+  generatePropertyDraftUuid,
+  isValidUuid,
+  resolveUploadKindFromMedia,
   STORAGE_BUCKETS,
   UploadTargetKind,
-  formatStorageBytes,
-  resolveUploadKindFromMedia,
   validateStorageFile,
 } from '../domain/storage';
 import {
@@ -37,7 +38,6 @@ import {
   LodgeStatus,
   MediaCategory,
   PropertyCategory,
-  PropertyDocumentType,
   PropertyListing,
   RoomStatus,
   StorageBucketName,
@@ -46,6 +46,7 @@ import {
   buildAgentWhatsAppLink,
   detectSuspiciousListingDescription,
   validateLodgeMediaRequirements,
+  validateLodgeTypeText,
 } from '../domain/validation';
 import {
   inferUturuLocationArea,
@@ -56,10 +57,14 @@ import {
 import {
   deleteStorageObject,
   isLiveSupabaseStorageAvailable,
+  StorageUploadControlHandle,
   uploadFileToSupabaseStorage,
 } from '../lib/supabaseStorage';
 import { AgentLocationMapPicker } from './GoogleMapsLodgeExperience';
+import { AgentPoliciesPanel } from './AgentPoliciesPanel';
 import { MySupportRequestsPanel } from './MySupportRequestsPanel';
+import { SignedStorageImage, SignedStorageVideo } from './SignedStorageMedia';
+import { getMandatoryPoliciesForContext } from '../domain/policies';
 
 interface UploadedMediaDraft {
   id: string;
@@ -73,45 +78,14 @@ interface UploadedMediaDraft {
   roomId?: string;
   roomNumber?: string;
   sizeBytes: number;
+  uploadedBytes?: number;
   progress: number;
   status: 'uploading' | 'ready' | 'failed';
   error?: string;
+  transport?: 'xhr' | 'sdk' | 'local_preview';
   rawFile?: File;
   newlyUploaded?: boolean;
 }
-
-interface UploadedDocDraft {
-  id: string;
-  documentType: PropertyDocumentType;
-  storageBucket: 'property-documents';
-  storagePath: string;
-  fileName: string;
-  mimeType?: string;
-  fileSizeBytes: number;
-  isPrivate: true;
-  progress: number;
-  status: 'uploading' | 'ready' | 'failed';
-  error?: string;
-  rawFile?: File;
-  localObjectUrl?: string;
-  newlyUploaded?: boolean;
-}
-
-const ROOM_TYPE_OPTIONS: PropertyCategory[] = [
-  'Self Contain',
-  'Single Room',
-  '2 Bedroom',
-  '3 Bedroom',
-  'Face Me I Face You',
-];
-
-const MEDIA_CATEGORIES: { id: MediaCategory; label: string }[] = [
-  { id: 'room', label: 'Room Interior' },
-  { id: 'exterior', label: 'Building Exterior' },
-  { id: 'bathroom', label: 'Bathroom' },
-  { id: 'kitchen', label: 'Kitchen' },
-  { id: 'road', label: 'Approach Road' },
-];
 
 export function AgentDashboard() {
   const {
@@ -127,9 +101,13 @@ export function AgentDashboard() {
     agentSection: tab,
     agentSectionResetTick,
     setActivePage,
+    policies,
+    openPoliciesPage,
+    ensureAgentDraftProperty,
+    saveDraftPropertyMediaItem,
+    deleteDraftPropertyMediaItem,
     submitNewLodge,
     updateLodge,
-    getPrivateDocumentSignedUrl,
     addOrUpdateRoomUnit,
     createLandlordRecord,
     submitLandlordBankChangeRequest,
@@ -140,10 +118,13 @@ export function AgentDashboard() {
 
   const [showAddForm, setShowAddForm] = useState(false);
   const [editingPropertyId, setEditingPropertyId] = useState<string | null>(null);
-  const [draftPropertyId, setDraftPropertyId] = useState(
-    () => `prop_${Date.now().toString().slice(-6)}`
-  );
+  const [draftPropertyId, setDraftPropertyId] = useState(() => generatePropertyDraftUuid());
   const [submittingLodge, setSubmittingLodge] = useState(false);
+
+  const uploadControlsRef = useRef<Record<string, StorageUploadControlHandle>>({});
+  const videoUploadLockRef = useRef(false);
+  const draftEnsureLockRef = useRef<{ propertyId: string; promise: Promise<{ ok: boolean; error?: string }> } | null>(null);
+  const confirmedDraftPropertyIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     setShowAddForm(false);
@@ -152,9 +133,9 @@ export function AgentDashboard() {
 
   const activeGateOrigin = useMemo(() => resolveActiveGateOrigin(settings), [settings]);
 
-  // Add Lodge Form state
+  // Add / Edit Lodge Form state
   const [title, setTitle] = useState('');
-  const [category, setCategory] = useState<PropertyCategory>('Self Contain');
+  const [accommodationType, setAccommodationType] = useState('Self Contain');
   const [locationArea, setLocationArea] = useState<LocationArea>('Uturu');
   const [preciseAddress, setPreciseAddress] = useState('');
   const [mapCoords, setMapCoords] = useState({
@@ -177,17 +158,13 @@ export function AgentDashboard() {
   const [landlordPhone, setLandlordPhone] = useState('');
   const [caretakerName, setCaretakerName] = useState('');
   const [caretakerPhone, setCaretakerPhone] = useState('');
-  const [landlordDoc, setLandlordDoc] = useState('Signed_Landlord_Authorization.pdf');
-  const [roomPhotoSubCategory, setRoomPhotoSubCategory] = useState<'room' | 'bathroom' | 'kitchen'>('room');
-  const [selectedRoomNumberTag, setSelectedRoomNumberTag] = useState('');
-  const [selectedDocType, setSelectedDocType] = useState<PropertyDocumentType>('landlord_authorization');
   const [uploadedMedia, setUploadedMedia] = useState<UploadedMediaDraft[]>([]);
-  const [uploadedDocs, setUploadedDocs] = useState<UploadedDocDraft[]>([]);
-  const [signedDocPreview, setSignedDocPreview] = useState<{
-    fileName: string;
-    url: string;
-    isFallbackLocal?: boolean;
-  } | null>(null);
+  const [agreedListingPolicies, setAgreedListingPolicies] = useState(false);
+
+  const mandatoryListingPolicies = useMemo(
+    () => getMandatoryPoliciesForContext(policies, 'lodge_submission', 'agent'),
+    [policies]
+  );
 
   // Room Unit Quick-Add Modal/State per Lodge
   const [roomDraftPropId, setRoomDraftPropId] = useState<string | null>(null);
@@ -238,8 +215,17 @@ export function AgentDashboard() {
   };
 
   const myLodges = useMemo(
-    () => (agentUid ? properties.filter((p) => p.agentUid === agentUid) : []),
-    [properties, agentUid]
+    () =>
+      agentUid
+        ? properties.filter(
+            (p) =>
+              p.agentUid === agentUid ||
+              (agentProfile.agentId &&
+                agentProfile.agentId !== 'pending' &&
+                p.agentId === agentProfile.agentId)
+          )
+        : [],
+    [properties, agentUid, agentProfile.agentId]
   );
   const myLandlords = useMemo(
     () =>
@@ -359,10 +345,12 @@ export function AgentDashboard() {
   };
 
   const resetLodgeForm = () => {
+    uploadControlsRef.current = {};
+    draftEnsureLockRef.current = null;
     setEditingPropertyId(null);
-    setDraftPropertyId(`prop_${Date.now().toString().slice(-6)}`);
+    setDraftPropertyId(generatePropertyDraftUuid());
     setTitle('');
-    setCategory('Self Contain');
+    setAccommodationType('Self Contain');
     setLocationArea('Uturu');
     setPreciseAddress('');
     setMapCoords({ lat: activeGateOrigin.lat, lng: activeGateOrigin.lng });
@@ -380,11 +368,8 @@ export function AgentDashboard() {
     setLandlordPhone('');
     setCaretakerName('');
     setCaretakerPhone('');
-    setLandlordDoc('Signed_Landlord_Authorization.pdf');
-    setSelectedRoomNumberTag('');
     setUploadedMedia([]);
-    setUploadedDocs([]);
-    setSignedDocPreview(null);
+    setAgreedListingPolicies(false);
   };
 
   const startCreatingLodge = () => {
@@ -393,11 +378,13 @@ export function AgentDashboard() {
   };
 
   const startEditingLodge = (prop: PropertyListing) => {
+    uploadControlsRef.current = {};
+    draftEnsureLockRef.current = null;
     const validExistingCoords = isValidCoordinate(prop.coordinates);
     setEditingPropertyId(prop.propertyId);
-    setDraftPropertyId(prop.propertyId);
+    setDraftPropertyId(isValidUuid(prop.propertyId) ? prop.propertyId : generatePropertyDraftUuid());
     setTitle(prop.title);
-    setCategory(prop.category);
+    setAccommodationType(prop.accommodationType || prop.category || 'Self Contain');
     setLocationArea(prop.locationArea);
     setPreciseAddress(prop.preciseAddress);
     setMapCoords(
@@ -419,14 +406,8 @@ export function AgentDashboard() {
     setLandlordPhone(prop.landlordPhone);
     setCaretakerName(prop.caretakerName);
     setCaretakerPhone(prop.caretakerPhone);
-    setLandlordDoc(prop.landlordAuthorizationDoc || 'Signed_Landlord_Authorization.pdf');
 
     const combinedMedia = [...(prop.media || [])];
-    for (const rm of prop.roadMedia || []) {
-      if (!combinedMedia.some((m) => m.id === rm.id)) {
-        combinedMedia.push(rm);
-      }
-    }
     if (prop.videoTourUrl && !combinedMedia.some((m) => m.type === 'video')) {
       combinedMedia.push({
         id: `vid_${prop.propertyId}`,
@@ -434,72 +415,98 @@ export function AgentDashboard() {
         category: 'room',
         url: prop.videoTourUrl,
         storageBucket: STORAGE_BUCKETS.LODGE_VIDEOS,
-        caption: `${prop.title} Walkthrough Video`,
-        fileName: `${prop.title.replace(/\s+/g, '_')}_Walkthrough.mp4`,
+        caption: `${prop.title} Room Video`,
+        fileName: `${prop.title.replace(/\s+/g, '_')}_Room_Video.mp4`,
         sizeBytes: 1200000,
       });
     }
 
-    setUploadedMedia(
-      combinedMedia.map((m) => {
-        const cat = m.category || 'room';
-        const uploadKind = resolveUploadKindFromMedia(m.type, cat);
-        const bucket =
-          m.storageBucket ||
-          (uploadKind === 'lodge_photo'
-            ? STORAGE_BUCKETS.LODGE_IMAGES
-            : uploadKind === 'room_photo'
-            ? STORAGE_BUCKETS.ROOM_IMAGES
-            : uploadKind === 'walkthrough_video'
-            ? STORAGE_BUCKETS.LODGE_VIDEOS
-            : STORAGE_BUCKETS.ROAD_MEDIA);
-        return {
-          id: m.id,
-          type: m.type,
-          category: cat,
-          name: m.fileName || m.caption || 'media',
-          previewUrl: m.url,
-          storageBucket: bucket,
-          storagePath: m.storagePath,
-          mimeType: m.mimeType,
-          roomId: m.roomId,
-          roomNumber: m.roomNumber,
-          sizeBytes: m.sizeBytes || 350000,
-          progress: 100,
-          status: 'ready',
-          newlyUploaded: false,
-        };
-      })
-    );
-
-    setUploadedDocs(
-      (prop.propertyDocuments || []).map((d) => ({
-        id: d.id,
-        documentType: d.documentType,
-        storageBucket: 'property-documents',
-        storagePath: d.storagePath,
-        fileName: d.fileName,
-        mimeType: d.mimeType,
-        fileSizeBytes: d.fileSizeBytes,
-        isPrivate: true,
+    // Keep entrance photo, room interior photos (non-road), and 1 room video cleanly ordered
+    const normalizedMedia: UploadedMediaDraft[] = [];
+    for (const m of combinedMedia) {
+      const cat = m.category || 'room';
+      if (cat === 'road') continue;
+      const uploadKind = resolveUploadKindFromMedia(m.type, cat);
+      const bucket =
+        m.storageBucket ||
+        (uploadKind === 'lodge_photo'
+          ? STORAGE_BUCKETS.LODGE_IMAGES
+          : uploadKind === 'room_photo'
+          ? STORAGE_BUCKETS.ROOM_IMAGES
+          : STORAGE_BUCKETS.LODGE_VIDEOS);
+      normalizedMedia.push({
+        id: m.id,
+        type: m.type,
+        category: m.type === 'video' ? 'room' : cat === 'exterior' ? 'exterior' : 'room',
+        name: m.fileName || m.caption || 'media',
+        previewUrl: m.url,
+        storageBucket: bucket,
+        storagePath: m.storagePath,
+        mimeType: m.mimeType,
+        roomId: m.roomId,
+        roomNumber: m.roomNumber,
+        sizeBytes: m.sizeBytes || 350000,
         progress: 100,
         status: 'ready',
         newlyUploaded: false,
-      }))
-    );
+      });
+    }
 
-    setSignedDocPreview(null);
+    setUploadedMedia(normalizedMedia);
     setShowAddForm(true);
+  };
+
+  const ensureDraftPersistedBeforeUpload = async (propertyUuid: string) => {
+    if (confirmedDraftPropertyIdsRef.current.has(propertyUuid)) {
+      return { ok: true, propertyId: propertyUuid };
+    }
+    if (draftEnsureLockRef.current && draftEnsureLockRef.current.propertyId === propertyUuid) {
+      return draftEnsureLockRef.current.promise;
+    }
+    const promise = ensureAgentDraftProperty({
+      propertyId: propertyUuid,
+      title,
+      accommodationType,
+      locationArea,
+      preciseAddress,
+      yearlyRentNaira: Number(yearlyRentNaira) || undefined,
+      availableRooms: Number(availableRooms) || undefined,
+      description,
+      amenities: amenitiesText
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+      landlordName,
+      landlordPhone,
+      caretakerName,
+      caretakerPhone,
+    })
+      .then((res) => {
+        if (res.ok) {
+          confirmedDraftPropertyIdsRef.current.add(propertyUuid);
+        }
+        return res;
+      })
+      .finally(() => {
+        if (draftEnsureLockRef.current?.propertyId === propertyUuid) {
+          draftEnsureLockRef.current = null;
+        }
+      });
+    draftEnsureLockRef.current = { propertyId: propertyUuid, promise };
+    return promise;
   };
 
   const processStorageMediaUpload = async (
     file: File,
     kind: UploadTargetKind,
     targetId: string,
-    roomNumber?: string
+    displayOrder: number,
+    replacePreviousItem?: UploadedMediaDraft
   ) => {
+    const isVideoUpload = kind === 'room_video' || kind === 'walkthrough_video';
     const serverCheck = await validateUploadOnServer(file, kind);
     if (!serverCheck.ok) {
+      if (isVideoUpload) videoUploadLockRef.current = false;
       setUploadedMedia((prev) =>
         prev.map((m) =>
           m.id === targetId
@@ -517,26 +524,98 @@ export function AgentDashboard() {
         kind,
         ownerUid: currentUser.uid,
         propertyId: activeFormPropertyId,
-        roomId: roomNumber || undefined,
         isDemoMode: Boolean(currentUser.isDemo),
-        onProgress: (pct) => {
+        ensurePropertyDraftBeforeUpload: ensureDraftPersistedBeforeUpload,
+        onControlReady: (handle) => {
+          uploadControlsRef.current[targetId] = handle;
+        },
+        onProgress: (pct, bytesUploaded) => {
           setUploadedMedia((prev) =>
-            prev.map((m) => (m.id === targetId ? { ...m, progress: pct } : m))
+            prev.map((m) =>
+              m.id === targetId
+                ? {
+                    ...m,
+                    progress: pct,
+                    uploadedBytes: bytesUploaded ?? m.uploadedBytes,
+                  }
+                : m
+            )
           );
         },
       });
+
+      delete uploadControlsRef.current[targetId];
+
+      const categoryForRow: MediaCategory = kind === 'lodge_photo' ? 'exterior' : 'room';
+      const typeForRow: 'image' | 'video' = isVideoUpload ? 'video' : 'image';
+
+      const metadataSave = await saveDraftPropertyMediaItem({
+        propertyId: activeFormPropertyId,
+        mediaId: targetId,
+        type: typeForRow,
+        category: categoryForRow,
+        storageBucket: result.bucket,
+        storagePath: result.storagePath,
+        signedUrl: result.signedUrl || result.publicUrl,
+        fileName: file.name,
+        mimeType: result.mimeType,
+        sizeBytes: file.size,
+        displayOrder,
+      });
+
+      if (!metadataSave.ok) {
+        // Safely clean up orphaned Storage object if DB record insertion failed
+        let orphanCleaned = false;
+        if (result.liveUploaded && result.storagePath) {
+          const cleanup = await deleteStorageObject(result.bucket, result.storagePath).catch(() => ({
+            ok: false,
+          }));
+          orphanCleaned = Boolean(cleanup?.ok);
+        }
+
+        setUploadedMedia((prev) =>
+          prev.map((m) =>
+            m.id === targetId
+              ? {
+                  ...m,
+                  storageBucket: result.bucket,
+                  storagePath: orphanCleaned ? undefined : result.storagePath,
+                  mimeType: result.mimeType,
+                  status: 'failed',
+                  progress: 0,
+                  error:
+                    metadataSave.error ||
+                    'Storage upload succeeded, but saving the media database record failed. Tap Retry.',
+                }
+              : m
+          )
+        );
+        showToast('error', metadataSave.error || 'Failed to save media record.');
+        return;
+      }
+
+      // Clean up replaced old storage file after new replacement succeeds
+      if (replacePreviousItem?.storagePath) {
+        void deleteDraftPropertyMediaItem({
+          propertyId: activeFormPropertyId,
+          storageBucket: replacePreviousItem.storageBucket,
+          storagePath: replacePreviousItem.storagePath,
+        });
+      }
 
       setUploadedMedia((prev) =>
         prev.map((m) =>
           m.id === targetId
             ? {
                 ...m,
-                previewUrl: result.publicUrl || m.previewUrl,
+                previewUrl: result.signedUrl || m.previewUrl || result.publicUrl,
                 storageBucket: result.bucket,
                 storagePath: result.storagePath,
                 mimeType: result.mimeType,
+                uploadedBytes: file.size,
                 progress: 100,
                 status: 'ready',
+                transport: result.transport,
                 error: undefined,
                 newlyUploaded: result.liveUploaded,
               }
@@ -544,255 +623,398 @@ export function AgentDashboard() {
         )
       );
     } catch (err: unknown) {
+      delete uploadControlsRef.current[targetId];
       const msg = err instanceof Error ? err.message : 'Supabase Storage upload failed.';
       setUploadedMedia((prev) =>
         prev.map((m) =>
-          m.id === targetId ? { ...m, status: 'failed', progress: 0, error: msg } : m
+          m.id === targetId
+            ? {
+                ...m,
+                status: 'failed',
+                progress: 0,
+                error: msg,
+              }
+            : m
         )
       );
       showToast('error', `Upload failed for ${file.name}: ${msg}`);
+    } finally {
+      if (isVideoUpload) {
+        videoUploadLockRef.current = false;
+      }
     }
   };
 
-  const processPrivateDocUpload = async (file: File, targetId: string) => {
-    const serverCheck = await validateUploadOnServer(file, 'property_document');
-    if (!serverCheck.ok) {
-      setUploadedDocs((prev) =>
-        prev.map((d) =>
-          d.id === targetId
-            ? { ...d, status: 'failed', progress: 0, error: serverCheck.error }
-            : d
-        )
-      );
-      showToast('error', serverCheck.error || `Validation failed for ${file.name}.`);
+  const handleEntrancePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const check = validateStorageFile(
+      { name: file.name, type: file.type, size: file.size },
+      'lodge_photo'
+    );
+    if (!check.valid) {
+      showToast('error', check.error || `${file.name} failed validation.`);
       return;
     }
 
-    try {
-      const result = await uploadFileToSupabaseStorage({
-        file,
-        kind: 'property_document',
-        ownerUid: currentUser.uid,
-        propertyId: activeFormPropertyId,
-        isDemoMode: Boolean(currentUser.isDemo),
-        onProgress: (pct) => {
-          setUploadedDocs((prev) =>
-            prev.map((d) => (d.id === targetId ? { ...d, progress: pct } : d))
-          );
-        },
-      });
-
-      setUploadedDocs((prev) =>
-        prev.map((d) =>
-          d.id === targetId
-            ? {
-                ...d,
-                storagePath: result.storagePath,
-                mimeType: result.mimeType,
-                progress: 100,
-                status: 'ready',
-                error: undefined,
-                newlyUploaded: result.liveUploaded,
-              }
-            : d
-        )
-      );
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Private document upload failed.';
-      setUploadedDocs((prev) =>
-        prev.map((d) =>
-          d.id === targetId ? { ...d, status: 'failed', progress: 0, error: msg } : d
-        )
-      );
-      showToast('error', `Private document upload failed: ${msg}`);
+    const previousEntrance = uploadedMedia.find(
+      (m) => m.type === 'image' && m.category === 'exterior'
+    );
+    if (previousEntrance && uploadControlsRef.current[previousEntrance.id]) {
+      await uploadControlsRef.current[previousEntrance.id].cancel().catch(() => {});
     }
+
+    const draftId = `ext_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const draft: UploadedMediaDraft = {
+      id: draftId,
+      type: 'image',
+      category: 'exterior',
+      name: file.name,
+      previewUrl: URL.createObjectURL(file),
+      storageBucket: STORAGE_BUCKETS.LODGE_IMAGES,
+      mimeType: check.normalizedMimeType,
+      sizeBytes: file.size,
+      uploadedBytes: 0,
+      progress: 5,
+      status: 'uploading',
+      rawFile: file,
+    };
+
+    setUploadedMedia((prev) => [
+      draft,
+      ...prev.filter((m) => !(m.type === 'image' && m.category === 'exterior')),
+    ]);
+
+    void processStorageMediaUpload(file, 'lodge_photo', draftId, 0, previousEntrance);
   };
 
-  const handleBucketImagesUpload = async (
+  const handleRoomPhotosUpload = async (
     e: React.ChangeEvent<HTMLInputElement>,
-    kind: 'lodge_photo' | 'room_photo' | 'road_photo',
-    categoryTag: MediaCategory,
-    roomNumTag?: string
+    replaceTarget?: UploadedMediaDraft
   ) => {
     const files = Array.from(e.target.files || []);
+    e.target.value = '';
     if (files.length === 0) return;
 
-    const existingImagesCount = uploadedMedia.filter((m) => m.type === 'image').length;
-    let remainingSlots = Math.max(0, 18 - existingImagesCount);
-
-    for (const file of files) {
-      if (remainingSlots <= 0) {
-        showToast('info', 'Maximum 18 total photographs allowed per lodge listing.');
-        break;
-      }
-      const check = validateStorageFile({ name: file.name, type: file.type, size: file.size }, kind);
+    if (replaceTarget) {
+      const replacementFile = files[0];
+      const check = validateStorageFile(
+        {
+          name: replacementFile.name,
+          type: replacementFile.type,
+          size: replacementFile.size,
+        },
+        'room_photo'
+      );
       if (!check.valid) {
-        showToast('error', check.error || `${file.name} failed image validation.`);
-        continue;
+        showToast('error', check.error || `${replacementFile.name} failed validation.`);
+        return;
       }
-      remainingSlots -= 1;
-      const draftId = `med_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
+      if (uploadControlsRef.current[replaceTarget.id]) {
+        await uploadControlsRef.current[replaceTarget.id].cancel().catch(() => {});
+      }
+
+      const replaceIndex = uploadedMedia.findIndex((m) => m.id === replaceTarget.id);
+      const draftId = `room_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       const draft: UploadedMediaDraft = {
         id: draftId,
         type: 'image',
-        category: categoryTag,
+        category: 'room',
+        name: replacementFile.name,
+        previewUrl: URL.createObjectURL(replacementFile),
+        storageBucket: STORAGE_BUCKETS.ROOM_IMAGES,
+        mimeType: check.normalizedMimeType,
+        sizeBytes: replacementFile.size,
+        uploadedBytes: 0,
+        progress: 5,
+        status: 'uploading',
+        rawFile: replacementFile,
+      };
+
+      setUploadedMedia((prev) =>
+        prev.map((m) => (m.id === replaceTarget.id ? draft : m))
+      );
+
+      void processStorageMediaUpload(
+        replacementFile,
+        'room_photo',
+        draftId,
+        Math.max(1, replaceIndex + 1),
+        replaceTarget
+      );
+      return;
+    }
+
+    const currentRoomPhotosCount = uploadedMedia.filter(
+      (m) => m.type === 'image' && m.category !== 'exterior' && m.category !== 'road'
+    ).length;
+    let remainingSlots = Math.max(0, 4 - currentRoomPhotosCount);
+
+    if (remainingSlots <= 0) {
+      showToast('error', 'Maximum 4 Room Photos allowed. Remove or replace an existing photo first.');
+      return;
+    }
+
+    if (files.length > remainingSlots) {
+      showToast(
+        'info',
+        `You can add up to 4 Room Photos total. Only the first ${remainingSlots} selected file(s) will be uploaded.`
+      );
+    }
+
+    let orderOffset = currentRoomPhotosCount + 1;
+    for (const file of files) {
+      if (remainingSlots <= 0) break;
+      const check = validateStorageFile(
+        { name: file.name, type: file.type, size: file.size },
+        'room_photo'
+      );
+      if (!check.valid) {
+        showToast('error', check.error || `${file.name} failed validation.`);
+        continue;
+      }
+      remainingSlots -= 1;
+      const draftId = `room_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const draft: UploadedMediaDraft = {
+        id: draftId,
+        type: 'image',
+        category: 'room',
         name: file.name,
         previewUrl: URL.createObjectURL(file),
-        storageBucket: check.bucket,
-        mimeType: file.type || 'image/jpeg',
-        roomNumber: kind === 'room_photo' && roomNumTag ? roomNumTag : undefined,
+        storageBucket: STORAGE_BUCKETS.ROOM_IMAGES,
+        mimeType: check.normalizedMimeType,
         sizeBytes: file.size,
-        progress: 10,
+        uploadedBytes: 0,
+        progress: 5,
         status: 'uploading',
         rawFile: file,
       };
+      const currentOrder = orderOffset;
+      orderOffset += 1;
       setUploadedMedia((prev) => [...prev, draft]);
-      void processStorageMediaUpload(file, kind, draftId, draft.roomNumber);
+      void processStorageMediaUpload(file, 'room_photo', draftId, currentOrder);
     }
-
-    e.target.value = '';
   };
 
-  const handleBucketVideoUpload = async (
-    e: React.ChangeEvent<HTMLInputElement>,
-    kind: 'walkthrough_video' | 'road_video',
-    categoryTag: MediaCategory
-  ) => {
+  const handleRoomVideoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const inputEl = e.currentTarget;
     const file = e.target.files?.[0];
     if (!file) return;
 
-    const check = validateStorageFile({ name: file.name, type: file.type, size: file.size }, kind);
-    if (!check.valid) {
-      showToast('error', check.error || `${file.name} failed video validation.`);
-      e.target.value = '';
+    if (
+      videoUploadLockRef.current ||
+      uploadedMedia.some((m) => m.type === 'video' && m.status === 'uploading')
+    ) {
+      inputEl.value = '';
+      showToast('info', 'A room video upload is already in progress. Please wait for it to finish.');
       return;
     }
 
-    const currentVideos = uploadedMedia.filter((m) => m.type === 'video');
-    if (currentVideos.length >= 4) {
-      showToast('info', 'Maximum 4 videos (walkthrough + road approach) allowed per lodge.');
-      e.target.value = '';
+    const check = validateStorageFile(
+      { name: file.name, type: file.type, size: file.size },
+      'room_video'
+    );
+    if (!check.valid) {
+      inputEl.value = '';
+      showToast('error', check.error || `${file.name} failed video validation.`);
       return;
+    }
+
+    videoUploadLockRef.current = true;
+    const previousVideo = uploadedMedia.find((m) => m.type === 'video');
+    if (previousVideo && uploadControlsRef.current[previousVideo.id]) {
+      await uploadControlsRef.current[previousVideo.id].cancel().catch(() => {});
     }
 
     const draftId = `vid_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const draft: UploadedMediaDraft = {
       id: draftId,
       type: 'video',
-      category: categoryTag,
+      category: 'room',
       name: file.name,
-      previewUrl: URL.createObjectURL(file),
-      storageBucket: check.bucket,
-      mimeType: file.type || 'video/mp4',
+      storageBucket: STORAGE_BUCKETS.LODGE_VIDEOS,
+      mimeType: check.normalizedMimeType,
       sizeBytes: file.size,
-      progress: 10,
+      uploadedBytes: 0,
+      progress: 2,
       status: 'uploading',
+      transport: 'xhr',
       rawFile: file,
     };
 
-    setUploadedMedia((prev) => [...prev, draft]);
-    void processStorageMediaUpload(file, kind, draftId);
-    e.target.value = '';
+    setUploadedMedia((prev) => [...prev.filter((m) => m.type !== 'video'), draft]);
+
+    let stableFile: File = file;
+    if (file.size <= 80 * 1024 * 1024 && typeof file.arrayBuffer === 'function') {
+      try {
+        const buf = await file.arrayBuffer();
+        if (buf.byteLength <= 0) {
+          throw new Error('Selected video file resolved to 0 bytes.');
+        }
+        stableFile = new File([buf], file.name, {
+          type: check.normalizedMimeType,
+          lastModified: file.lastModified,
+        });
+      } catch (readErr: unknown) {
+        inputEl.value = '';
+        videoUploadLockRef.current = false;
+        const errName = readErr instanceof Error && readErr.name ? readErr.name : 'FileReadError';
+        const errMsg = readErr instanceof Error ? readErr.message : String(readErr);
+        const detail = `${file.name}: [file_read] ${errName}: ${errMsg} · requestSent=no · aborted=no`;
+        setUploadedMedia((prev) =>
+          prev.map((m) =>
+            m.id === draftId ? { ...m, status: 'failed', progress: 0, error: detail } : m
+          )
+        );
+        showToast('error', detail);
+        return;
+      }
+    }
+
+    // Reset input only AFTER buffering/snapshotting the selected File handle
+    inputEl.value = '';
+    const previewBlobUrl = URL.createObjectURL(stableFile);
+    setUploadedMedia((prev) =>
+      prev.map((m) =>
+        m.id === draftId ? { ...m, previewUrl: previewBlobUrl, rawFile: stableFile } : m
+      )
+    );
+
+    void processStorageMediaUpload(stableFile, 'room_video', draftId, 10, previousVideo);
   };
 
-  const handlePrivateDocUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const retryMediaUpload = async (item: UploadedMediaDraft) => {
+    const kind = resolveUploadKindFromMedia(item.type, item.category);
+    const isVideo = kind === 'room_video' || kind === 'walkthrough_video';
+    if (isVideo && videoUploadLockRef.current) {
+      showToast('info', 'Room video upload is already in progress.');
+      return;
+    }
+    const idx = uploadedMedia.findIndex((m) => m.id === item.id);
+    const displayOrder = Math.max(0, idx);
 
-    const check = validateStorageFile(
-      { name: file.name, type: file.type, size: file.size },
-      'property_document'
-    );
-    if (!check.valid) {
-      showToast('error', check.error || `${file.name} failed document validation.`);
-      e.target.value = '';
+    // If Storage upload already succeeded and only property_media metadata save failed,
+    // preserve the uploaded Storage object and retry metadata persistence under the same UUID.
+    if (item.storagePath && item.storageBucket) {
+      setUploadedMedia((prev) =>
+        prev.map((m) =>
+          m.id === item.id ? { ...m, status: 'uploading', progress: 95, error: undefined } : m
+        )
+      );
+      const draftReady = await ensureDraftPersistedBeforeUpload(activeFormPropertyId);
+      if (!draftReady.ok) {
+        setUploadedMedia((prev) =>
+          prev.map((m) =>
+            m.id === item.id
+              ? {
+                  ...m,
+                  status: 'failed',
+                  progress: 0,
+                  error: draftReady.error || 'Could not confirm draft lodge record.',
+                }
+              : m
+          )
+        );
+        showToast('error', draftReady.error || 'Could not confirm draft lodge record.');
+        return;
+      }
+      const categoryForRow: MediaCategory = kind === 'lodge_photo' ? 'exterior' : 'room';
+      const typeForRow: 'image' | 'video' = isVideo ? 'video' : 'image';
+      const metadataSave = await saveDraftPropertyMediaItem({
+        propertyId: activeFormPropertyId,
+        mediaId: item.id,
+        type: typeForRow,
+        category: categoryForRow,
+        storageBucket: item.storageBucket,
+        storagePath: item.storagePath,
+        signedUrl: item.previewUrl,
+        fileName: item.name,
+        mimeType: item.mimeType,
+        sizeBytes: item.sizeBytes,
+        displayOrder,
+      });
+      if (!metadataSave.ok) {
+        setUploadedMedia((prev) =>
+          prev.map((m) =>
+            m.id === item.id
+              ? {
+                  ...m,
+                  status: 'failed',
+                  progress: 0,
+                  error:
+                    metadataSave.error ||
+                    'Uploaded file to Storage, but failed to save database metadata.',
+                }
+              : m
+          )
+        );
+        showToast('error', metadataSave.error || 'Failed to save media record.');
+        return;
+      }
+      setUploadedMedia((prev) =>
+        prev.map((m) =>
+          m.id === item.id ? { ...m, progress: 100, status: 'ready', error: undefined } : m
+        )
+      );
       return;
     }
 
-    const draftId = `pdoc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    const localUrl = URL.createObjectURL(file);
-    const docDraft: UploadedDocDraft = {
-      id: draftId,
-      documentType: selectedDocType,
-      storageBucket: STORAGE_BUCKETS.PROPERTY_DOCUMENTS,
-      storagePath: `${currentUser.uid}/${activeFormPropertyId}/property_document/${file.name}`,
-      fileName: file.name,
-      mimeType: file.type || 'application/pdf',
-      fileSizeBytes: file.size,
-      isPrivate: true,
-      progress: 10,
-      status: 'uploading',
-      rawFile: file,
-      localObjectUrl: localUrl,
-    };
-
-    setUploadedDocs((prev) => [...prev, docDraft]);
-    if (!landlordDoc.trim() || landlordDoc === 'Signed_Landlord_Authorization.pdf') {
-      setLandlordDoc(file.name);
-    }
-    void processPrivateDocUpload(file, draftId);
-    e.target.value = '';
-  };
-
-  const retryFailedMedia = (item: UploadedMediaDraft) => {
     if (!item.rawFile) return;
-    const kind = resolveUploadKindFromMedia(item.type, item.category);
+    if (isVideo) videoUploadLockRef.current = true;
     setUploadedMedia((prev) =>
       prev.map((m) =>
-        m.id === item.id ? { ...m, status: 'uploading', progress: 10, error: undefined } : m
+        m.id === item.id
+          ? {
+              ...m,
+              status: 'uploading',
+              progress: 5,
+              error: undefined,
+            }
+          : m
       )
     );
-    void processStorageMediaUpload(item.rawFile, kind, item.id, item.roomNumber);
-  };
-
-  const retryFailedDoc = (docItem: UploadedDocDraft) => {
-    if (!docItem.rawFile) return;
-    setUploadedDocs((prev) =>
-      prev.map((d) =>
-        d.id === docItem.id ? { ...d, status: 'uploading', progress: 10, error: undefined } : d
-      )
-    );
-    void processPrivateDocUpload(docItem.rawFile, docItem.id);
+    void processStorageMediaUpload(item.rawFile, kind, item.id, displayOrder);
   };
 
   const removeMediaById = async (item: UploadedMediaDraft) => {
+    if (item.type === 'video') {
+      videoUploadLockRef.current = false;
+    }
+    if (uploadControlsRef.current[item.id]) {
+      await uploadControlsRef.current[item.id].cancel().catch(() => {});
+      delete uploadControlsRef.current[item.id];
+    }
     setUploadedMedia((prev) => prev.filter((m) => m.id !== item.id));
-    if (item.newlyUploaded && item.storagePath) {
-      await deleteStorageObject(item.storageBucket, item.storagePath);
-    }
-  };
-
-  const removeDocById = async (docItem: UploadedDocDraft) => {
-    setUploadedDocs((prev) => prev.filter((d) => d.id !== docItem.id));
-    if (docItem.newlyUploaded && docItem.storagePath) {
-      await deleteStorageObject(STORAGE_BUCKETS.PROPERTY_DOCUMENTS, docItem.storagePath);
-    }
-  };
-
-  const handlePreviewPrivateDoc = async (docItem: UploadedDocDraft) => {
-    if (docItem.storagePath && supabaseStorageLive) {
-      const res = await getPrivateDocumentSignedUrl(docItem.storagePath);
-      if (res.signedUrl) {
-        setSignedDocPreview({ fileName: docItem.fileName, url: res.signedUrl });
-        return;
-      }
-      if (!docItem.localObjectUrl) {
-        showToast('error', res.error || 'Unable to fetch signed URL.');
-        return;
-      }
-    }
-    if (docItem.localObjectUrl) {
-      setSignedDocPreview({
-        fileName: docItem.fileName,
-        url: docItem.localObjectUrl,
-        isFallbackLocal: true,
+    if (item.storagePath) {
+      await deleteDraftPropertyMediaItem({
+        propertyId: activeFormPropertyId,
+        storageBucket: item.storageBucket,
+        storagePath: item.storagePath,
       });
-      return;
     }
-    showToast(
-      'info',
-      `Private document stored at property-documents/${docItem.storagePath}. Connect live Supabase credentials to mint signed preview URLs.`
-    );
+  };
+
+  const reorderRoomPhoto = (itemId: string, direction: 'up' | 'down') => {
+    setUploadedMedia((prev) => {
+      const roomPhotoIds = prev
+        .filter((m) => m.type === 'image' && m.category !== 'exterior' && m.category !== 'road')
+        .map((m) => m.id);
+      const pos = roomPhotoIds.indexOf(itemId);
+      const targetPos = direction === 'up' ? pos - 1 : pos + 1;
+      if (pos < 0 || targetPos < 0 || targetPos >= roomPhotoIds.length) return prev;
+      const swapId = roomPhotoIds[targetPos];
+      const indexA = prev.findIndex((m) => m.id === itemId);
+      const indexB = prev.findIndex((m) => m.id === swapId);
+      if (indexA < 0 || indexB < 0) return prev;
+      const copy = [...prev];
+      const temp = copy[indexA];
+      copy[indexA] = copy[indexB];
+      copy[indexB] = temp;
+      return copy;
+    });
   };
 
   const handleSelectRegisteredLandlord = (id: string) => {
@@ -801,26 +1023,33 @@ export function AgentDashboard() {
     if (found) {
       setLandlordName(found.fullName);
       setLandlordPhone(found.phone);
-      setLandlordDoc(found.consentDocUrl);
     }
   };
 
   const submitLodgeForm = async (saveAsDraft: boolean) => {
-    const stillUploading =
-      uploadedMedia.some((m) => m.status === 'uploading') ||
-      uploadedDocs.some((d) => d.status === 'uploading');
+    if (submittingLodge) return;
+
+    const stillUploading = uploadedMedia.some((m) => m.status === 'uploading');
     if (stillUploading) {
-      showToast('error', 'Wait for all Supabase Storage file uploads to complete first.');
+      showToast(
+        'error',
+        'Wait for all photo and video uploads to finish before saving.'
+      );
       return;
     }
 
-    const hasFailed =
-      uploadedMedia.some((m) => m.status === 'failed') ||
-      uploadedDocs.some((d) => d.status === 'failed');
+    const hasFailed = uploadedMedia.some((m) => m.status === 'failed');
     if (hasFailed) {
       showToast('error', 'Retry or remove failed uploads before submitting.');
       return;
     }
+
+    const lodgeTypeCheck = validateLodgeTypeText(accommodationType);
+    if (!saveAsDraft && !lodgeTypeCheck.valid) {
+      showToast('error', lodgeTypeCheck.error || 'Enter the lodge type.');
+      return;
+    }
+    const cleanAccommodationType = lodgeTypeCheck.normalized || 'Self Contain';
 
     if (!saveAsDraft) {
       if (!coordsSelected) {
@@ -840,9 +1069,19 @@ export function AgentDashboard() {
         showToast('error', locationCheck.error || 'Confirm the actual lodge entrance location.');
         return;
       }
-      const mediaCheck = validateLodgeMediaRequirements(uploadedMedia, { requireRoadImage: true });
+      const mediaCheck = validateLodgeMediaRequirements(uploadedMedia);
       if (!mediaCheck.valid) {
-        showToast('error', mediaCheck.error || 'Check uploaded lodge & approach-road photos.');
+        showToast(
+          'error',
+          mediaCheck.error || 'Upload 1 Lodge Entrance Photo, 2–4 Room Photos, and 1 Room Video.'
+        );
+        return;
+      }
+      if (!agreedListingPolicies) {
+        showToast(
+          'error',
+          'Please confirm compliance with the mandatory Agent Listing & Approval Policies before submitting.'
+        );
         return;
       }
     }
@@ -851,11 +1090,16 @@ export function AgentDashboard() {
       ? inferUturuLocationArea(mapCoords, preciseAddress)
       : locationArea;
 
+    const acceptedListingVersionIds = mandatoryListingPolicies
+      .map((p) => p.publishedVersion?.versionId)
+      .filter((id): id is string => Boolean(id));
+
     setSubmittingLodge(true);
     const payload = {
       propertyId: activeFormPropertyId,
       title,
-      category,
+      category: cleanAccommodationType,
+      accommodationType: cleanAccommodationType,
       locationArea: derivedLocationArea,
       preciseAddress,
       coordinates: coordsSelected ? mapCoords : undefined,
@@ -875,8 +1119,9 @@ export function AgentDashboard() {
       landlordPhone,
       caretakerName,
       caretakerPhone,
-      landlordAuthorizationDoc: uploadedDocs[0]?.fileName || landlordDoc,
       saveAsDraft,
+      agreedListingPolicies,
+      acceptedPolicyVersionIds: acceptedListingVersionIds,
       mediaNames: uploadedMedia.map((m) => ({
         id: m.id,
         type: m.type,
@@ -889,14 +1134,6 @@ export function AgentDashboard() {
         roomId: m.roomId,
         roomNumber: m.roomNumber,
         sizeBytes: m.sizeBytes,
-      })),
-      propertyDocuments: uploadedDocs.map((d) => ({
-        id: d.id,
-        documentType: d.documentType,
-        storagePath: d.storagePath,
-        fileName: d.fileName,
-        mimeType: d.mimeType,
-        fileSizeBytes: d.fileSizeBytes,
       })),
     };
 
@@ -976,9 +1213,14 @@ export function AgentDashboard() {
     }
   };
 
-  const images = uploadedMedia.filter((m) => m.type === 'image');
-  const roadImagesCount = images.filter((m) => m.category === 'road').length;
-  const videos = uploadedMedia.filter((m) => m.type === 'video');
+  const entrancePhoto = uploadedMedia.find(
+    (m) => m.type === 'image' && m.category === 'exterior'
+  );
+  const roomPhotos = uploadedMedia.filter(
+    (m) => m.type === 'image' && m.category !== 'exterior' && m.category !== 'road'
+  );
+  const roomVideo = uploadedMedia.find((m) => m.type === 'video');
+  const anyMediaInFlight = uploadedMedia.some((m) => m.status === 'uploading');
 
   return (
     <div className="bg-slate-50 min-h-screen text-[#111827]">
@@ -1037,29 +1279,34 @@ export function AgentDashboard() {
               <p className="text-sm text-slate-500">No lodges uploaded yet.</p>
             ) : (
               <div className="space-y-4">
-                {myLodges.map((p) => (
+                {myLodges.map((p) => {
+                  const coverItem =
+                    p.media?.find((m) => m.type === 'image' && m.category === 'exterior') ||
+                    p.media?.find((m) => m.type === 'image');
+                  return (
                   <div
                     key={p.propertyId}
                     className="border border-slate-200 rounded-2xl p-4 space-y-4"
                   >
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                       <div className="flex gap-3.5">
-                        {p.coverImageUrl ? (
-                          <img
-                            src={p.coverImageUrl}
-                            alt={p.title}
-                            className="w-20 h-16 rounded-xl object-cover border border-slate-200 shrink-0"
-                          />
-                        ) : (
-                          <div className="w-20 h-16 rounded-xl bg-slate-100 border border-slate-200 flex items-center justify-center text-slate-400 shrink-0">
-                            <Building2 className="w-5 h-5" />
-                          </div>
-                        )}
+                        <SignedStorageImage
+                          src={p.coverImageUrl || coverItem?.url}
+                          storageBucket={coverItem?.storageBucket}
+                          storagePath={coverItem?.storagePath}
+                          alt={p.title}
+                          className="w-20 h-16 rounded-xl object-cover border border-slate-200 shrink-0"
+                          fallback={
+                            <div className="w-20 h-16 rounded-xl bg-slate-100 border border-slate-200 flex items-center justify-center text-slate-400 shrink-0">
+                              <Building2 className="w-5 h-5" />
+                            </div>
+                          }
+                        />
                         <div className="space-y-1">
                           <div className="flex flex-wrap items-center gap-2 text-xs">
                             <span className="font-semibold text-[#111827]">{p.locationArea}</span>
                             <span>·</span>
-                            <span className="text-slate-600">{p.category}</span>
+                            <span className="text-slate-600">{p.accommodationType || p.category}</span>
                             <span>·</span>
                             <span
                               className={`font-bold ${
@@ -1108,10 +1355,10 @@ export function AgentDashboard() {
                         {p.lodgeStatus === 'Draft' && (
                           <button
                             type="button"
-                            onClick={() => toggleLodgeAvailability(p.propertyId, 'Pending')}
+                            onClick={() => startEditingLodge(p)}
                             className="px-3.5 py-2 text-xs font-semibold text-white bg-[#16A34A] rounded-xl"
                           >
-                            Submit for Approval
+                            Complete &amp; Submit
                           </button>
                         )}
                         <button
@@ -1182,7 +1429,8 @@ export function AgentDashboard() {
                       </div>
                     )}
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -1200,9 +1448,7 @@ export function AgentDashboard() {
             <div className="flex items-center justify-between border-b border-slate-100 pb-4">
               <div>
                 <h2 className="text-lg font-display font-bold text-[#111827]">
-                  {editingPropertyId
-                    ? 'Edit Lodge, Photos & Verification Documents'
-                    : 'Add New Lodge'}
+                  {editingPropertyId ? 'Edit Lodge & Media' : 'Add New Lodge'}
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
                   Annual rent goes directly to the verified landlord bank account. Agent Fee is fixed automatically at {settings.agentCommissionPct}%.
@@ -1222,28 +1468,30 @@ export function AgentDashboard() {
 
             <div className="grid sm:grid-cols-2 gap-4">
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Lodge Title</label>
+                <label htmlFor="agent-lodge-title" className="block text-xs font-medium text-slate-700 mb-1">
+                  Lodge Name
+                </label>
                 <input
+                  id="agent-lodge-title"
                   required
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
-                  placeholder="e.g. Campus Villa Lodge — Self Contain"
+                  placeholder="e.g. Campus Villa Lodge"
                   className="w-full px-3 py-2.5 text-sm border border-slate-200 rounded-xl"
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Room Type</label>
-                <select
-                  value={category}
-                  onChange={(e) => setCategory(e.target.value as PropertyCategory)}
+                <label htmlFor="agent-lodge-type" className="block text-xs font-medium text-slate-700 mb-1">
+                  Lodge Type
+                </label>
+                <input
+                  id="agent-lodge-type"
+                  required
+                  value={accommodationType}
+                  onChange={(e) => setAccommodationType(e.target.value)}
+                  placeholder="e.g. Self Contain, Studio Room, 2-Bedroom Flat, Annex"
                   className="w-full px-3 py-2.5 text-sm border border-slate-200 rounded-xl bg-white"
-                >
-                  {ROOM_TYPE_OPTIONS.map((rt) => (
-                    <option key={rt} value={rt}>
-                      {rt}
-                    </option>
-                  ))}
-                </select>
+                />
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
@@ -1452,437 +1700,389 @@ export function AgentDashboard() {
                     className="w-full px-3 py-2.5 text-sm font-mono border border-slate-200 rounded-xl"
                   />
                 </div>
-                <div className="sm:col-span-2">
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Landlord Authorization Document Reference
-                  </label>
-                  <input
-                    required
-                    value={landlordDoc}
-                    onChange={(e) => setLandlordDoc(e.target.value)}
-                    className="w-full px-3 py-2.5 text-sm border border-slate-200 rounded-xl"
-                  />
-                </div>
               </div>
             </div>
 
-            {/* Supabase Storage Multi-Bucket Media & Private Documents Upload */}
-            <div className="border border-slate-200 rounded-2xl p-5 space-y-5 bg-slate-50">
+            {/* Simplified Lodge Media Uploads: 1 Entrance Photo + 2-4 Room Photos + 1 Room Video */}
+            <div className="border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-5 bg-slate-50">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-sm font-display font-bold text-[#111827]">
-                    Supabase Storage Media &amp; Verification Uploads (min 3 photos total, incl. ≥1 Approach Road photo)
+                    Lodge Photos &amp; Room Video
                   </h3>
                   <p className="text-xs text-slate-600 mt-0.5">
                     {supabaseStorageLive
-                      ? 'Connected to live ABSU-LodgeSafe Supabase Storage buckets (lodge-images, room-images, lodge-videos, road-media, property-documents).'
-                      : 'Preview & validation mode active against exact ABSU-LodgeSafe bucket structure (configure Supabase auth session for live bucket persistence).'}
+                      ? 'Files save directly to private ABSU LodgeSafe Storage under your verified draft UUID.'
+                      : 'Validation & preview mode active (1 Entrance Photo, 2–4 Room Photos, 1 Room Video).'}
                   </p>
                 </div>
                 <span className="text-xs font-mono font-bold text-[#16A34A]">
-                  Photos: {images.length}/18 (Road: {roadImagesCount}) · Videos: {videos.length}/4 · Docs: {uploadedDocs.length}
+                  Entrance: {entrancePhoto ? 1 : 0}/1 · Rooms: {roomPhotos.length}/4 · Video: {roomVideo ? 1 : 0}/1
                 </span>
               </div>
 
-              {/* 4 Public Media Bucket Controls */}
-              <div className="grid md:grid-cols-2 gap-3">
-                {/* Bucket 1: lodge-images */}
-                <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-bold text-[#111827]">
-                      1. Lodge Photographs (Exterior)
-                    </span>
-                    <span className="text-[11px] font-mono text-[#15803D]">lodge-images · ≤5MB</span>
+              {/* 1. Upload Lodge Entrance Photo (1 required) */}
+              <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs sm:text-sm font-bold text-[#111827]">
+                      1. Upload Lodge Entrance Photo (Required · 1 photo)
+                    </h4>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      Front compound gate or main entrance view · JPEG, PNG, WebP, AVIF saved privately to Supabase Storage.
+                    </p>
                   </div>
-                  <p className="text-[11px] text-slate-500">
-                    Building front, compound gate, tank/borehole, generator house.
-                  </p>
-                  <label className="inline-flex items-center gap-2 px-3.5 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-semibold text-[#111827] hover:border-[#16A34A] cursor-pointer">
+                  <label className="min-h-[44px] inline-flex items-center gap-2 px-3.5 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-semibold text-[#111827] hover:border-[#16A34A] cursor-pointer">
                     <ImagePlus className="w-4 h-4 text-[#16A34A]" />
-                    <span>Upload Lodge Photos</span>
+                    <span>{entrancePhoto ? 'Replace Photo' : 'Upload Entrance Photo'}</span>
                     <input
                       type="file"
-                      multiple
-                      accept=".jpg,.jpeg,.png,.webp"
-                      onChange={(e) => handleBucketImagesUpload(e, 'lodge_photo', 'exterior')}
+                      accept=".jpg,.jpeg,.png,.webp,.avif,image/jpeg,image/png,image/webp,image/avif"
+                      onChange={(e) => void handleEntrancePhotoUpload(e)}
                       className="hidden"
                     />
                   </label>
                 </div>
 
-                {/* Bucket 2: room-images */}
-                <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-bold text-[#111827]">
-                      2. Room Photographs
-                    </span>
-                    <span className="text-[11px] font-mono text-[#15803D]">room-images · ≤5MB</span>
-                  </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <select
-                      aria-label="Room photo area"
-                      value={roomPhotoSubCategory}
-                      onChange={(e) =>
-                        setRoomPhotoSubCategory(e.target.value as 'room' | 'bathroom' | 'kitchen')
-                      }
-                      className="px-2.5 py-1.5 text-[11px] border border-slate-300 rounded-lg bg-white"
-                    >
-                      <option value="room">Room Interior</option>
-                      <option value="bathroom">Bathroom / Toilet</option>
-                      <option value="kitchen">Kitchenette</option>
-                    </select>
-                    <select
-                      aria-label="Assign room unit"
-                      value={selectedRoomNumberTag}
-                      onChange={(e) => setSelectedRoomNumberTag(e.target.value)}
-                      className="px-2.5 py-1.5 text-[11px] border border-slate-300 rounded-lg bg-white"
-                    >
-                      <option value="">All / Shared Room</option>
-                      {Array.from({ length: Math.max(1, Math.min(20, Number(availableRooms) || 3)) }).map(
-                        (_, i) => {
-                          const rn = `Room ${101 + i}`;
-                          return (
-                            <option key={rn} value={rn}>
-                              Assign to {rn}
-                            </option>
-                          );
-                        }
-                      )}
-                    </select>
-                  </div>
-                  <label className="inline-flex items-center gap-2 px-3.5 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-semibold text-[#111827] hover:border-[#16A34A] cursor-pointer">
-                    <ImagePlus className="w-4 h-4 text-[#16A34A]" />
-                    <span>Upload Room Photos</span>
-                    <input
-                      type="file"
-                      multiple
-                      accept=".jpg,.jpeg,.png,.webp"
-                      onChange={(e) =>
-                        handleBucketImagesUpload(
-                          e,
-                          'room_photo',
-                          roomPhotoSubCategory,
-                          selectedRoomNumberTag || undefined
-                        )
-                      }
-                      className="hidden"
-                    />
-                  </label>
-                </div>
-
-                {/* Bucket 3: lodge-videos */}
-                <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-bold text-[#111827]">
-                      3. Lodge Walkthrough Video
-                    </span>
-                    <span className="text-[11px] font-mono text-[#15803D]">lodge-videos · ≤50MB</span>
-                  </div>
-                  <p className="text-[11px] text-slate-500">
-                    Continuous unedited walkthrough showing room, bath, and compound entrance.
-                  </p>
-                  <label className="inline-flex items-center gap-2 px-3.5 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-semibold text-[#111827] hover:border-[#16A34A] cursor-pointer">
-                    <Film className="w-4 h-4 text-[#16A34A]" />
-                    <span>Upload Walkthrough Video</span>
-                    <input
-                      type="file"
-                      accept=".mp4,.mov,.webm,video/mp4,video/quicktime,video/webm"
-                      onChange={(e) => handleBucketVideoUpload(e, 'walkthrough_video', 'room')}
-                      className="hidden"
-                    />
-                  </label>
-                </div>
-
-                {/* Bucket 4: road-media */}
-                <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-bold text-[#111827]">
-                      4. Approach Road Photos &amp; Video
-                    </span>
-                    <span className="text-[11px] font-mono text-[#15803D]">road-media</span>
-                  </div>
-                  <p className="text-[11px] text-slate-500">
-                    Required so students can inspect Uturu access lane conditions online.
-                  </p>
-                  <div className="flex flex-wrap gap-2">
-                    <label className="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-semibold text-[#111827] hover:border-[#16A34A] cursor-pointer">
-                      <ImagePlus className="w-3.5 h-3.5 text-[#16A34A]" />
-                      <span>Road Photos (≤5MB)</span>
-                      <input
-                        type="file"
-                        multiple
-                        accept=".jpg,.jpeg,.png,.webp"
-                        onChange={(e) => handleBucketImagesUpload(e, 'road_photo', 'road')}
-                        className="hidden"
+                {entrancePhoto && (
+                  <div className="border border-slate-200 rounded-xl overflow-hidden max-w-sm bg-white">
+                    <div className="relative aspect-[4/3] bg-slate-100">
+                      <SignedStorageImage
+                        src={entrancePhoto.previewUrl}
+                        storageBucket={entrancePhoto.storageBucket}
+                        storagePath={entrancePhoto.storagePath}
+                        alt={entrancePhoto.name}
+                        className="w-full h-full object-cover"
                       />
-                    </label>
-                    <label className="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-semibold text-[#111827] hover:border-[#16A34A] cursor-pointer">
-                      <Film className="w-3.5 h-3.5 text-[#16A34A]" />
-                      <span>Road Video (≤50MB)</span>
-                      <input
-                        type="file"
-                        accept=".mp4,.mov,.webm,video/mp4,video/quicktime,video/webm"
-                        onChange={(e) => handleBucketVideoUpload(e, 'road_video', 'road')}
-                        className="hidden"
-                      />
-                    </label>
-                  </div>
-                </div>
-              </div>
-
-              {/* Image Previews with Per-File Bucket Tag, Progress, Retry, and Remove */}
-              {images.length > 0 && (
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-                  {images.map((img) => (
-                    <div
-                      key={img.id}
-                      className="bg-white border border-slate-200 rounded-xl overflow-hidden"
-                    >
-                      <div className="relative aspect-[4/3] bg-slate-100">
-                        <img
-                          src={img.previewUrl}
-                          alt={img.name}
-                          className="w-full h-full object-cover"
-                        />
-                        <span className="absolute bottom-1.5 left-1.5 px-2 py-0.5 bg-black/75 text-white text-[10px] font-mono rounded">
-                          {img.storageBucket} · {img.category}
-                          {img.roomNumber ? ` (${img.roomNumber})` : ''}
-                        </span>
-                        <button
-                          type="button"
-                          aria-label={`Remove ${img.name}`}
-                          onClick={() => void removeMediaById(img)}
-                          className="absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-black/70 text-white flex items-center justify-center hover:bg-rose-700"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                      <div className="px-2.5 py-2 text-[11px] space-y-1">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="truncate font-medium">{img.name}</span>
-                          <span className="font-mono text-slate-400 shrink-0">
-                            {formatStorageBytes(img.sizeBytes)}
-                          </span>
-                        </div>
-                        {img.status === 'uploading' && (
-                          <div className="w-full bg-slate-200 h-1.5 rounded-full overflow-hidden">
-                            <div
-                              className="bg-[#16A34A] h-full transition-all"
-                              style={{ width: `${img.progress}%` }}
-                            />
-                          </div>
-                        )}
-                        {img.status === 'failed' && (
-                          <div className="flex items-center justify-between gap-2 text-rose-700">
-                            <span className="truncate">{img.error || 'Upload error'}</span>
-                            <button
-                              type="button"
-                              onClick={() => retryFailedMedia(img)}
-                              className="inline-flex items-center gap-1 font-bold shrink-0"
-                            >
-                              <RefreshCw className="w-3 h-3" />
-                              <span>Retry</span>
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {/* Video Previews with Progress, Retry, and Remove */}
-              {videos.map((vid) => (
-                <div key={vid.id} className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-                  <video controls playsInline src={vid.previewUrl} className="w-full max-h-56 bg-black" />
-                  <div className="px-3.5 py-2.5 space-y-1.5 text-xs">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-medium truncate">
-                        {vid.name} · <span className="font-mono text-[#15803D]">{vid.storageBucket}</span> ({vid.category}) · {formatStorageBytes(vid.sizeBytes)}
+                      <span className="absolute bottom-1.5 left-1.5 px-2 py-0.5 bg-black/75 text-white text-[10px] font-mono rounded">
+                        Entrance · {entrancePhoto.status === 'ready' ? 'Uploaded' : `${entrancePhoto.progress}%`}
                       </span>
-                      <div className="flex items-center gap-3 shrink-0">
-                        {vid.status === 'failed' && (
+                      <button
+                        type="button"
+                        aria-label={`Remove ${entrancePhoto.name}`}
+                        onClick={() => void removeMediaById(entrancePhoto)}
+                        className="absolute top-1.5 right-1.5 w-7 h-7 rounded-full bg-black/70 text-white flex items-center justify-center hover:bg-rose-700"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                    <div className="px-3 py-2 text-[11px] space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate font-medium">{entrancePhoto.name}</span>
+                        <span className="font-mono text-slate-500 shrink-0">
+                          {formatStorageBytes(entrancePhoto.sizeBytes)}
+                        </span>
+                      </div>
+                      {entrancePhoto.status === 'uploading' && (
+                        <div className="w-full bg-slate-200 h-1.5 rounded-full overflow-hidden">
+                          <div
+                            className="bg-[#16A34A] h-full transition-all"
+                            style={{ width: `${entrancePhoto.progress}%` }}
+                          />
+                        </div>
+                      )}
+                      {entrancePhoto.status === 'failed' && (
+                        <div className="flex items-center justify-between gap-2 text-rose-700">
+                          <span className="truncate">{entrancePhoto.error || 'Upload error'}</span>
                           <button
                             type="button"
-                            onClick={() => retryFailedMedia(vid)}
-                            className="inline-flex items-center gap-1 text-amber-800 font-bold"
+                            onClick={() => retryMediaUpload(entrancePhoto)}
+                            className="inline-flex items-center gap-1 font-bold shrink-0"
                           >
                             <RefreshCw className="w-3 h-3" />
                             <span>Retry</span>
                           </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => void removeMediaById(vid)}
-                          className="text-rose-700 font-semibold"
-                        >
-                          Remove Video
-                        </button>
-                      </div>
+                        </div>
+                      )}
                     </div>
-                    {vid.status === 'uploading' && (
-                      <div className="w-full bg-slate-200 h-1.5 rounded-full overflow-hidden">
-                        <div
-                          className="bg-[#16A34A] h-full transition-all"
-                          style={{ width: `${vid.progress}%` }}
-                        />
-                      </div>
-                    )}
-                    {vid.status === 'failed' && (
-                      <p className="text-[11px] text-rose-700">{vid.error || 'Video upload failed.'}</p>
-                    )}
                   </div>
-                </div>
-              ))}
+                )}
+              </div>
 
-              {/* Bucket 5: Private property-documents */}
-              <div className="bg-white border border-emerald-300 rounded-xl p-4 space-y-3">
+              {/* 2. Upload Room Photos (2 to 4 required, multi-select, reorder, replace, remove) */}
+              <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <p className="text-xs font-bold text-[#111827] flex items-center gap-1.5">
-                      <Lock className="w-3.5 h-3.5 text-[#16A34A]" />
-                      <span>5. Private Property Verification Documents (property-documents)</span>
-                    </p>
-                    <p className="text-[11px] text-slate-600 mt-0.5">
-                      Strictly private bucket ({BUCKET_LIMITS['property-documents'].allowedExtensions.join(', ').toUpperCase()}, ≤10MB). Visible only to you and authorized SUG / Super Admins via signed URLs.
+                    <h4 className="text-xs sm:text-sm font-bold text-[#111827]">
+                      2. Upload Room Photos (Required · 2 to 4 photos)
+                    </h4>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      Select multiple room photos from your gallery at once. Supports JPEG, PNG, WebP, AVIF saved privately to Supabase Storage.
                     </p>
                   </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <select
-                    aria-label="Private document type"
-                    value={selectedDocType}
-                    onChange={(e) => setSelectedDocType(e.target.value as PropertyDocumentType)}
-                    className="px-3 py-2 text-xs border border-slate-300 rounded-xl bg-white"
+                  <label
+                    className={`min-h-[44px] inline-flex items-center gap-2 px-3.5 py-2 border rounded-xl text-xs font-semibold ${
+                      roomPhotos.length >= 4
+                        ? 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed'
+                        : 'bg-slate-50 border-slate-300 text-[#111827] hover:border-[#16A34A] cursor-pointer'
+                    }`}
                   >
-                    <option value="landlord_authorization">Landlord Authorization Letter</option>
-                    <option value="property_ownership_proof">Ownership / Consent Document</option>
-                    <option value="agent_verification_doc">Agent Caretaker Delegation Doc</option>
-                    <option value="tenancy_agreement">Standard Tenancy Sample</option>
-                  </select>
-                  <label className="inline-flex items-center gap-2 px-3.5 py-2 bg-emerald-50 border border-emerald-300 rounded-xl text-xs font-bold text-[#15803D] hover:bg-emerald-100 cursor-pointer">
-                    <FileText className="w-4 h-4" />
-                    <span>Upload Private Verification Doc</span>
+                    <ImagePlus className="w-4 h-4 text-[#16A34A]" />
+                    <span>
+                      {roomPhotos.length >= 4
+                        ? '4/4 Room Photos Added'
+                        : `Select Room Photos (${roomPhotos.length}/4)`}
+                    </span>
                     <input
                       type="file"
-                      accept=".pdf,.jpg,.jpeg,.png,.webp,application/pdf"
-                      onChange={handlePrivateDocUpload}
+                      multiple
+                      disabled={roomPhotos.length >= 4}
+                      accept=".jpg,.jpeg,.png,.webp,.avif,image/jpeg,image/png,image/webp,image/avif"
+                      onChange={(e) => void handleRoomPhotosUpload(e)}
                       className="hidden"
                     />
                   </label>
                 </div>
 
-                {uploadedDocs.length > 0 && (
-                  <div className="space-y-2">
-                    {uploadedDocs.map((docItem) => (
+                {roomPhotos.length > 0 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                    {roomPhotos.map((img, idx) => (
                       <div
-                        key={docItem.id}
-                        className="border border-slate-200 rounded-xl p-3 text-xs space-y-1.5 bg-slate-50"
+                        key={img.id}
+                        className="bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col"
                       >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="min-w-0">
-                            <p className="font-semibold text-[#111827] truncate flex items-center gap-1.5">
-                              <Lock className="w-3 h-3 text-[#16A34A] shrink-0" />
-                              <span>{docItem.fileName}</span>
-                            </p>
-                            <p className="text-[11px] font-mono text-slate-500">
-                              {docItem.documentType} · {formatStorageBytes(docItem.fileSizeBytes)} · private
-                            </p>
+                        <div className="relative aspect-[4/3] bg-slate-100">
+                          <SignedStorageImage
+                            src={img.previewUrl}
+                            storageBucket={img.storageBucket}
+                            storagePath={img.storagePath}
+                            alt={img.name}
+                            className="w-full h-full object-cover"
+                          />
+                          <span className="absolute bottom-1.5 left-1.5 px-2 py-0.5 bg-black/75 text-white text-[10px] font-mono rounded">
+                            Room #{idx + 1} · {img.status === 'ready' ? 'Ready' : `${img.progress}%`}
+                          </span>
+                          <button
+                            type="button"
+                            aria-label={`Remove ${img.name}`}
+                            onClick={() => void removeMediaById(img)}
+                            className="absolute top-1.5 right-1.5 w-7 h-7 rounded-full bg-black/70 text-white flex items-center justify-center hover:bg-rose-700"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        </div>
+                        <div className="px-2.5 py-2 text-[11px] space-y-2 flex-1 flex flex-col justify-between">
+                          <div>
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="truncate font-medium">{img.name}</span>
+                              <span className="font-mono text-slate-500 shrink-0">
+                                {formatStorageBytes(img.sizeBytes)}
+                              </span>
+                            </div>
+                            {img.status === 'uploading' && (
+                              <div className="mt-1.5 w-full bg-slate-200 h-1.5 rounded-full overflow-hidden">
+                                <div
+                                  className="bg-[#16A34A] h-full transition-all"
+                                  style={{ width: `${img.progress}%` }}
+                                />
+                              </div>
+                            )}
+                            {img.status === 'failed' && (
+                              <div className="mt-1 flex items-center justify-between gap-2 text-rose-700">
+                                <span className="truncate">{img.error || 'Upload error'}</span>
+                                <button
+                                  type="button"
+                                  onClick={() => retryMediaUpload(img)}
+                                  className="inline-flex items-center gap-1 font-bold shrink-0"
+                                >
+                                  <RefreshCw className="w-3 h-3" />
+                                  <span>Retry</span>
+                                </button>
+                              </div>
+                            )}
                           </div>
-                          <div className="flex items-center gap-2 shrink-0">
-                            {docItem.status === 'ready' && (
+                          <div className="flex items-center justify-between gap-1 pt-1 border-t border-slate-100">
+                            <div className="flex items-center gap-1">
                               <button
                                 type="button"
-                                onClick={() => void handlePreviewPrivateDoc(docItem)}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 bg-white border border-slate-300 rounded-lg font-semibold text-[#111827] hover:border-[#16A34A]"
+                                disabled={idx === 0}
+                                aria-label={`Move Room Photo ${idx + 1} earlier`}
+                                onClick={() => reorderRoomPhoto(img.id, 'up')}
+                                className="p-1.5 rounded-lg border border-slate-200 text-slate-700 disabled:opacity-40"
                               >
-                                <ExternalLink className="w-3 h-3" />
-                                <span>Preview</span>
+                                <ArrowUp className="w-3 h-3" />
                               </button>
-                            )}
-                            {docItem.status === 'failed' && (
                               <button
                                 type="button"
-                                onClick={() => retryFailedDoc(docItem)}
-                                className="inline-flex items-center gap-1 text-amber-800 font-bold"
+                                disabled={idx === roomPhotos.length - 1}
+                                aria-label={`Move Room Photo ${idx + 1} later`}
+                                onClick={() => reorderRoomPhoto(img.id, 'down')}
+                                className="p-1.5 rounded-lg border border-slate-200 text-slate-700 disabled:opacity-40"
                               >
-                                <RefreshCw className="w-3 h-3" />
-                                <span>Retry</span>
+                                <ArrowDown className="w-3 h-3" />
                               </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => void removeDocById(docItem)}
-                              className="text-rose-700 font-semibold"
-                            >
-                              Remove
-                            </button>
+                            </div>
+                            <label className="px-2 py-1 rounded-lg border border-slate-200 text-[11px] font-semibold text-slate-700 hover:border-[#16A34A] cursor-pointer">
+                              Replace
+                              <input
+                                type="file"
+                                accept=".jpg,.jpeg,.png,.webp,.avif,image/jpeg,image/png,image/webp,image/avif"
+                                onChange={(e) => void handleRoomPhotosUpload(e, img)}
+                                className="hidden"
+                              />
+                            </label>
                           </div>
                         </div>
-                        {docItem.status === 'uploading' && (
-                          <div className="w-full bg-slate-200 h-1.5 rounded-full overflow-hidden">
-                            <div
-                              className="bg-[#16A34A] h-full transition-all"
-                              style={{ width: `${docItem.progress}%` }}
-                            />
-                          </div>
-                        )}
-                        {docItem.status === 'failed' && (
-                          <p className="text-[11px] text-rose-700">
-                            {docItem.error || 'Private document upload failed.'}
-                          </p>
-                        )}
                       </div>
                     ))}
                   </div>
                 )}
+              </div>
 
-                {signedDocPreview && (
-                  <div className="border border-emerald-200 bg-emerald-50/70 rounded-xl p-3 text-xs space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="font-bold text-[#15803D]">
-                        Private Preview: {signedDocPreview.fileName}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setSignedDocPreview(null)}
-                        className="text-slate-600 font-semibold hover:text-[#111827]"
-                      >
-                        Close Preview
-                      </button>
-                    </div>
-                    {signedDocPreview.url.toLowerCase().includes('.pdf') ? (
-                      <a
-                        href={signedDocPreview.url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1.5 font-semibold text-[#15803D] underline"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                        <span>Open Signed PDF Document (Expires in 120s)</span>
-                      </a>
+              {/* 3. Upload Room Video (1 required, standard authenticated Supabase Storage upload) */}
+              <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs sm:text-sm font-bold text-[#111827]">
+                      3. Upload Room Video (Required · 1 video)
+                    </h4>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      Clear room interior walkthrough video · MP4, WebM, MOV saved privately via standard Supabase Storage upload.
+                    </p>
+                  </div>
+                  <label
+                    className={`min-h-[44px] inline-flex items-center gap-2 px-3.5 py-2 border rounded-xl text-xs font-semibold ${
+                      roomVideo?.status === 'uploading'
+                        ? 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed'
+                        : 'bg-slate-50 border-slate-300 text-[#111827] hover:border-[#16A34A] cursor-pointer'
+                    }`}
+                  >
+                    <Film className="w-4 h-4 text-[#16A34A]" />
+                    <span>
+                      {roomVideo?.status === 'uploading'
+                        ? 'Uploading Video...'
+                        : roomVideo
+                          ? 'Replace Video'
+                          : 'Upload Room Video'}
+                    </span>
+                    <input
+                      type="file"
+                      disabled={roomVideo?.status === 'uploading'}
+                      accept=".mp4,.webm,.mov,video/mp4,video/webm,video/quicktime"
+                      onChange={(e) => void handleRoomVideoUpload(e)}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+
+                {roomVideo && (
+                  <div className="border border-slate-200 rounded-xl overflow-hidden bg-white">
+                    {roomVideo.status === 'uploading' ? (
+                      <div className="w-full h-36 bg-slate-900 text-white flex flex-col items-center justify-center gap-2 px-4 text-center">
+                        <Film className="w-6 h-6 text-[#16A34A]" />
+                        <p className="text-xs font-semibold">
+                          Uploading room video to private Storage…
+                        </p>
+                        <p className="text-[11px] text-slate-300 font-mono">
+                          {roomVideo.uploadedBytes
+                            ? `${formatStorageBytes(roomVideo.uploadedBytes)} / ${formatStorageBytes(roomVideo.sizeBytes)}`
+                            : formatStorageBytes(roomVideo.sizeBytes)}
+                        </p>
+                      </div>
                     ) : (
-                      <img
-                        src={signedDocPreview.url}
-                        alt={signedDocPreview.fileName}
-                        className="max-h-48 rounded-lg border border-slate-200 bg-white"
+                      <SignedStorageVideo
+                        controls
+                        playsInline
+                        src={roomVideo.previewUrl}
+                        storageBucket={roomVideo.storageBucket}
+                        storagePath={roomVideo.storagePath}
+                        className="w-full max-h-60 bg-black"
                       />
                     )}
+                    <div className="px-3.5 py-3 space-y-2 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-medium truncate">
+                          {roomVideo.name} ·{' '}
+                          <span className="font-mono text-slate-600">
+                            {roomVideo.uploadedBytes && roomVideo.status === 'uploading'
+                              ? `${formatStorageBytes(roomVideo.uploadedBytes)} / ${formatStorageBytes(roomVideo.sizeBytes)}`
+                              : formatStorageBytes(roomVideo.sizeBytes)}
+                          </span>
+                        </span>
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          {roomVideo.status === 'failed' && (
+                            <button
+                              type="button"
+                              onClick={() => retryMediaUpload(roomVideo)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-300 text-amber-900 font-bold"
+                            >
+                              <RefreshCw className="w-3 h-3" />
+                              <span>Retry</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void removeMediaById(roomVideo)}
+                            className="px-2.5 py-1 rounded-lg text-rose-700 font-semibold hover:bg-rose-50"
+                          >
+                            Remove Video
+                          </button>
+                        </div>
+                      </div>
+                      {roomVideo.status === 'uploading' && (
+                        <div className="space-y-1">
+                          <div className="w-full bg-slate-200 h-2 rounded-full overflow-hidden">
+                            <div
+                              className="h-full transition-all bg-[#16A34A]"
+                              style={{ width: `${roomVideo.progress}%` }}
+                            />
+                          </div>
+                          <p className="text-[11px] font-mono text-slate-600">
+                            {`Uploading room video (${roomVideo.progress}%)…`}
+                          </p>
+                        </div>
+                      )}
+                      {roomVideo.status === 'failed' && (
+                        <p className="text-[11px] font-mono text-rose-800 bg-rose-50 border border-rose-200 rounded-lg p-2.5 whitespace-pre-wrap break-words leading-relaxed">
+                          {roomVideo.error || 'Video upload failed.'}
+                        </p>
+                      )}
+                    </div>
                   </div>
                 )}
               </div>
             </div>
 
+            {mandatoryListingPolicies.length > 0 && (
+              <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-2.5">
+                <label className="flex items-start gap-3 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={agreedListingPolicies}
+                    onChange={(e) => setAgreedListingPolicies(e.target.checked)}
+                    className="mt-0.5 w-4 h-4 accent-[#16A34A]"
+                  />
+                  <span className="text-xs text-slate-700 leading-relaxed">
+                    <strong className="text-[#111827]">Mandatory Listing Declaration:</strong> I confirm all photos, videos, room counts, landlord bank details, and map coordinates are genuine and comply with{' '}
+                    {mandatoryListingPolicies.map((p, idx) => (
+                      <React.Fragment key={p.document.policyId}>
+                        {idx > 0 && (idx === mandatoryListingPolicies.length - 1 ? ', and ' : ', ')}
+                        <button
+                          type="button"
+                          onClick={() => openPoliciesPage(p.document.slug)}
+                          className="font-semibold text-[#15803D] underline hover:text-[#16A34A]"
+                        >
+                          {p.document.title} (v{p.publishedVersion?.versionNumber || '1.0.0'})
+                        </button>
+                      </React.Fragment>
+                    ))}
+                    .
+                  </span>
+                </label>
+              </div>
+            )}
+
             <div className="flex flex-col sm:flex-row gap-3 pt-2">
               <button
                 type="submit"
-                disabled={submittingLodge}
+                disabled={submittingLodge || anyMediaInFlight}
                 className="min-h-[48px] flex-1 inline-flex items-center justify-center gap-2 px-5 py-3 bg-[#16A34A] hover:bg-[#15803D] text-white text-sm font-bold rounded-xl disabled:opacity-60"
               >
                 <Upload className="w-4 h-4" />
                 <span>
-                  {submittingLodge
+                  {anyMediaInFlight
+                    ? 'Waiting for Media Uploads...'
+                    : submittingLodge
                     ? 'Saving to Supabase...'
                     : editingPropertyId
                     ? 'Save Lodge & Media Changes'
@@ -1891,7 +2091,7 @@ export function AgentDashboard() {
               </button>
               <button
                 type="button"
-                disabled={submittingLodge}
+                disabled={submittingLodge || anyMediaInFlight}
                 onClick={() => void submitLodgeForm(true)}
                 className="min-h-[48px] px-5 py-3 border border-slate-300 text-slate-800 text-sm font-semibold rounded-xl hover:bg-slate-50 disabled:opacity-60"
               >
@@ -2332,6 +2532,8 @@ export function AgentDashboard() {
           </div>
         )}
 
+        {tab === 'policies' && <AgentPoliciesPanel />}
+
         {tab === 'support' && (
           <MySupportRequestsPanel
             title="Agent Support & Operations Requests"
@@ -2369,17 +2571,13 @@ export function AgentDashboard() {
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">Room Type</label>
-                <select
+                <input
+                  required
                   value={roomType}
-                  onChange={(e) => setRoomType(e.target.value as PropertyCategory)}
+                  onChange={(e) => setRoomType(e.target.value)}
+                  placeholder="e.g. Self Contain, Studio Room"
                   className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl bg-white"
-                >
-                  {ROOM_TYPE_OPTIONS.map((rt) => (
-                    <option key={rt} value={rt}>
-                      {rt}
-                    </option>
-                  ))}
-                </select>
+                />
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">

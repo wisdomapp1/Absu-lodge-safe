@@ -23,9 +23,16 @@ Deno.serve(async (req) => {
     }
 
     const body = await req.json();
-    const { lodge_id, room_id, reservation_id, inspection_requested, agreed_policy } = body || {};
+    const {
+      lodge_id,
+      room_id,
+      reservation_id,
+      inspection_requested,
+      agreed_policy,
+      accepted_policy_version_ids,
+    } = body || {};
     if (!agreed_policy) {
-      return jsonResponse({ error: 'You must agree to the booking policy before paying platform charges.' }, 400);
+      return jsonResponse({ error: 'You must agree to the Student Booking, Payment, and Refund Policies before payment.' }, 400);
     }
     if (!lodge_id || !room_id) {
       return jsonResponse({ error: 'lodge_id and room_id are required.' }, 400);
@@ -142,13 +149,55 @@ Deno.serve(async (req) => {
       return jsonResponse({ error: psData?.message || 'Paystack initialization failed.' }, 502);
     }
 
+    const acceptedVersionIds = Array.isArray(accepted_policy_version_ids)
+      ? accepted_policy_version_ids.map((id: unknown) => String(id || '').trim()).filter(Boolean)
+      : [];
+
+    if (acceptedVersionIds.length > 0) {
+      const { data: vers } = await supabase
+        .from('policy_versions')
+        .select('id, policy_id, version_number')
+        .in('id', acceptedVersionIds)
+        .eq('status', 'published');
+      const policyIds = Array.from(new Set((vers || []).map((v) => String(v.policy_id))));
+      const { data: docs } = policyIds.length
+        ? await supabase.from('policy_documents').select('id, slug, title').in('id', policyIds)
+        : { data: [] };
+      const docMap = new Map((docs || []).map((d) => [String(d.id), d]));
+      for (const v of vers || []) {
+        const doc = docMap.get(String(v.policy_id));
+        if (!doc) continue;
+        await supabase.from('policy_acceptances').insert({
+          user_id: user.id,
+          user_email_snapshot: user.email || '',
+          user_name_snapshot: String(user.user_metadata?.full_name || ''),
+          user_role: callerStatus.rawRole || callerStatus.role || 'student',
+          policy_id: doc.id,
+          policy_slug: doc.slug,
+          policy_title: doc.title,
+          policy_version_id: v.id,
+          version_number: v.version_number,
+          acceptance_context: 'booking_checkout',
+          related_entity_id: reference,
+        });
+      }
+    }
+
+    const studentSafeBreakdown = {
+      yearlyRentKobo: split.yearlyRentKobo,
+      agentCommissionKobo: split.agentCommissionKobo,
+      inspectionFeeKobo: split.inspectionFeeKobo,
+      infrastructureFeeKobo: split.infrastructureFeeKobo,
+      totalBookingFeeKobo: split.totalBookingFeeKobo,
+    };
+
     return jsonResponse({
       booking_id: bookingId,
       reference,
       room_id: room.id,
       room_number: room.room_number,
       amount_kobo: split.totalBookingFeeKobo,
-      breakdown: split,
+      breakdown: studentSafeBreakdown,
       authorization_url: psData.data.authorization_url,
       access_code: psData.data.access_code,
     });

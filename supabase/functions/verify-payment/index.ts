@@ -114,10 +114,8 @@ Deno.serve(async (req) => {
         verified_by_server: true,
         paystack_verified_at: paidAt,
         metadata: {
-          agent_share_kobo: split.agentShareKobo,
-          sug_share_kobo: split.sugShareKobo,
-          tech_team_share_kobo: split.techTeamShareKobo,
-          infrastructure_fee_kobo: split.infrastructureFeeKobo,
+          agent_fee_kobo: split.agentCommissionKobo,
+          inspection_fee_kobo: split.infrastructureFeeKobo + split.inspectionFeeKobo,
         },
       },
       { onConflict: 'paystack_reference' }

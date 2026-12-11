@@ -1,5 +1,5 @@
-import { DashboardPage } from './navigation';
-import { isSugAdminRole, isSuperAdminRole, UserRole } from './types';
+import type { DashboardPage } from './navigation.ts';
+import { isSugAdminRole, isSuperAdminRole, type UserRole } from './types.ts';
 
 export const RENT_PROTECTION_RULE_COPY = {
   eyebrow: 'ABSU Student Rent Protection Rule',

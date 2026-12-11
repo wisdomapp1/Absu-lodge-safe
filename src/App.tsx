@@ -11,6 +11,7 @@ import { LodgeDetailsView } from './components/LodgeDetailsView';
 import { MarketplaceHome } from './components/MarketplaceHome';
 import { Navbar } from './components/Navbar';
 import { PoliciesView } from './components/PoliciesView';
+import { PolicyReacceptanceModal } from './components/PolicyReacceptanceModal';
 import { StudentDashboard } from './components/StudentDashboard';
 import { SugAdminDashboard } from './components/SugAdminDashboard';
 import { SupportChatWidget } from './components/SupportChatWidget';
@@ -218,6 +219,7 @@ function AppShell() {
       </main>
       <AuthModal />
       <CheckoutModal />
+      <PolicyReacceptanceModal />
       <SupportChatWidget />
 
       {toast && (

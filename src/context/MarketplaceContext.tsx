@@ -42,6 +42,7 @@ import {
   validateEmailAddress,
   validateInspectionContact,
   validateLodgeMediaRequirements,
+  validateLodgeTypeText,
   validateNigerianWhatsApp,
   validateNubanAccountNumber,
   validatePasswordStrength,
@@ -113,17 +114,47 @@ import {
   sanitizeUserContextForAi,
 } from '../domain/support';
 import {
+  generatePropertyDraftUuid,
+  isValidUuid,
+  parseBucketAndPathFromStorageUrl,
   resolveUploadKindFromMedia,
   STORAGE_BUCKETS,
 } from '../domain/storage';
 import {
+  buildLivePropertyInsertPayload,
+  buildLivePropertyUpdatePayload,
+  buildPropertyMediaRowPayload,
+  extractMissingColumnFromPgError,
+  normalizeDbAgentStatus,
+  normalizeDbPropertyStatuses,
+  resolveDbAvailabilityStatusForWrite,
+  resolveDbVerificationStatusForWrite,
+  resolveValidAreaLabel,
+} from '../domain/propertySchema';
+import {
   createPrivateDocumentSignedUrl,
+  createSignedMediaUrlsBatch,
   deleteStorageObject,
 } from '../lib/supabaseStorage';
 import {
   DEMO_USERS,
   SugAdminAccount,
 } from '../data/seedData';
+import { SEED_POLICIES_WITH_VERSIONS } from '../data/policies';
+import {
+  AcceptanceContext,
+  canManagePolicyDocument,
+  canViewCommissionSplit,
+  getPendingReacceptancePolicies,
+  PolicyAcceptanceRecord,
+  PolicyAcceptanceStat,
+  PolicyAuditEntry,
+  PolicyDocumentRecord,
+  PolicyVersionRecord,
+  PolicyWithVersions,
+  sanitizeBookingForViewer,
+  validatePolicyVersionContent,
+} from '../domain/policies';
 import {
   type AuthCallbackDiagnostics,
   type AuthCallbackProcessResult,
@@ -219,11 +250,13 @@ interface MarketplaceContextValue {
   requestPasswordReset: (email: string) => Promise<{ ok: boolean; error?: string }>;
   completeAgentInviteOnboarding: (
     newPassword: string,
-    confirmPassword: string
+    confirmPassword: string,
+    acceptedPolicyVersionIds?: string[]
   ) => Promise<{ ok: boolean; error?: string }>;
   completeAdminInviteOnboarding: (
     newPassword: string,
-    confirmPassword: string
+    confirmPassword: string,
+    acceptedPolicyVersionIds?: string[]
   ) => Promise<{ ok: boolean; error?: string }>;
   completePasswordRecovery: (
     newPassword: string,
@@ -238,6 +271,7 @@ interface MarketplaceContextValue {
     whatsappNumber: string;
     password: string;
     confirmPassword: string;
+    acceptedPolicyVersionIds?: string[];
   }) => Promise<{
     ok: boolean;
     requiresEmailVerification?: boolean;
@@ -339,6 +373,7 @@ interface MarketplaceContextValue {
     inspectionRequested?: boolean;
     inspectionDate: string;
     agreedPolicy: boolean;
+    acceptedPolicyVersionIds?: string[];
     outcome: 'success' | 'fail';
     paystackReference?: string;
   }) => Promise<{ ok: boolean; booking?: BookingRecord; error?: string }>;
@@ -415,10 +450,44 @@ interface MarketplaceContextValue {
     decision: 'approved' | 'rejected'
   ) => Promise<{ ok: boolean; error?: string }>;
   retryNotificationLogAsAdmin: (logId: string) => Promise<{ ok: boolean; error?: string }>;
+  ensureAgentDraftProperty: (input: {
+    propertyId: string;
+    title?: string;
+    accommodationType?: string;
+    locationArea?: PropertyListing['locationArea'];
+    preciseAddress?: string;
+    yearlyRentNaira?: number;
+    availableRooms?: number;
+    description?: string;
+    amenities?: string[];
+    landlordName?: string;
+    landlordPhone?: string;
+    caretakerName?: string;
+    caretakerPhone?: string;
+  }) => Promise<{ ok: boolean; propertyId?: string; error?: string }>;
+  saveDraftPropertyMediaItem: (input: {
+    propertyId: string;
+    mediaId: string;
+    type: 'image' | 'video';
+    category: MediaCategory;
+    storageBucket: StorageBucketName;
+    storagePath: string;
+    signedUrl?: string;
+    fileName: string;
+    mimeType?: string;
+    sizeBytes: number;
+    displayOrder: number;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  deleteDraftPropertyMediaItem: (input: {
+    propertyId: string;
+    storageBucket: StorageBucketName;
+    storagePath?: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
   submitNewLodge: (input: {
     propertyId?: string;
     title: string;
     category: PropertyListing['category'];
+    accommodationType?: string;
     locationArea: PropertyListing['locationArea'];
     preciseAddress: string;
     coordinates?: { lat: number; lng: number };
@@ -436,8 +505,10 @@ interface MarketplaceContextValue {
     landlordPhone: string;
     caretakerName: string;
     caretakerPhone: string;
-    landlordAuthorizationDoc: string;
+    landlordAuthorizationDoc?: string;
     saveAsDraft?: boolean;
+    agreedListingPolicies?: boolean;
+    acceptedPolicyVersionIds?: string[];
     mediaNames: {
       id?: string;
       type: 'image' | 'video';
@@ -465,6 +536,7 @@ interface MarketplaceContextValue {
     input: {
       title: string;
       category: PropertyListing['category'];
+      accommodationType?: string;
       locationArea: PropertyListing['locationArea'];
       preciseAddress: string;
       coordinates?: { lat: number; lng: number };
@@ -481,7 +553,7 @@ interface MarketplaceContextValue {
       landlordPhone: string;
       caretakerName: string;
       caretakerPhone: string;
-      landlordAuthorizationDoc: string;
+      landlordAuthorizationDoc?: string;
       saveAsDraft?: boolean;
       mediaNames: {
         id?: string;
@@ -611,6 +683,52 @@ interface MarketplaceContextValue {
     markStaffRead?: boolean;
   }) => Promise<{ ok: boolean; error?: string }>;
   markSupportTicketRead: (ticketId: string) => Promise<void>;
+  policies: PolicyWithVersions[];
+  policyFocusSlug: string | null;
+  setPolicyFocusSlug: (slug: string | null) => void;
+  openPoliciesPage: (slug?: string) => void;
+  myPolicyAcceptances: PolicyAcceptanceRecord[];
+  policyAuditLogs: PolicyAuditEntry[];
+  policyAcceptanceStats: PolicyAcceptanceStat[];
+  pendingReacceptancePolicies: PolicyWithVersions[];
+  isLoadingPolicies: boolean;
+  refreshPolicies: () => Promise<void>;
+  recordPolicyAcceptances: (input: {
+    policyVersionIds: string[];
+    acceptanceContext: AcceptanceContext;
+    relatedEntityId?: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  managePolicyAsAdmin: (payload: {
+    action:
+      | 'list'
+      | 'create_policy'
+      | 'create_version'
+      | 'update_draft'
+      | 'publish'
+      | 'retire';
+    policyId?: string;
+    versionId?: string;
+    title?: string;
+    slug?: string;
+    category?: PolicyDocumentRecord['category'];
+    summary?: string;
+    audienceRoles?: PolicyDocumentRecord['audienceRoles'];
+    governanceOwner?: PolicyDocumentRecord['governanceOwner'];
+    isInternalGovernance?: boolean;
+    containsInternalSplit?: boolean;
+    isMandatorySignup?: boolean;
+    isMandatoryOnboarding?: boolean;
+    isMandatoryBooking?: boolean;
+    isMandatoryListing?: boolean;
+    hasPendingDecisions?: boolean;
+    pendingDecisionNotes?: string;
+    versionNumber?: string;
+    effectiveDate?: string;
+    changeSummary?: string;
+    requiresReacceptance?: boolean;
+    sections?: PolicyVersionRecord['sections'];
+    confirmed?: boolean;
+  }) => Promise<{ ok: boolean; error?: string }>;
 }
 
 const MarketplaceContext = createContext<MarketplaceContextValue | null>(null);
@@ -873,6 +991,12 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
   const [isLoadingSupportTickets, setIsLoadingSupportTickets] = useState(false);
   const [supportAiConfigured, setSupportAiConfigured] = useState<boolean | null>(null);
   const [supportWidgetOpen, setSupportWidgetOpen] = useState(false);
+  const [policies, setPolicies] = useState<PolicyWithVersions[]>(() => SEED_POLICIES_WITH_VERSIONS);
+  const [policyFocusSlug, setPolicyFocusSlug] = useState<string | null>(null);
+  const [myPolicyAcceptances, setMyPolicyAcceptances] = useState<PolicyAcceptanceRecord[]>([]);
+  const [policyAuditLogs, setPolicyAuditLogs] = useState<PolicyAuditEntry[]>([]);
+  const [policyAcceptancesAll, setPolicyAcceptancesAll] = useState<PolicyAcceptanceRecord[]>([]);
+  const [isLoadingPolicies, setIsLoadingPolicies] = useState(false);
   const currentUserRef = useRef<UserProfile | null>(currentUser);
   currentUserRef.current = currentUser;
 
@@ -1015,6 +1139,73 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         }
       }
 
+      const mappedAgentsMap = new Map<string, AgentProfile>();
+      try {
+        const agentsRes = await supabase
+          .from('agents')
+          .select('*')
+          .order('created_at', { ascending: false });
+        let agentRows = (!agentsRes.error && Array.isArray(agentsRes.data)
+          ? agentsRes.data
+          : []) as Record<string, any>[];
+
+        if (
+          activeUser &&
+          !activeUser.isDemo &&
+          activeUser.role === 'agent' &&
+          !agentRows.some((ag) => String(ag.user_id || ag.owner_uid || '') === activeUser.uid)
+        ) {
+          const ownAgentRes = await supabase
+            .from('agents')
+            .select('*')
+            .eq('user_id', activeUser.uid)
+            .limit(1)
+            .maybeSingle();
+          if (!ownAgentRes.error && ownAgentRes.data) {
+            agentRows = [ownAgentRes.data as Record<string, any>, ...agentRows];
+          }
+        }
+
+        if (agentRows.length > 0) {
+          const mappedAgents: AgentProfile[] = agentRows.map((ag) => ({
+            agentId: String(ag.id || ag.agent_id || ''),
+            ownerUid: String(ag.user_id || ag.owner_uid || ''),
+            fullName: String(ag.full_name || 'Verified Agent'),
+            phone: String(ag.phone || ag.whatsapp_number || ''),
+            whatsappNumber: String(ag.whatsapp_number || ag.phone || ''),
+            email: String(ag.email || ''),
+            absuId: String(ag.absu_id || ag.reference_number || ag.id || ''),
+            ninLast4: ag.nin_last4 ? String(ag.nin_last4) : undefined,
+            operatingArea: (ag.operating_area || 'Uturu') as LocationArea,
+            idDocumentName: String(ag.id_document_name || 'Verified ID'),
+            profilePhotoUrl: String(ag.profile_photo_url || ''),
+            bankName: String(ag.bank_name || ''),
+            accountNumber: String(ag.account_number || ''),
+            accountName: String(ag.account_name || ''),
+            emergencyContact: String(ag.emergency_contact || ''),
+            experienceYears: Number(ag.experience_years || 1),
+            status: normalizeDbAgentStatus(ag.application_status ?? ag.status),
+            rating: Number(ag.rating || 0),
+            completedInspections: Number(ag.completed_inspections || 0),
+            complaintsCount: Number(ag.complaints_count || 0),
+            createdAt: String(ag.created_at || new Date().toISOString()),
+          }));
+          for (const ag of mappedAgents) {
+            if (ag.agentId) mappedAgentsMap.set(ag.agentId, ag);
+          }
+          if (activeUser && !activeUser.isDemo && (isAnyAdminRole(activeUser.role) || activeUser.role === 'agent')) {
+            setAgents(mappedAgents);
+          } else {
+            setAgents((prev) => {
+              const remoteIds = new Set(mappedAgents.map((a) => a.agentId));
+              return [...mappedAgents, ...prev.filter((a) => !remoteIds.has(a.agentId))];
+            });
+          }
+        }
+      } catch {
+        // Public/student callers may have restricted agents RLS; continue safely
+      }
+
       const propsRes = await supabase
         .from('properties')
         .select('*')
@@ -1049,47 +1240,6 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
             updatedAt: String(t.updated_at || new Date().toISOString()),
           }));
           setTransactions(mappedTxns);
-        }
-
-        if (isAnyAdminRole(activeUser.role) || activeUser.role === 'agent') {
-          const agentsRes = await supabase
-            .from('agents')
-            .select('*')
-            .order('created_at', { ascending: false });
-          if (!agentsRes.error && Array.isArray(agentsRes.data)) {
-            const normalizeAgentStatus = (raw?: string | null): AgentStatus => {
-              const s = (raw || '').toLowerCase();
-              if (s === 'approved') return 'Approved';
-              if (s === 'rejected') return 'Rejected';
-              if (s === 'suspended') return 'Suspended';
-              if (s === 'banned') return 'Banned';
-              return 'Pending Approval';
-            };
-            const mappedAgents: AgentProfile[] = (agentsRes.data as Record<string, any>[]).map((ag) => ({
-              agentId: String(ag.id || ag.agent_id || ''),
-              ownerUid: String(ag.user_id || ag.owner_uid || ''),
-              fullName: String(ag.full_name || 'Verified Agent'),
-              phone: String(ag.phone || ag.whatsapp_number || ''),
-              whatsappNumber: String(ag.whatsapp_number || ag.phone || ''),
-              email: String(ag.email || ''),
-              absuId: String(ag.absu_id || ag.reference_number || ag.id || ''),
-              ninLast4: ag.nin_last4 ? String(ag.nin_last4) : undefined,
-              operatingArea: (ag.operating_area || 'Uturu') as LocationArea,
-              idDocumentName: String(ag.id_document_name || 'Verified ID'),
-              profilePhotoUrl: String(ag.profile_photo_url || ''),
-              bankName: String(ag.bank_name || ''),
-              accountNumber: String(ag.account_number || ''),
-              accountName: String(ag.account_name || ''),
-              emergencyContact: String(ag.emergency_contact || ''),
-              experienceYears: Number(ag.experience_years || 1),
-              status: normalizeAgentStatus(ag.status),
-              rating: Number(ag.rating || 0),
-              completedInspections: Number(ag.completed_inspections || 0),
-              complaintsCount: Number(ag.complaints_count || 0),
-              createdAt: String(ag.created_at || new Date().toISOString()),
-            }));
-            setAgents(mappedAgents);
-          }
         }
 
         const notifRes = await supabase
@@ -1147,39 +1297,92 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       ]);
 
       const mediaRows = ((!mediaRes.error && mediaRes.data) || []) as Record<string, any>[];
-      mediaRows.sort((a, b) => Number(a.display_order ?? 0) - Number(b.display_order ?? 0));
+      mediaRows.sort(
+        (a, b) =>
+          Number(a.display_order ?? a.sort_order ?? 0) -
+          Number(b.display_order ?? b.sort_order ?? 0)
+      );
       const roomRows = ((!roomsRes.error && roomsRes.data) || []) as Record<string, any>[];
       const docRows = ((!docsRes.error && docsRes.data) || []) as Record<string, any>[];
 
+      // Batch-sign all private bucket paths (`lodge-images`, `room-images`, `lodge-videos`, `road-media`)
+      const pathsToSign: { bucket: StorageBucketName; storagePath: string }[] = [];
+      for (const m of mediaRows) {
+        if (m.is_private) continue;
+        const parsedFromUrl = parseBucketAndPathFromStorageUrl(String(m.public_url || ''));
+        const bucket = (m.storage_bucket || parsedFromUrl?.bucket) as StorageBucketName | undefined;
+        const storagePath = String(m.storage_path || parsedFromUrl?.storagePath || '').trim();
+        if (bucket && storagePath && bucket !== 'property-documents') {
+          pathsToSign.push({ bucket, storagePath });
+        }
+      }
+      for (const row of propsRes.data as Record<string, any>[]) {
+        const parsedCover = parseBucketAndPathFromStorageUrl(String(row.cover_image_url || ''));
+        if (parsedCover && parsedCover.bucket !== 'property-documents') {
+          pathsToSign.push(parsedCover);
+        }
+        const parsedVideo = parseBucketAndPathFromStorageUrl(String(row.video_tour_url || ''));
+        if (parsedVideo && parsedVideo.bucket !== 'property-documents') {
+          pathsToSign.push(parsedVideo);
+        }
+      }
+      const signedUrlMap = await createSignedMediaUrlsBatch(pathsToSign, 3600);
+
       const hydratedProps: PropertyListing[] = (propsRes.data as Record<string, any>[]).map(
         (row) => {
-          const propId = String(row.property_id || row.id);
+          const propId = String(row.id || row.property_id || '');
+          const resolvedAgentId = String(row.agent_id || '');
+          const matchedAgent = mappedAgentsMap.get(resolvedAgentId);
+          const resolvedTitle = String(row.name || row.title || 'ABSU Lodge');
           const propMedia: PropertyMediaItem[] = mediaRows
             .filter((m) => String(m.property_id) === propId && !m.is_private)
-              .map((m, idx) => ({
+            .map((m, idx) => {
+              const rawPublicUrl = String(m.public_url || '').trim();
+              const parsedFromUrl = parseBucketAndPathFromStorageUrl(rawPublicUrl);
+              const bucket = (m.storage_bucket || parsedFromUrl?.bucket) as
+                | StorageBucketName
+                | undefined;
+              const storagePath = String(
+                m.storage_path || parsedFromUrl?.storagePath || ''
+              ).trim() || undefined;
+              const freshSignedUrl =
+                bucket && storagePath ? signedUrlMap.get(`${bucket}::${storagePath}`) : undefined;
+              const safeFallbackUrl =
+                freshSignedUrl ||
+                (rawPublicUrl &&
+                !rawPublicUrl.startsWith('storage://') &&
+                !rawPublicUrl.includes('/object/public/')
+                  ? rawPublicUrl
+                  : storagePath && bucket
+                  ? `storage://${bucket}/${storagePath}`
+                  : '');
+              return {
                 id: String(m.id || `med_${propId}_${idx}`),
                 type: (m.media_type === 'video' ? 'video' : 'image') as 'image' | 'video',
                 category: (m.media_category || 'room') as MediaCategory,
-                url: String(m.public_url || ''),
-                storageBucket: m.storage_bucket as StorageBucketName | undefined,
-                storagePath: m.storage_path || undefined,
+                url: safeFallbackUrl,
+                storageBucket: bucket,
+                storagePath,
                 mimeType: m.mime_type || undefined,
                 roomId: m.room_id ? String(m.room_id) : undefined,
+                roomNumber: m.room_number ? String(m.room_number) : undefined,
                 uploadedBy: m.uploaded_by ? String(m.uploaded_by) : undefined,
                 isPrivate: false,
-                displayOrder: Number(m.display_order ?? idx),
-                caption: String(m.caption || m.file_name || row.title || 'Lodge Media'),
+                isCover: Boolean(m.is_cover || m.media_category === 'exterior'),
+                displayOrder: Number(m.display_order ?? m.sort_order ?? idx),
+                caption: String(m.caption || m.file_name || resolvedTitle || 'Lodge Media'),
                 fileName: String(m.file_name || 'media'),
                 sizeBytes: Number(m.file_size_bytes || 0),
-              }))
-              .filter((m) => Boolean(m.url));
+              };
+            })
+            .filter((m) => Boolean(m.url || m.storagePath));
 
             const propDocs: PropertyDocumentItem[] = docRows
               .filter((d) => String(d.property_id) === propId)
               .map((d) => ({
                 id: String(d.id),
                 propertyId: propId,
-                agentUid: String(d.agent_uid || row.agent_uid || ''),
+                agentUid: String(d.agent_uid || matchedAgent?.ownerUid || ''),
                 documentType: (d.document_type || 'landlord_authorization') as PropertyDocumentType,
                 storageBucket: 'property-documents',
                 storagePath: String(d.storage_path || ''),
@@ -1194,6 +1397,10 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
                 createdAt: String(d.created_at || new Date().toISOString()),
               }));
 
+            const resolvedAccommodationType =
+              String(row.accommodation_type || row.category || 'Self Contain').trim() ||
+              'Self Contain';
+
             const propRooms: RoomUnit[] = roomRows
               .filter((r) => String(r.property_id) === propId)
               .map((r) => {
@@ -1202,7 +1409,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
                   roomId: rmId,
                   propertyId: propId,
                   roomNumber: String(r.room_number || 'Room 101'),
-                  roomType: (r.room_type || row.category || 'Self Contain') as PropertyCategory,
+                  roomType: (r.room_type || resolvedAccommodationType) as PropertyCategory,
                   floorLabel: String(r.floor_label || 'Ground Floor'),
                   yearlyRentKobo: Number(r.yearly_rent_kobo || row.yearly_rent_kobo || 15000000),
                   status: (r.status || 'Available') as RoomStatus,
@@ -1212,16 +1419,39 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
                 };
               });
 
+            const parsedCover = parseBucketAndPathFromStorageUrl(String(row.cover_image_url || ''));
+            const signedRowCover = parsedCover
+              ? signedUrlMap.get(`${parsedCover.bucket}::${parsedCover.storagePath}`)
+              : undefined;
+            const firstEntranceImage = propMedia.find(
+              (m) => m.type === 'image' && m.category === 'exterior'
+            );
+            const firstAnyImage = propMedia.find((m) => m.type === 'image');
             const firstImage =
-              row.cover_image_url ||
-              propMedia.find((m) => m.type === 'image')?.url ||
+              firstEntranceImage?.url ||
+              firstAnyImage?.url ||
+              signedRowCover ||
+              (row.cover_image_url && !String(row.cover_image_url).includes('/object/public/')
+                ? String(row.cover_image_url)
+                : '') ||
               '';
-            const firstVideo =
-              row.video_tour_url ||
-              propMedia.find((m) => m.type === 'video' && m.category !== 'road')?.url;
 
-            const rawLat = row.latitude ?? row.map_lat;
-            const rawLng = row.longitude ?? row.map_lng;
+            const parsedVideo = parseBucketAndPathFromStorageUrl(String(row.video_tour_url || ''));
+            const signedRowVideo = parsedVideo
+              ? signedUrlMap.get(`${parsedVideo.bucket}::${parsedVideo.storagePath}`)
+              : undefined;
+            const firstPropVideo = propMedia.find(
+              (m) => m.type === 'video' && m.category !== 'road'
+            );
+            const firstVideo =
+              firstPropVideo?.url ||
+              signedRowVideo ||
+              (row.video_tour_url && !String(row.video_tour_url).includes('/object/public/')
+                ? String(row.video_tour_url)
+                : undefined);
+
+            const rawLat = row.map_lat ?? row.latitude;
+            const rawLng = row.map_lng ?? row.longitude;
             const parsedLat = rawLat !== null && rawLat !== undefined ? Number(rawLat) : NaN;
             const parsedLng = rawLng !== null && rawLng !== undefined ? Number(rawLng) : NaN;
             const coordsValid = isValidCoordinate({ lat: parsedLat, lng: parsedLng });
@@ -1229,17 +1459,31 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
               ? { lat: parsedLat, lng: parsedLng }
               : { lat: 0, lng: 0 };
             const pinVerified = Boolean(row.entrance_verified) && coordsValid;
+            const normalizedStatuses = normalizeDbPropertyStatuses({
+              verificationStatus: row.verification_status,
+              lodgeStatus: row.lodge_status,
+              availabilityStatus: row.availability_status,
+            });
+            const resolvedArea = resolveValidAreaLabel(row.area || row.location_area);
+            const resolvedAddress = String(
+              row.address || row.precise_address || row.area || row.location_area || 'Uturu'
+            );
+            const resolvedAgentUid = String(matchedAgent?.ownerUid || row.agent_uid || '');
+            const resolvedAgentName = String(
+              matchedAgent?.fullName || row.agent_name || 'ABSU Agent'
+            );
 
             return {
               propertyId: propId,
               landlordId: row.landlord_id ? String(row.landlord_id) : undefined,
-              agentUid: String(row.agent_uid || ''),
-              agentId: String(row.agent_id || ''),
-              agentName: String(row.agent_name || 'ABSU Agent'),
-              title: String(row.title || 'ABSU Lodge'),
-              category: (row.category || 'Self Contain') as PropertyCategory,
-              locationArea: (row.location_area || 'Uturu') as LocationArea,
-              preciseAddress: String(row.precise_address || row.location_area || 'Uturu'),
+              agentUid: resolvedAgentUid,
+              agentId: resolvedAgentId,
+              agentName: resolvedAgentName,
+              title: resolvedTitle,
+              category: resolvedAccommodationType,
+              accommodationType: resolvedAccommodationType,
+              locationArea: resolvedArea,
+              preciseAddress: resolvedAddress,
               coordinates: resolvedCoords,
               entranceVerified: pinVerified,
               startingLandmark: row.starting_landmark || settings.absuMainGateLabel,
@@ -1256,13 +1500,9 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
                 row.available_rooms ?? propRooms.filter((r) => r.status === 'Available').length
               ),
               rooms: propRooms,
-              availabilityStatus: (row.availability_status || 'Available') as 'Available' | 'Unavailable',
-              lodgeStatus: (row.lodge_status || 'Approved') as LodgeStatus,
-              verificationStatus: (row.verification_status || 'SUG Verified') as
-                | 'Pending Verification'
-                | 'SUG Verified'
-                | 'Rejected'
-                | 'Suspended',
+              availabilityStatus: normalizedStatuses.availabilityStatus,
+              lodgeStatus: normalizedStatuses.lodgeStatus,
+              verificationStatus: normalizedStatuses.verificationStatus,
               rejectionReason: row.rejection_reason || undefined,
               flaggedSuspiciousReason: row.flagged_suspicious_reason || undefined,
               landlordVerified: Boolean(row.landlord_verified),
@@ -1281,8 +1521,10 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
               landlordPhone: String(row.landlord_phone || ''),
               caretakerName: String(row.caretaker_name || ''),
               caretakerPhone: String(row.caretaker_phone || ''),
-              landlordAuthorizationDoc: String(row.landlord_authorization_doc || ''),
-              lastConfirmedAt: String(row.last_confirmed_at || row.created_at || new Date().toISOString()),
+              landlordAuthorizationDoc: row.landlord_authorization_doc
+                ? String(row.landlord_authorization_doc)
+                : undefined,
+              lastConfirmedAt: String(row.updated_at || row.last_confirmed_at || row.created_at || new Date().toISOString()),
               createdAt: String(row.created_at || new Date().toISOString()),
             };
           }
@@ -1292,9 +1534,160 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
           const remoteIds = new Set(hydratedProps.map((hp) => hp.propertyId));
           return [...hydratedProps, ...prev.filter((p) => !remoteIds.has(p.propertyId))];
         });
+
+      await refreshPoliciesInternal(activeUser || null);
     } catch {
       // Non-fatal fallback: keep local marketplace state responsive when tables are empty/migrating
     }
+  };
+
+  const refreshPoliciesInternal = async (activeUser: UserProfile | null) => {
+    const supabase = getSupabaseClient();
+    if (!supabase) return;
+    setIsLoadingPolicies(true);
+    try {
+      const [{ data: docsData, error: docsErr }, { data: versData, error: versErr }] =
+        await Promise.all([
+          supabase.from('policy_documents').select('*').order('display_order', { ascending: true }),
+          supabase.from('policy_versions').select('*').order('created_at', { ascending: false }),
+        ]);
+
+      if (!docsErr && !versErr && Array.isArray(docsData) && docsData.length > 0) {
+        const mappedDocs: PolicyDocumentRecord[] = (docsData as Record<string, any>[]).map((d) => ({
+          policyId: String(d.id),
+          slug: String(d.slug),
+          documentNumber: Number(d.document_number || 1),
+          title: String(d.title),
+          category: d.category as PolicyDocumentRecord['category'],
+          summary: String(d.summary || ''),
+          audienceRoles: Array.isArray(d.audience_roles) ? d.audience_roles : ['public'],
+          governanceOwner: (d.governance_owner || 'tech_admin') as PolicyDocumentRecord['governanceOwner'],
+          isInternalGovernance: Boolean(d.is_internal_governance),
+          containsInternalSplit: Boolean(d.contains_internal_split),
+          isMandatorySignup: Boolean(d.is_mandatory_signup),
+          isMandatoryOnboarding: Boolean(d.is_mandatory_onboarding),
+          isMandatoryBooking: Boolean(d.is_mandatory_booking),
+          isMandatoryListing: Boolean(d.is_mandatory_listing),
+          hasPendingDecisions: Boolean(d.has_pending_decisions),
+          pendingDecisionNotes: d.pending_decision_notes ? String(d.pending_decision_notes) : undefined,
+          displayOrder: Number(d.display_order || 1),
+          isActive: d.is_active !== false,
+          createdAt: String(d.created_at || new Date().toISOString()),
+          updatedAt: String(d.updated_at || new Date().toISOString()),
+        }));
+
+        const mappedVers: PolicyVersionRecord[] = ((versData || []) as Record<string, any>[]).map(
+          (v) => ({
+            versionId: String(v.id),
+            policyId: String(v.policy_id),
+            versionNumber: String(v.version_number || '1.0.0'),
+            status: v.status as PolicyVersionRecord['status'],
+            effectiveDate: String(v.effective_date || '').slice(0, 10),
+            lastUpdated: String(v.last_updated || '').slice(0, 10),
+            changeSummary: String(v.change_summary || ''),
+            requiresReacceptance: Boolean(v.requires_reacceptance),
+            sections: Array.isArray(v.sections) ? v.sections : [],
+            createdByUid: v.created_by ? String(v.created_by) : null,
+            createdByName: String(v.created_by_name || 'System'),
+            publishedByUid: v.published_by ? String(v.published_by) : null,
+            publishedByName: v.published_by_name ? String(v.published_by_name) : undefined,
+            publishedAt: v.published_at ? String(v.published_at) : null,
+            retiredAt: v.retired_at ? String(v.retired_at) : null,
+            createdAt: String(v.created_at || new Date().toISOString()),
+          })
+        );
+
+        const combined: PolicyWithVersions[] = mappedDocs.map((doc) => {
+          const versions = mappedVers.filter((v) => v.policyId === doc.policyId);
+          return {
+            document: doc,
+            versions,
+            publishedVersion: versions.find((v) => v.status === 'published') || null,
+            draftVersion: versions.find((v) => v.status === 'draft') || null,
+          };
+        });
+        setPolicies(combined);
+      }
+
+      if (activeUser && !activeUser.isDemo) {
+        const { data: accData } = await supabase
+          .from('policy_acceptances')
+          .select('*')
+          .eq('user_id', activeUser.uid)
+          .order('accepted_at', { ascending: false });
+        if (Array.isArray(accData)) {
+          setMyPolicyAcceptances(
+            (accData as Record<string, any>[]).map((a) => ({
+              acceptanceId: String(a.id),
+              userId: a.user_id ? String(a.user_id) : null,
+              userEmailSnapshot: String(a.user_email_snapshot || ''),
+              userNameSnapshot: a.user_name_snapshot ? String(a.user_name_snapshot) : undefined,
+              userRole: (a.user_role || activeUser.role) as UserRole,
+              policyId: String(a.policy_id),
+              policySlug: String(a.policy_slug),
+              policyTitle: String(a.policy_title),
+              policyVersionId: String(a.policy_version_id),
+              versionNumber: String(a.version_number),
+              acceptanceContext: a.acceptance_context as AcceptanceContext,
+              relatedEntityId: a.related_entity_id ? String(a.related_entity_id) : null,
+              acceptedAt: String(a.accepted_at),
+            }))
+          );
+        }
+
+        if (isAnyAdminRole(activeUser.role)) {
+          const adminRes = await invokeSupabaseEdgeFunction<{
+            ok: boolean;
+            acceptances?: Record<string, any>[];
+            auditLogs?: Record<string, any>[];
+          }>('manage-policies', { action: 'list' });
+          if (adminRes.ok && adminRes.data?.ok) {
+            if (Array.isArray(adminRes.data.acceptances)) {
+              setPolicyAcceptancesAll(
+                adminRes.data.acceptances.map((a) => ({
+                  acceptanceId: String(a.id || `${a.policy_version_id}_${a.accepted_at}`),
+                  userId: a.user_id ? String(a.user_id) : null,
+                  userEmailSnapshot: String(a.user_email_snapshot || ''),
+                  userRole: (a.user_role || 'student') as UserRole,
+                  policyId: String(a.policy_id),
+                  policySlug: String(a.policy_slug || ''),
+                  policyTitle: String(a.policy_title || ''),
+                  policyVersionId: String(a.policy_version_id),
+                  versionNumber: String(a.version_number || ''),
+                  acceptanceContext: (a.acceptance_context || 'policy_reacceptance') as AcceptanceContext,
+                  acceptedAt: String(a.accepted_at),
+                }))
+              );
+            }
+            if (Array.isArray(adminRes.data.auditLogs)) {
+              setPolicyAuditLogs(
+                adminRes.data.auditLogs.map((l) => ({
+                  auditId: String(l.id),
+                  policyId: String(l.policy_id),
+                  policySlug: String(l.policy_slug),
+                  versionId: l.version_id ? String(l.version_id) : null,
+                  versionNumber: l.version_number ? String(l.version_number) : null,
+                  actorId: l.actor_id ? String(l.actor_id) : null,
+                  actorName: String(l.actor_name),
+                  actorRole: (l.actor_role || 'system') as PolicyAuditEntry['actorRole'],
+                  action: l.action as PolicyAuditEntry['action'],
+                  details: String(l.details),
+                  createdAt: String(l.created_at),
+                }))
+              );
+            }
+          }
+        }
+      }
+    } catch {
+      // Non-fatal fallback to seeded policies
+    } finally {
+      setIsLoadingPolicies(false);
+    }
+  };
+
+  const refreshPolicies = async () => {
+    await refreshPoliciesInternal(currentUserRef.current);
   };
 
   const retryDataSync = async () => {
@@ -1312,6 +1705,15 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
 
   const setActivePage = (page: ActivePage) => {
     setActivePageState(page);
+  };
+
+  const openPoliciesPage = (slug?: string) => {
+    setHomeScrollRequest(null);
+    setPolicyFocusSlug(slug || null);
+    setActivePageState('policies');
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+    }
   };
 
   const setStudentSection = (section: StudentSection) => {
@@ -1674,6 +2076,26 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         }
         setAuthError(null);
         setCurrentUser(hydratedUser);
+        const pendingPolicyIds = Array.isArray(sbUser.user_metadata?.pending_policy_acceptances)
+          ? (sbUser.user_metadata.pending_policy_acceptances as unknown[])
+              .map((v) => String(v || '').trim())
+              .filter(Boolean)
+          : [];
+        if (pendingPolicyIds.length > 0) {
+          void invokeSupabaseEdgeFunction('accept-policy', {
+            policyVersionIds: pendingPolicyIds,
+            acceptanceContext: 'student_signup',
+          }).then(async (res) => {
+            if (res.ok) {
+              await supabase.auth
+                .updateUser({
+                  data: { ...(sbUser.user_metadata || {}), pending_policy_acceptances: [] },
+                })
+                .catch(() => null);
+              void refreshPoliciesInternal(hydratedUser);
+            }
+          });
+        }
         void hydrateFromSupabase(hydratedUser);
 
         const inviteLookup = await fetchPendingInvitationStatus({
@@ -2376,7 +2798,8 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
 
   const completeAgentInviteOnboarding = async (
     newPassword: string,
-    confirmPassword: string
+    confirmPassword: string,
+    acceptedPolicyVersionIds: string[] = []
   ): Promise<{ ok: boolean; error?: string }> => {
     const pwCheck = validatePasswordStrength(newPassword);
     if (!pwCheck.valid) return { ok: false, error: pwCheck.error };
@@ -2428,7 +2851,10 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         fullName: string;
         email: string;
         whatsappNumber: string;
-      }>('complete-agent-invite', {});
+      }>('complete-agent-invite', {
+        agreedPolicies: acceptedPolicyVersionIds.length > 0,
+        acceptedPolicyVersionIds,
+      });
 
       if (!fnRes.ok || !fnRes.data?.ok) {
         const errMsg = fnRes.error || 'Could not finalize agent invitation with backend.';
@@ -2539,7 +2965,8 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
 
   const completeAdminInviteOnboarding = async (
     newPassword: string,
-    confirmPassword: string
+    confirmPassword: string,
+    acceptedPolicyVersionIds: string[] = []
   ): Promise<{ ok: boolean; error?: string }> => {
     const pwCheck = validatePasswordStrength(newPassword);
     if (!pwCheck.valid) return { ok: false, error: pwCheck.error };
@@ -2592,7 +3019,10 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         fullName: string;
         email: string;
         whatsappNumber: string;
-      }>('complete-admin-invite', {});
+      }>('complete-admin-invite', {
+        agreedPolicies: acceptedPolicyVersionIds.length > 0,
+        acceptedPolicyVersionIds,
+      });
 
       if (!fnRes.ok || !fnRes.data?.ok) {
         const errMsg = fnRes.error || 'Could not finalize official admin invitation.';
@@ -2811,6 +3241,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     whatsappNumber: string;
     password: string;
     confirmPassword: string;
+    acceptedPolicyVersionIds?: string[];
   }): Promise<{
     ok: boolean;
     requiresEmailVerification?: boolean;
@@ -2822,6 +3253,10 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     if (!validation.valid || !validation.normalizedEmail || !validation.normalizedWhatsapp) {
       return { ok: false, error: validation.error || 'Please check your registration details.' };
     }
+
+    const acceptedVersionIds = Array.isArray(input.acceptedPolicyVersionIds)
+      ? input.acceptedPolicyVersionIds
+      : [];
 
     const supabase = getSupabaseClient();
     if (!supabase) {
@@ -2841,6 +3276,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
           full_name: input.fullName.trim(),
           whatsapp_number: validation.normalizedWhatsapp,
           phone: validation.normalizedWhatsapp,
+          pending_policy_acceptances: acceptedVersionIds,
         },
       },
     });
@@ -2878,7 +3314,14 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         );
       }
 
-      setCurrentUser({
+      if (acceptedVersionIds.length > 0) {
+        await invokeSupabaseEdgeFunction('accept-policy', {
+          policyVersionIds: acceptedVersionIds,
+          acceptanceContext: 'student_signup',
+        });
+      }
+
+      const createdStudent: UserProfile = {
         uid: data.user.id,
         fullName: input.fullName.trim(),
         email: validation.normalizedEmail,
@@ -2888,7 +3331,9 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         faculty: 'ABSU Uturu',
         isDemo: false,
         createdAt: data.user.created_at || new Date().toISOString(),
-      });
+      };
+      setCurrentUser(createdStudent);
+      void refreshPoliciesInternal(createdStudent);
       setPendingVerificationEmail(null);
       setAuthModalOpen(false);
       setActivePage('student-dashboard');
@@ -3634,6 +4079,60 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     showToast('info', 'Room reservation hold released.');
   };
 
+  const recordPolicyAcceptances = async (input: {
+    policyVersionIds: string[];
+    acceptanceContext: AcceptanceContext;
+    relatedEntityId?: string;
+  }): Promise<{ ok: boolean; error?: string }> => {
+    if (!currentUser) {
+      return { ok: false, error: 'You must be signed in to record policy acceptance.' };
+    }
+    if (input.policyVersionIds.length === 0) {
+      return { ok: false, error: 'Select at least one policy version.' };
+    }
+
+    if (!currentUser.isDemo && isSupabaseConfigured()) {
+      const res = await invokeSupabaseEdgeFunction<{
+        ok: boolean;
+        acceptances?: Record<string, any>[];
+        error?: string;
+      }>('accept-policy', input);
+      if (!res.ok) {
+        return { ok: false, error: res.error || 'Could not record policy acceptance.' };
+      }
+      await refreshPoliciesInternal(currentUser);
+      return { ok: true };
+    }
+
+    const now = new Date().toISOString();
+    const newRows: PolicyAcceptanceRecord[] = [];
+    for (const vid of input.policyVersionIds) {
+      const match = policies.find((p) =>
+        p.versions.some((v) => v.versionId === vid && v.status === 'published')
+      );
+      const ver = match?.versions.find((v) => v.versionId === vid);
+      if (!match || !ver) continue;
+      newRows.push({
+        acceptanceId: `acc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        userId: currentUser.uid,
+        userEmailSnapshot: currentUser.email,
+        userNameSnapshot: currentUser.fullName,
+        userRole: currentUser.role,
+        policyId: match.document.policyId,
+        policySlug: match.document.slug,
+        policyTitle: match.document.title,
+        policyVersionId: ver.versionId,
+        versionNumber: ver.versionNumber,
+        acceptanceContext: input.acceptanceContext,
+        relatedEntityId: input.relatedEntityId || null,
+        acceptedAt: now,
+      });
+    }
+    setMyPolicyAcceptances((prev) => [...newRows, ...prev]);
+    setPolicyAcceptancesAll((prev) => [...newRows, ...prev]);
+    return { ok: true };
+  };
+
   const initializeAndVerifyBooking = async (input: {
     property: PropertyListing;
     room?: RoomUnit;
@@ -3641,6 +4140,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     inspectionRequested?: boolean;
     inspectionDate: string;
     agreedPolicy: boolean;
+    acceptedPolicyVersionIds?: string[];
     outcome: 'success' | 'fail';
     paystackReference?: string;
   }): Promise<{ ok: boolean; booking?: BookingRecord; error?: string }> => {
@@ -3744,6 +4244,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
           inspectionDate: input.inspectionDate,
           inspectionRequested: Boolean(input.inspectionRequested),
           agreedPolicy: input.agreedPolicy,
+          acceptedPolicyVersionIds: input.acceptedPolicyVersionIds,
         }),
       });
       const initData = await initRes.json();
@@ -3761,7 +4262,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         }),
       });
       const verifyData = await verifyRes.json();
-      const verifiedBooking: BookingRecord = {
+      const rawVerifiedBooking: BookingRecord = {
         ...verifyData.booking,
         agentPhone: agentObj?.phone || '',
         agentPhotoUrl: agentObj?.profilePhotoUrl || '',
@@ -3780,6 +4281,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
               }
             : undefined),
       };
+      const verifiedBooking = sanitizeBookingForViewer(rawVerifiedBooking, currentUser.role);
 
       if (input.outcome === 'fail' || !verifyData.verified) {
         setPaymentEvents((prev) => [
@@ -3800,7 +4302,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
           'PAYMENT_FAILED',
           'payment',
           verifiedBooking.bookingReference,
-          `Platform charge payment declined for ${verifiedBooking.propertyTitle}.`
+          `Booking charge payment declined for ${verifiedBooking.propertyTitle}.`
         );
         return {
           ok: false,
@@ -3816,7 +4318,16 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
           ...prev.filter((t) => t.paystackReference !== txn.paystackReference),
         ]);
       }
-      recordAllocations(verifiedBooking, verifiedBooking.paidAt || new Date().toISOString());
+      if (canViewCommissionSplit(currentUser.role)) {
+        recordAllocations(rawVerifiedBooking, rawVerifiedBooking.paidAt || new Date().toISOString());
+      }
+      if (input.acceptedPolicyVersionIds && input.acceptedPolicyVersionIds.length > 0) {
+        void recordPolicyAcceptances({
+          policyVersionIds: input.acceptedPolicyVersionIds,
+          acceptanceContext: 'booking_checkout',
+          relatedEntityId: verifiedBooking.bookingReference,
+        });
+      }
       setPaymentEvents((prev) => [
         {
           eventId: `evt_${Date.now()}`,
@@ -3835,8 +4346,8 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       pushNotification(
         currentUser.uid,
         'student',
-        `Platform Charges Paid · Landlord Bank Unlocked (${verifiedBooking.bookingReference})`,
-        `Paid ₦${(verifiedBooking.breakdown.totalPayableKobo / 100).toLocaleString()} online. Transfer ${verifiedBooking.breakdown.yearlyRentKobo / 100} NGN annual rent directly to ${verifiedBooking.landlordBankUnlocked?.accountName} (${verifiedBooking.landlordBankUnlocked?.bankName}) and submit your reference.`,
+        `Booking Charges Paid · Landlord Bank Unlocked (${verifiedBooking.bookingReference})`,
+        `Paid ₦${(verifiedBooking.breakdown.totalPayableKobo / 100).toLocaleString()} online. Transfer ₦${(verifiedBooking.breakdown.yearlyRentKobo / 100).toLocaleString()} annual rent directly to ${verifiedBooking.landlordBankUnlocked?.accountName} (${verifiedBooking.landlordBankUnlocked?.bankName}) and submit your reference.`,
         {
           relatedBookingRef: verifiedBooking.bookingReference,
           relatedPropertyId: verifiedBooking.propertyId,
@@ -3847,7 +4358,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         verifiedBooking.agentUid,
         'agent',
         `Room Booked Online — ${verifiedBooking.bookingReference}`,
-        `${currentUser.fullName} reserved ${verifiedBooking.roomNumber || 'Room'} at ${verifiedBooking.propertyTitle} and paid Platform Charges (40% share: ₦${(verifiedBooking.breakdown.agentEarningsKobo / 100).toLocaleString()}).`,
+        `${currentUser.fullName} reserved ${verifiedBooking.roomNumber || 'Room'} at ${verifiedBooking.propertyTitle} and completed online booking charges.`,
         {
           relatedBookingRef: verifiedBooking.bookingReference,
           relatedPropertyId: verifiedBooking.propertyId,
@@ -3873,6 +4384,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
           roomId: selectedRoom?.roomId,
           studentUid: currentUser.uid,
           agreedPolicy: input.agreedPolicy,
+          acceptedPolicyVersionIds: input.acceptedPolicyVersionIds,
         });
         if (!edgeRes.ok || !edgeRes.data?.booking) {
           return {
@@ -3882,7 +4394,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
               (err instanceof Error ? err.message : 'Server payment verification failed.'),
           };
         }
-        const verifiedEdgeBk = edgeRes.data.booking;
+        const verifiedEdgeBk = sanitizeBookingForViewer(edgeRes.data.booking, currentUser.role);
         setBookings((prev) => [verifiedEdgeBk, ...prev]);
         if (edgeRes.data.transaction) {
           const txn = edgeRes.data.transaction;
@@ -3890,6 +4402,13 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
             txn,
             ...prev.filter((t) => t.paystackReference !== txn.paystackReference),
           ]);
+        }
+        if (input.acceptedPolicyVersionIds && input.acceptedPolicyVersionIds.length > 0) {
+          void recordPolicyAcceptances({
+            policyVersionIds: input.acceptedPolicyVersionIds,
+            acceptanceContext: 'booking_checkout',
+            relatedEntityId: verifiedEdgeBk.bookingReference,
+          });
         }
         return { ok: true, booking: verifiedEdgeBk };
       }
@@ -3949,7 +4468,8 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         createdAt: now,
         updatedAt: now,
       };
-      setBookings((prev) => [bk, ...prev]);
+      const sanitizedFallbackBk = sanitizeBookingForViewer(bk, currentUser.role);
+      setBookings((prev) => [sanitizedFallbackBk, ...prev]);
       setTransactions((prev) => [
         {
           transactionId: `txn_${bk.bookingId}`,
@@ -3969,7 +4489,16 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         },
         ...prev,
       ]);
-      recordAllocations(bk, now);
+      if (canViewCommissionSplit(currentUser.role)) {
+        recordAllocations(bk, now);
+      }
+      if (input.acceptedPolicyVersionIds && input.acceptedPolicyVersionIds.length > 0) {
+        void recordPolicyAcceptances({
+          policyVersionIds: input.acceptedPolicyVersionIds,
+          acceptanceContext: 'booking_checkout',
+          relatedEntityId: bk.bookingReference,
+        });
+      }
       setPaymentEvents((prev) => [
         {
           eventId: `evt_${Date.now()}`,
@@ -3987,12 +4516,12 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       pushNotification(
         currentUser.uid,
         'student',
-        `Platform Charges Paid · Landlord Bank Unlocked (${bk.bookingReference})`,
+        `Booking Charges Paid · Landlord Bank Unlocked (${bk.bookingReference})`,
         `Paid ₦${(bk.breakdown.totalPayableKobo / 100).toLocaleString()} online. Transfer Annual Rent directly to ${bk.landlordBankUnlocked?.accountName}.`,
         { relatedBookingRef: bk.bookingReference, relatedPropertyId: bk.propertyId, category: 'booking' }
       );
       appendAudit('PLATFORM_CHARGES_VERIFIED', 'booking', bk.bookingReference, `Verified ${bk.bookingReference}.`);
-      return { ok: true, booking: bk };
+      return { ok: true, booking: sanitizedFallbackBk };
     }
   };
 
@@ -5056,6 +5585,522 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     return { ok: true };
   };
 
+  const normalizeCanonicalCategory = (rawType: string): string => {
+    const lower = rawType.trim().toLowerCase();
+    if (lower.includes('single')) return 'Single Room';
+    if (lower.includes('2') || lower.includes('two')) return 'Two-Bedroom';
+    if (lower.includes('shared') || lower.includes('face') || lower.includes('hostel')) {
+      return 'Shared Hostel';
+    }
+    if (lower.includes('apartment') || lower.includes('flat') || lower.includes('3')) {
+      return 'Apartment';
+    }
+    return 'Self-Contain';
+  };
+
+  const resolveApprovedAgentProfile = async (
+    supabase: NonNullable<ReturnType<typeof getSupabaseClient>>,
+    authUid: string
+  ): Promise<
+    | { ok: true; agentId: string; fullName: string; applicationStatus: string }
+    | { ok: false; error: string }
+  > => {
+    const { data: agentRow, error: agentErr } = await supabase
+      .from('agents')
+      .select('*')
+      .eq('user_id', authUid)
+      .limit(1)
+      .maybeSingle();
+
+    if (agentErr) {
+      return {
+        ok: false,
+        error: `Could not verify your agent profile from agents table: ${agentErr.message}`,
+      };
+    }
+
+    if (!agentRow || !(agentRow as Record<string, unknown>).id) {
+      return {
+        ok: false,
+        error:
+          'No matching agent profile was found in the agents table for your account. Complete agent onboarding before creating a lodge.',
+      };
+    }
+
+    const row = agentRow as Record<string, unknown>;
+    const rawStatus = String(row.application_status ?? row.status ?? '')
+      .trim()
+      .toLowerCase();
+
+    if (rawStatus !== 'approved') {
+      return {
+        ok: false,
+        error: `Your agent profile status is "${rawStatus || 'pending'}". Only approved agents can create or submit lodges.`,
+      };
+    }
+
+    return {
+      ok: true,
+      agentId: String(row.id),
+      fullName: String(row.full_name || currentUser?.fullName || 'ABSU Agent'),
+      applicationStatus: rawStatus,
+    };
+  };
+
+  const upsertPropertyRowResilient = async (
+    supabase: NonNullable<ReturnType<typeof getSupabaseClient>>,
+    propertyUuid: string,
+    insertPayloadInput: Record<string, unknown>,
+    updatePayloadInput: Record<string, unknown>,
+    expectedAgentId?: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const { data: existingRow, error: lookupErr } = await supabase
+      .from('properties')
+      .select('id, agent_id, verification_status')
+      .eq('id', propertyUuid)
+      .maybeSingle();
+
+    if (lookupErr) {
+      return {
+        ok: false,
+        error: `Failed checking existing property record (${propertyUuid}): ${lookupErr.message}`,
+      };
+    }
+
+    let rowExists = Boolean(existingRow);
+    if (existingRow) {
+      const existingAgentId = String((existingRow as Record<string, unknown>).agent_id || '');
+      if (
+        currentUser?.role === 'agent' &&
+        expectedAgentId &&
+        existingAgentId &&
+        existingAgentId !== expectedAgentId
+      ) {
+        return { ok: false, error: 'You cannot modify another agent’s lodge listing.' };
+      }
+    }
+
+    const insertPayload: Record<string, unknown> = { ...insertPayloadInput };
+    const updatePayload: Record<string, unknown> = { ...updatePayloadInput };
+    const maxAttempts = Math.max(12, Object.keys(insertPayload).length + 2);
+
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const query = rowExists
+        ? supabase.from('properties').update(updatePayload).eq('id', propertyUuid).select('id').single()
+        : supabase.from('properties').insert(insertPayload).select('id').single();
+
+      const { error } = await query;
+      if (!error) return { ok: true };
+
+      const msg = error.message || '';
+      const missingCol = extractMissingColumnFromPgError(msg);
+      if (missingCol && (missingCol in insertPayload || missingCol in updatePayload)) {
+        delete insertPayload[missingCol];
+        delete updatePayload[missingCol];
+        continue;
+      }
+
+      if (error.code === '23505' && !rowExists) {
+        rowExists = true;
+        continue;
+      }
+
+      return { ok: false, error: msg || 'Failed saving lodge record to Supabase.' };
+    }
+
+    return { ok: false, error: 'Could not persist lodge record after column alignment retries.' };
+  };
+
+  const upsertPropertyMediaRowSafe = async (
+    supabase: NonNullable<ReturnType<typeof getSupabaseClient>>,
+    rawMediaPayload: Record<string, unknown>
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const propertyId = String(rawMediaPayload.property_id || '');
+    const storagePath = String(rawMediaPayload.storage_path || '');
+    if (!propertyId || !storagePath) {
+      return { ok: false, error: 'property_id and storage_path are required for property_media.' };
+    }
+
+    const { data: existingMedia, error: lookupErr } = await supabase
+      .from('property_media')
+      .select('id')
+      .eq('property_id', propertyId)
+      .eq('storage_path', storagePath)
+      .limit(1)
+      .maybeSingle();
+
+    if (lookupErr) {
+      return { ok: false, error: lookupErr.message };
+    }
+
+    const payload: Record<string, unknown> = { ...rawMediaPayload };
+    let existingMediaId = existingMedia?.id
+      ? String((existingMedia as Record<string, unknown>).id)
+      : '';
+    const maxAttempts = Math.max(10, Object.keys(payload).length + 2);
+
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const { error } = existingMediaId
+        ? await supabase
+            .from('property_media')
+            .update(payload)
+            .eq('id', existingMediaId)
+        : await supabase.from('property_media').insert(payload);
+
+      if (!error) return { ok: true };
+
+      const missingCol = extractMissingColumnFromPgError(error.message);
+      if (missingCol && missingCol in payload) {
+        delete payload[missingCol];
+        continue;
+      }
+
+      if (error.code === '23505' && !existingMediaId) {
+        const retryLookup = await supabase
+          .from('property_media')
+          .select('id')
+          .eq('property_id', propertyId)
+          .eq('storage_path', storagePath)
+          .limit(1)
+          .maybeSingle();
+        if (retryLookup.data?.id) {
+          existingMediaId = String(retryLookup.data.id);
+          continue;
+        }
+      }
+
+      return { ok: false, error: error.message || 'Unable to persist property_media record.' };
+    }
+
+    return { ok: false, error: 'Unable to save property_media record after retries.' };
+  };
+
+  const ensureAgentDraftProperty = async (input: {
+    propertyId: string;
+    title?: string;
+    accommodationType?: string;
+    locationArea?: PropertyListing['locationArea'];
+    preciseAddress?: string;
+    yearlyRentNaira?: number;
+    availableRooms?: number;
+    description?: string;
+    amenities?: string[];
+    landlordName?: string;
+    landlordPhone?: string;
+    caretakerName?: string;
+    caretakerPhone?: string;
+  }): Promise<{ ok: boolean; propertyId?: string; error?: string }> => {
+    if (!currentUser || (currentUser.role !== 'agent' && !isAnyAdminRole(currentUser.role))) {
+      return { ok: false, error: 'Only registered agents can prepare a draft lodge for media upload.' };
+    }
+    if (!isValidUuid(input.propertyId)) {
+      return {
+        ok: false,
+        error: `Draft lodge ID "${input.propertyId}" is not a valid UUID. Reset the form and try again.`,
+      };
+    }
+    if (currentUser.isDemo) {
+      return { ok: true, propertyId: input.propertyId };
+    }
+
+    const supabase = getSupabaseClient();
+    if (!supabase) {
+      return { ok: false, error: 'Supabase client is not configured.' };
+    }
+
+    const {
+      data: { session },
+      error: sessionErr,
+    } = await supabase.auth.getSession();
+    if (sessionErr || !session?.user?.id) {
+      return { ok: false, error: 'Your login session has expired. Sign in again to upload media.' };
+    }
+
+    const authUid = session.user.id;
+    let resolvedAgentId = '';
+    let resolvedAgentName = currentUser.fullName || 'ABSU Agent';
+
+    if (currentUser.role === 'agent') {
+      const agentRes = await resolveApprovedAgentProfile(supabase, authUid);
+      if (!agentRes.ok) {
+        return { ok: false, error: agentRes.error };
+      }
+      resolvedAgentId = agentRes.agentId;
+      resolvedAgentName = agentRes.fullName;
+    } else {
+      const existingLocal = properties.find((p) => p.propertyId === input.propertyId);
+      resolvedAgentId = existingLocal?.agentId || '';
+    }
+
+    const { data: remoteRow, error: remoteErr } = await supabase
+      .from('properties')
+      .select('id, agent_id')
+      .eq('id', input.propertyId)
+      .maybeSingle();
+
+    if (remoteErr) {
+      return {
+        ok: false,
+        error: `Could not verify property draft row: ${remoteErr.message}`,
+      };
+    }
+
+    if (remoteRow) {
+      const rowAgentId = String((remoteRow as Record<string, unknown>).agent_id || '');
+      if (
+        currentUser.role === 'agent' &&
+        resolvedAgentId &&
+        rowAgentId &&
+        rowAgentId !== resolvedAgentId
+      ) {
+        return { ok: false, error: 'You cannot upload media to another agent’s lodge.' };
+      }
+      return { ok: true, propertyId: input.propertyId };
+    }
+
+    if (!isValidUuid(resolvedAgentId)) {
+      return {
+        ok: false,
+        error:
+          'A valid agent profile UUID (agents.id) is required before creating a lodge in properties.',
+      };
+    }
+
+    const lodgeTypeText = (input.accommodationType || '').trim() || 'Self Contain';
+    const safeRentNaira = Math.max(10000, Number(input.yearlyRentNaira) || 150000);
+    const yearlyRentKobo = nairaToKobo(safeRentNaira);
+    const breakdown = calculateDirectBookingBreakdown(yearlyRentKobo, settings);
+    const now = new Date().toISOString();
+    const resolvedArea = resolveValidAreaLabel(input.locationArea || 'Uturu');
+    const draftFields = {
+      name: input.title?.trim() || 'Untitled Draft Lodge',
+      description: input.description?.trim() || 'Draft lodge listing in progress.',
+      accommodationType: lodgeTypeText,
+      area: resolvedArea,
+      address: input.preciseAddress?.trim() || 'Uturu (Draft Address Pending)',
+      yearlyRentKobo,
+      agentCommissionKobo: breakdown.agentCommissionKobo,
+      availableRooms: Math.max(1, Number(input.availableRooms) || 1),
+      amenities: input.amenities && input.amenities.length > 0 ? input.amenities : ['Borehole Water'],
+      availabilityStatus: 'available' as const,
+      verificationStatus: 'draft' as const,
+      mapLat: null,
+      mapLng: null,
+      entranceVerified: false,
+      coverImageUrl: null,
+      videoTourUrl: null,
+      electricityInfo: null,
+      waterInfo: null,
+      securityInfo: null,
+      landlordName: input.landlordName?.trim() || null,
+      landlordPhone: input.landlordPhone?.trim() || null,
+      caretakerName: input.caretakerName?.trim() || null,
+      caretakerPhone: input.caretakerPhone?.trim() || null,
+      landlordAuthorizationDoc: null,
+      roadMedia: [],
+    };
+
+    const insertPayload = buildLivePropertyInsertPayload({
+      id: input.propertyId,
+      agentId: resolvedAgentId,
+      ...draftFields,
+    });
+    const updatePayload = buildLivePropertyUpdatePayload(draftFields);
+
+    const upsertRes = await upsertPropertyRowResilient(
+      supabase,
+      input.propertyId,
+      insertPayload,
+      updatePayload,
+      resolvedAgentId
+    );
+    if (!upsertRes.ok) {
+      return { ok: false, error: upsertRes.error };
+    }
+
+    // Re-confirm persisted ownership before Storage RLS check runs
+    const confirmRes = await supabase
+      .from('properties')
+      .select('id, agent_id')
+      .eq('id', input.propertyId)
+      .maybeSingle();
+    if (confirmRes.error || !confirmRes.data) {
+      return {
+        ok: false,
+        error: confirmRes.error?.message || 'Draft lodge UUID could not be confirmed in Supabase.',
+      };
+    }
+
+    setProperties((prev) => {
+      if (prev.some((p) => p.propertyId === input.propertyId)) return prev;
+      const draftLodge: PropertyListing = {
+        propertyId: input.propertyId,
+        agentUid: authUid,
+        agentId: resolvedAgentId,
+        agentName: resolvedAgentName,
+        title: draftFields.name,
+        category: lodgeTypeText,
+        accommodationType: lodgeTypeText,
+        locationArea: resolvedArea,
+        preciseAddress: draftFields.address,
+        coordinates: { lat: 0, lng: 0 },
+        entranceVerified: false,
+        mapsVerificationStatus: 'Pending Pin Audit',
+        yearlyRentKobo,
+        agentCommissionKobo: breakdown.agentCommissionKobo,
+        inspectionFeeKobo: settings.inspectionFeeKobo,
+        availableRooms: draftFields.availableRooms,
+        rooms: [],
+        availabilityStatus: 'Available',
+        lodgeStatus: 'Draft',
+        verificationStatus: 'Pending Verification',
+        featured: false,
+        coverImageUrl: '',
+        media: [],
+        roadMedia: [],
+        description: draftFields.description,
+        amenities: draftFields.amenities,
+        landlordName: draftFields.landlordName || '',
+        landlordPhone: draftFields.landlordPhone || '',
+        caretakerName: draftFields.caretakerName || '',
+        caretakerPhone: draftFields.caretakerPhone || '',
+        lastConfirmedAt: now,
+        createdAt: now,
+      };
+      return [draftLodge, ...prev];
+    });
+
+    return { ok: true, propertyId: input.propertyId };
+  };
+
+  const saveDraftPropertyMediaItem = async (input: {
+    propertyId: string;
+    mediaId: string;
+    type: 'image' | 'video';
+    category: MediaCategory;
+    storageBucket: StorageBucketName;
+    storagePath: string;
+    signedUrl?: string;
+    fileName: string;
+    mimeType?: string;
+    sizeBytes: number;
+    displayOrder: number;
+  }): Promise<{ ok: boolean; error?: string }> => {
+    const supabase = getSupabaseClient();
+    if (!supabase || !currentUser || currentUser.isDemo) {
+      return { ok: true };
+    }
+    try {
+      const storageRefUrl = `storage://${input.storageBucket}/${input.storagePath}`;
+      const isEntranceCover = input.type === 'image' && input.category === 'exterior';
+
+      if (isEntranceCover) {
+        await supabase
+          .from('property_media')
+          .update({ is_cover: false })
+          .eq('property_id', input.propertyId)
+          .eq('media_type', 'image');
+      }
+
+      const mediaRowPayload = buildPropertyMediaRowPayload({
+        propertyId: input.propertyId,
+        uploadedBy: currentUser.uid,
+        mediaType: input.type,
+        mediaCategory: input.category,
+        storageBucket: input.storageBucket,
+        storagePath: input.storagePath,
+        fileName: input.fileName,
+        mimeType: input.mimeType || null,
+        sizeBytes: input.sizeBytes,
+        caption: input.fileName,
+        displayOrder: input.displayOrder,
+        isCover: isEntranceCover,
+        isPrivate: false,
+      });
+
+      const mediaSave = await upsertPropertyMediaRowSafe(supabase, mediaRowPayload);
+      if (!mediaSave.ok) {
+        return { ok: false, error: mediaSave.error };
+      }
+
+      if (isEntranceCover) {
+        await supabase
+          .from('properties')
+          .update({ cover_image_url: storageRefUrl })
+          .eq('id', input.propertyId);
+      } else if (input.type === 'video') {
+        await supabase
+          .from('properties')
+          .update({ video_tour_url: storageRefUrl })
+          .eq('id', input.propertyId);
+      }
+
+      const renderUrl = input.signedUrl || storageRefUrl;
+      setProperties((prev) =>
+        prev.map((p) => {
+          if (p.propertyId !== input.propertyId) return p;
+          const nextMediaItem: PropertyMediaItem = {
+            id: input.mediaId,
+            type: input.type,
+            category: input.category,
+            url: renderUrl,
+            storageBucket: input.storageBucket,
+            storagePath: input.storagePath,
+            mimeType: input.mimeType,
+            uploadedBy: currentUser.uid,
+            isPrivate: false,
+            isCover: isEntranceCover,
+            displayOrder: input.displayOrder,
+            caption: input.fileName,
+            fileName: input.fileName,
+            sizeBytes: input.sizeBytes,
+          };
+          const filtered = p.media.filter((m) => m.storagePath !== input.storagePath);
+          return {
+            ...p,
+            coverImageUrl: isEntranceCover ? renderUrl : p.coverImageUrl,
+            videoTourUrl: input.type === 'video' ? renderUrl : p.videoTourUrl,
+            media: [...filtered, nextMediaItem],
+          };
+        })
+      );
+
+      return { ok: true };
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to save media metadata.',
+      };
+    }
+  };
+
+  const deleteDraftPropertyMediaItem = async (input: {
+    propertyId: string;
+    storageBucket: StorageBucketName;
+    storagePath?: string;
+  }): Promise<{ ok: boolean; error?: string }> => {
+    if (!input.storagePath) return { ok: true };
+    const supabase = getSupabaseClient();
+    if (supabase && currentUser && !currentUser.isDemo) {
+      await supabase
+        .from('property_media')
+        .delete()
+        .eq('property_id', input.propertyId)
+        .eq('storage_path', input.storagePath);
+    }
+    setProperties((prev) =>
+      prev.map((p) =>
+        p.propertyId === input.propertyId
+          ? {
+              ...p,
+              media: p.media.filter((m) => m.storagePath !== input.storagePath),
+            }
+          : p
+      )
+    );
+    return deleteStorageObject(input.storageBucket, input.storagePath);
+  };
+
   const persistPropertyMediaAndDocsToSupabase = async (
     property: PropertyListing
   ): Promise<{ ok: boolean; error?: string }> => {
@@ -5065,56 +6110,95 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     }
 
     try {
-      const { error: propErr } = await supabase.from('properties').upsert(
-        {
-          id: property.propertyId,
-          property_id: property.propertyId,
-          agent_uid: property.agentUid,
-          agent_id: property.agentId,
-          agent_name: property.agentName,
-          landlord_id: property.landlordId || null,
-          title: property.title,
-          category: property.category,
-          location_area: property.locationArea,
-          precise_address: property.preciseAddress,
-          latitude: isValidCoordinate(property.coordinates) ? property.coordinates.lat : null,
-          longitude: isValidCoordinate(property.coordinates) ? property.coordinates.lng : null,
-          entrance_verified: Boolean(property.entranceVerified),
-          starting_landmark: property.startingLandmark || settings.absuMainGateLabel,
-          maps_verification_status:
-            property.mapsVerificationStatus ||
-            (property.entranceVerified ? 'Verified Pin' : 'Pending Pin Audit'),
-          yearly_rent_kobo: property.yearlyRentKobo,
-          agent_commission_kobo: property.agentCommissionKobo,
-          inspection_fee_kobo: property.inspectionFeeKobo,
-          available_rooms: property.availableRooms,
-          availability_status: property.availabilityStatus,
-          lodge_status: property.lodgeStatus,
-          verification_status: property.verificationStatus,
-          cover_image_url: property.coverImageUrl,
-          video_tour_url: property.videoTourUrl || null,
-          description: property.description,
-          amenities: property.amenities,
-          electricity_info: property.electricityInfo || null,
-          water_info: property.waterInfo || null,
-          security_info: property.securityInfo || null,
-          landlord_name: property.landlordName,
-          landlord_phone: property.landlordPhone,
-          caretaker_name: property.caretakerName,
-          caretaker_phone: property.caretakerPhone,
-          landlord_authorization_doc: property.landlordAuthorizationDoc,
-          last_confirmed_at: property.lastConfirmedAt,
-        },
-        { onConflict: 'property_id' }
+      let resolvedAgentId = isValidUuid(property.agentId) ? property.agentId : '';
+      if (currentUser.role === 'agent') {
+        const agentRes = await resolveApprovedAgentProfile(supabase, currentUser.uid);
+        if (!agentRes.ok) {
+          return { ok: false, error: agentRes.error };
+        }
+        resolvedAgentId = agentRes.agentId;
+      } else if (!resolvedAgentId) {
+        return { ok: false, error: 'Missing valid agents.id for this property.' };
+      }
+
+      const lodgeTypeText = (property.accommodationType || property.category || 'Self Contain').trim();
+      const firstEntranceImg =
+        property.media.find((m) => m.type === 'image' && m.category === 'exterior') ||
+        property.media.find((m) => m.type === 'image');
+      const firstRoomVideo = property.media.find((m) => m.type === 'video');
+
+      const canonicalCoverUrl = firstEntranceImg?.storageBucket && firstEntranceImg?.storagePath
+        ? `storage://${firstEntranceImg.storageBucket}/${firstEntranceImg.storagePath}`
+        : property.coverImageUrl && !property.coverImageUrl.startsWith('blob:')
+        ? property.coverImageUrl
+        : null;
+
+      const canonicalVideoUrl = firstRoomVideo?.storageBucket && firstRoomVideo?.storagePath
+        ? `storage://${firstRoomVideo.storageBucket}/${firstRoomVideo.storagePath}`
+        : property.videoTourUrl && !property.videoTourUrl.startsWith('blob:')
+        ? property.videoTourUrl
+        : null;
+
+      const dbVerificationStatus = resolveDbVerificationStatusForWrite({
+        saveAsDraft: property.lodgeStatus === 'Draft',
+        existingLodgeStatus: property.lodgeStatus,
+        existingVerificationStatus: property.verificationStatus,
+      });
+
+      const sharedFields = {
+        landlordId: isValidUuid(property.landlordId) ? property.landlordId : null,
+        name: property.title,
+        description: property.description,
+        accommodationType: lodgeTypeText,
+        area: resolveValidAreaLabel(property.locationArea),
+        address: property.preciseAddress,
+        yearlyRentKobo: property.yearlyRentKobo,
+        agentCommissionKobo: property.agentCommissionKobo,
+        availableRooms: property.availableRooms,
+        amenities: property.amenities,
+        availabilityStatus: resolveDbAvailabilityStatusForWrite(property.availabilityStatus),
+        verificationStatus: dbVerificationStatus,
+        mapLat: isValidCoordinate(property.coordinates) ? property.coordinates.lat : null,
+        mapLng: isValidCoordinate(property.coordinates) ? property.coordinates.lng : null,
+        entranceVerified: Boolean(property.entranceVerified),
+        coverImageUrl: canonicalCoverUrl,
+        videoTourUrl: canonicalVideoUrl,
+        electricityInfo: property.electricityInfo || null,
+        waterInfo: property.waterInfo || null,
+        securityInfo: property.securityInfo || null,
+        landlordName: property.landlordName || null,
+        landlordPhone: property.landlordPhone || null,
+        caretakerName: property.caretakerName || null,
+        caretakerPhone: property.caretakerPhone || null,
+        landlordAuthorizationDoc:
+          property.landlordAuthorizationDoc && property.landlordAuthorizationDoc !== 'Not Required'
+            ? property.landlordAuthorizationDoc
+            : null,
+        roadMedia: [],
+      };
+
+      const insertPayload = buildLivePropertyInsertPayload({
+        id: property.propertyId,
+        agentId: resolvedAgentId,
+        ...sharedFields,
+      });
+      const updatePayload = buildLivePropertyUpdatePayload(sharedFields);
+
+      const upsertRes = await upsertPropertyRowResilient(
+        supabase,
+        property.propertyId,
+        insertPayload,
+        updatePayload,
+        resolvedAgentId
       );
-      if (propErr) {
-        return { ok: false, error: propErr.message };
+      if (!upsertRes.ok) {
+        return { ok: false, error: upsertRes.error };
       }
 
       if (property.rooms.length > 0) {
         await supabase.from('rooms').upsert(
           property.rooms.map((rm) => ({
-            room_id: rm.roomId,
+            id: rm.roomId,
             property_id: property.propertyId,
             room_number: rm.roomNumber,
             room_type: rm.roomType,
@@ -5124,39 +6208,63 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
             amenities: rm.amenities,
             updated_at: rm.updatedAt,
           })),
-          { onConflict: 'room_id' }
+          { onConflict: 'id' }
         );
       }
 
       const persistedMedia = property.media.filter((m) => m.storagePath);
-      if (persistedMedia.length > 0) {
-        await supabase.from('property_media').upsert(
-          persistedMedia.map((m, idx) => ({
-            property_id: property.propertyId,
-            room_id: m.roomId || null,
-            uploaded_by: currentUser.uid,
-            media_type: m.type,
-            media_category: m.category || 'room',
-            storage_bucket:
-              m.storageBucket ||
-              (m.category === 'road'
-                ? STORAGE_BUCKETS.ROAD_MEDIA
-                : m.type === 'video'
-                ? STORAGE_BUCKETS.LODGE_VIDEOS
-                : m.category === 'exterior'
-                ? STORAGE_BUCKETS.LODGE_IMAGES
-                : STORAGE_BUCKETS.ROOM_IMAGES),
-            storage_path: m.storagePath!,
-            public_url: m.url,
-            file_name: m.fileName,
-            mime_type: m.mimeType || null,
-            file_size_bytes: m.sizeBytes,
-            caption: m.caption,
-            display_order: m.displayOrder ?? idx,
-            is_private: false,
-          })),
-          { onConflict: 'storage_path' }
-        );
+      const keepPaths = new Set(persistedMedia.map((m) => m.storagePath!));
+
+      // Remove stale property_media rows on edit if agent removed or replaced photos/videos
+      const { data: existingMediaRows } = await supabase
+        .from('property_media')
+        .select('storage_path')
+        .eq('property_id', property.propertyId);
+      if (Array.isArray(existingMediaRows)) {
+        const toRemove = existingMediaRows
+          .map((r) => String((r as Record<string, unknown>).storage_path || ''))
+          .filter((p) => p && !keepPaths.has(p));
+        if (toRemove.length > 0) {
+          await supabase
+            .from('property_media')
+            .delete()
+            .eq('property_id', property.propertyId)
+            .in('storage_path', toRemove);
+        }
+      }
+
+      for (let idx = 0; idx < persistedMedia.length; idx += 1) {
+        const m = persistedMedia[idx];
+        const resolvedBucket =
+          m.storageBucket ||
+          (m.category === 'road'
+            ? STORAGE_BUCKETS.ROAD_MEDIA
+            : m.type === 'video'
+            ? STORAGE_BUCKETS.LODGE_VIDEOS
+            : m.category === 'exterior'
+            ? STORAGE_BUCKETS.LODGE_IMAGES
+            : STORAGE_BUCKETS.ROOM_IMAGES);
+        const mediaRowPayload = buildPropertyMediaRowPayload({
+          propertyId: property.propertyId,
+          roomId: m.roomId || null,
+          roomNumber: m.roomNumber || null,
+          uploadedBy: currentUser.uid,
+          mediaType: m.type,
+          mediaCategory: m.category || 'room',
+          storageBucket: resolvedBucket,
+          storagePath: m.storagePath!,
+          fileName: m.fileName,
+          mimeType: m.mimeType || null,
+          sizeBytes: m.sizeBytes,
+          caption: m.caption,
+          displayOrder: m.displayOrder ?? idx,
+          isCover: m.type === 'image' && m.category === 'exterior',
+          isPrivate: false,
+        });
+        const mediaSave = await upsertPropertyMediaRowSafe(supabase, mediaRowPayload);
+        if (!mediaSave.ok) {
+          return { ok: false, error: mediaSave.error };
+        }
       }
 
       const persistedDocs = (property.propertyDocuments || []).filter((d) => d.storagePath);
@@ -5199,6 +6307,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     propertyId?: string;
     title: string;
     category: PropertyListing['category'];
+    accommodationType?: string;
     locationArea: PropertyListing['locationArea'];
     preciseAddress: string;
     coordinates?: { lat: number; lng: number };
@@ -5216,8 +6325,10 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     landlordPhone: string;
     caretakerName: string;
     caretakerPhone: string;
-    landlordAuthorizationDoc: string;
+    landlordAuthorizationDoc?: string;
     saveAsDraft?: boolean;
+    agreedListingPolicies?: boolean;
+    acceptedPolicyVersionIds?: string[];
     mediaNames: {
       id?: string;
       type: 'image' | 'video';
@@ -5243,10 +6354,51 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     if (!currentUser || currentUser.role !== 'agent') {
       return { ok: false, error: 'Only registered agents can submit lodges.' };
     }
-    const agentProfile = agents.find((a) => a.ownerUid === currentUser.uid);
+    let agentProfile = agents.find((a) => a.ownerUid === currentUser.uid);
+    if (!currentUser.isDemo) {
+      const supabaseClient = getSupabaseClient();
+      if (supabaseClient) {
+        const liveAgent = await resolveApprovedAgentProfile(supabaseClient, currentUser.uid);
+        if (!liveAgent.ok) {
+          return { ok: false, error: liveAgent.error };
+        }
+        agentProfile = {
+          ...(agentProfile || {
+            agentId: liveAgent.agentId,
+            ownerUid: currentUser.uid,
+            fullName: liveAgent.fullName,
+            phone: currentUser.phone || '',
+            email: currentUser.email,
+            absuId: liveAgent.agentId,
+            operatingArea: 'Uturu',
+            idDocumentName: 'Verified ID',
+            profilePhotoUrl: '',
+            bankName: '',
+            accountNumber: '',
+            accountName: '',
+            emergencyContact: '',
+            experienceYears: 1,
+            status: 'Approved',
+            rating: 0,
+            completedInspections: 0,
+            complaintsCount: 0,
+            createdAt: new Date().toISOString(),
+          }),
+          agentId: liveAgent.agentId,
+          fullName: liveAgent.fullName,
+          status: 'Approved',
+        };
+      }
+    }
     if (!agentProfile || agentProfile.status !== 'Approved') {
       return { ok: false, error: 'Unapproved or suspended agents cannot publish listings.' };
     }
+    const lodgeTypeCheck = validateLodgeTypeText(input.accommodationType || input.category || '');
+    if (!input.saveAsDraft && !lodgeTypeCheck.valid) {
+      return { ok: false, error: lodgeTypeCheck.error };
+    }
+    const resolvedLodgeType = lodgeTypeCheck.normalized || 'Self Contain';
+
     const safetyCheck = detectSuspiciousListingDescription(input.description);
     if (safetyCheck.flagged && !input.saveAsDraft) {
       return {
@@ -5263,25 +6415,39 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     if (!input.saveAsDraft && !locationCheck.valid) {
       return { ok: false, error: locationCheck.error };
     }
-    const mediaCheck = validateLodgeMediaRequirements(input.mediaNames, { requireRoadImage: true });
+    const mediaCheck = validateLodgeMediaRequirements(input.mediaNames);
     if (!input.saveAsDraft && !mediaCheck.valid) {
       return { ok: false, error: mediaCheck.error };
     }
+    if (!input.saveAsDraft && input.agreedListingPolicies === false) {
+      return {
+        ok: false,
+        error: 'Please confirm compliance with the mandatory Agent Listing & Approval Policies before submitting.',
+      };
+    }
     if (
-      !input.landlordName.trim() ||
-      !input.landlordPhone.trim() ||
-      !input.caretakerName.trim() ||
-      !input.caretakerPhone.trim()
+      !input.saveAsDraft &&
+      (!input.landlordName.trim() ||
+        !input.landlordPhone.trim() ||
+        !input.caretakerName.trim() ||
+        !input.caretakerPhone.trim())
     ) {
       return { ok: false, error: 'Landlord & Caretaker contact details are mandatory.' };
     }
 
-    const yearlyRentKobo = nairaToKobo(input.yearlyRentNaira);
+    const safeRentNaira = Math.max(10000, Number(input.yearlyRentNaira) || 150000);
+    const yearlyRentKobo = nairaToKobo(safeRentNaira);
     const breakdown = calculateDirectBookingBreakdown(yearlyRentKobo, settings);
     const now = new Date().toISOString();
-    const propertyId = input.propertyId || `prop_${Date.now().toString().slice(-6)}`;
+    const propertyId = isValidUuid(input.propertyId)
+      ? input.propertyId!.trim()
+      : generatePropertyDraftUuid();
     const imageItems = input.mediaNames.filter((m) => m.type === 'image');
-    const videoItem = input.mediaNames.find((m) => m.type === 'video' && m.category !== 'road') || input.mediaNames.find((m) => m.type === 'video');
+    const entranceItem =
+      imageItems.find((m) => m.category === 'exterior') || imageItems[0];
+    const videoItem =
+      input.mediaNames.find((m) => m.type === 'video' && m.category !== 'road') ||
+      input.mediaNames.find((m) => m.type === 'video');
     const hasCoords = isValidCoordinate(input.coordinates) && isWithinUturuArea(input.coordinates);
     const coords = hasCoords ? input.coordinates! : { lat: 0, lng: 0 };
     const pinVerified = Boolean(input.entranceConfirmed && hasCoords);
@@ -5294,15 +6460,18 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
           ? STORAGE_BUCKETS.LODGE_IMAGES
           : resolvedKind === 'room_photo'
           ? STORAGE_BUCKETS.ROOM_IMAGES
-          : resolvedKind === 'walkthrough_video'
+          : resolvedKind === 'room_video' || resolvedKind === 'walkthrough_video'
           ? STORAGE_BUCKETS.LODGE_VIDEOS
           : STORAGE_BUCKETS.ROAD_MEDIA;
+      const bucket = m.storageBucket || fallbackBucket;
       return {
         id: m.id || `med_${Date.now()}_${idx}`,
         type: m.type,
         category: cat,
-        url: m.previewUrl || '',
-        storageBucket: m.storageBucket || fallbackBucket,
+        url:
+          m.previewUrl ||
+          (m.storagePath ? `storage://${bucket}/${m.storagePath}` : ''),
+        storageBucket: bucket,
         storagePath: m.storagePath,
         mimeType: m.mimeType,
         roomId: m.roomId,
@@ -5339,7 +6508,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         roomId: rmId,
         propertyId,
         roomNumber: rmNumber,
-        roomType: input.category,
+        roomType: resolvedLodgeType,
         floorLabel: idx < 2 ? 'Ground Floor' : 'First Floor',
         yearlyRentKobo,
         status: 'Available',
@@ -5357,10 +6526,11 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       agentUid: currentUser.uid,
       agentId: agentProfile.agentId,
       agentName: agentProfile.fullName,
-      title: input.title.trim(),
-      category: input.category,
+      title: input.title.trim() || 'Untitled Draft Lodge',
+      category: resolvedLodgeType,
+      accommodationType: resolvedLodgeType,
       locationArea: input.locationArea,
-      preciseAddress: input.preciseAddress.trim(),
+      preciseAddress: input.preciseAddress.trim() || 'Uturu (Draft Address Pending)',
       coordinates: coords,
       entranceVerified: pinVerified,
       startingLandmark: settings.absuMainGateLabel,
@@ -5377,24 +6547,29 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       landlordVerified: Boolean(input.landlordId),
       featured: false,
       coverImageUrl:
-        imageItems.find((m) => m.category !== 'road')?.previewUrl ||
-        imageItems[0]?.previewUrl ||
-        '',
+        entranceItem?.previewUrl ||
+        (entranceItem?.storagePath
+          ? `storage://${entranceItem.storageBucket || STORAGE_BUCKETS.LODGE_IMAGES}/${entranceItem.storagePath}`
+          : ''),
       media: mediaMapped,
       roadMedia: mediaMapped.filter((m) => m.category === 'road'),
       propertyDocuments: docsMapped,
-      videoTourUrl: videoItem?.previewUrl,
-      description: input.description.trim(),
+      videoTourUrl:
+        videoItem?.previewUrl ||
+        (videoItem?.storagePath
+          ? `storage://${videoItem.storageBucket || STORAGE_BUCKETS.LODGE_VIDEOS}/${videoItem.storagePath}`
+          : undefined),
+      description: input.description.trim() || 'Draft lodge listing in progress.',
       amenities: input.amenities,
       electricityInfo: input.electricityInfo?.trim() || 'Prepaid meter installed.',
       waterInfo: input.waterInfo?.trim() || 'Borehole water supply.',
       securityInfo: input.securityInfo?.trim() || 'Gated compound.',
-      landlordName: input.landlordName.trim(),
-      landlordPhone: input.landlordPhone.trim(),
-      caretakerName: input.caretakerName.trim(),
-      caretakerPhone: input.caretakerPhone.trim(),
+      landlordName: input.landlordName.trim() || 'Draft Landlord Pending',
+      landlordPhone: input.landlordPhone.trim() || 'Pending',
+      caretakerName: input.caretakerName.trim() || 'Draft Caretaker Pending',
+      caretakerPhone: input.caretakerPhone.trim() || 'Pending',
       landlordAuthorizationDoc:
-        docsMapped[0]?.fileName || input.landlordAuthorizationDoc.trim() || 'Signed_Authorization.pdf',
+        docsMapped[0]?.fileName || input.landlordAuthorizationDoc?.trim() || 'Not Required',
       lastConfirmedAt: now,
       createdAt: now,
     };
@@ -5404,9 +6579,19 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       return { ok: false, error: syncRes.error };
     }
 
-    setProperties((prev) => [newLodge, ...prev]);
+    setProperties((prev) => [
+      newLodge,
+      ...prev.filter((p) => p.propertyId !== propertyId),
+    ]);
 
     if (!input.saveAsDraft) {
+      if (input.acceptedPolicyVersionIds && input.acceptedPolicyVersionIds.length > 0) {
+        void recordPolicyAcceptances({
+          policyVersionIds: input.acceptedPolicyVersionIds,
+          acceptanceContext: 'lodge_submission',
+          relatedEntityId: propertyId,
+        });
+      }
       pushNotification(
         'demo_sug_president',
         'sug_admin',
@@ -5433,6 +6618,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     input: {
       title: string;
       category: PropertyListing['category'];
+      accommodationType?: string;
       locationArea: PropertyListing['locationArea'];
       preciseAddress: string;
       coordinates?: { lat: number; lng: number };
@@ -5449,7 +6635,7 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       landlordPhone: string;
       caretakerName: string;
       caretakerPhone: string;
-      landlordAuthorizationDoc: string;
+      landlordAuthorizationDoc?: string;
       saveAsDraft?: boolean;
       mediaNames: {
         id?: string;
@@ -5481,9 +6667,32 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     if (!existing) {
       return { ok: false, error: 'Lodge not found.' };
     }
-    if (currentUser.role === 'agent' && existing.agentUid !== currentUser.uid) {
-      return { ok: false, error: 'You cannot edit another agent’s lodge listing or media.' };
+    const myAgentInState = agents.find((a) => a.ownerUid === currentUser.uid);
+    if (currentUser.role === 'agent') {
+      const ownsByUid = Boolean(existing.agentUid && existing.agentUid === currentUser.uid);
+      const ownsByAgentId = Boolean(myAgentInState?.agentId && existing.agentId === myAgentInState.agentId);
+      if (!ownsByUid && !ownsByAgentId && currentUser.isDemo) {
+        return { ok: false, error: 'You cannot edit another agent’s lodge listing or media.' };
+      }
+      if (!ownsByUid && !ownsByAgentId && !currentUser.isDemo) {
+        const supabaseClient = getSupabaseClient();
+        if (supabaseClient) {
+          const liveAgent = await resolveApprovedAgentProfile(supabaseClient, currentUser.uid);
+          if (!liveAgent.ok || (existing.agentId && existing.agentId !== liveAgent.agentId)) {
+            return { ok: false, error: 'You cannot edit another agent’s lodge listing or media.' };
+          }
+        }
+      }
     }
+
+    const lodgeTypeCheck = validateLodgeTypeText(
+      input.accommodationType || input.category || existing.accommodationType || existing.category || ''
+    );
+    if (!input.saveAsDraft && !lodgeTypeCheck.valid) {
+      return { ok: false, error: lodgeTypeCheck.error };
+    }
+    const resolvedLodgeType =
+      lodgeTypeCheck.normalized || existing.accommodationType || existing.category || 'Self Contain';
 
     const safetyCheck = detectSuspiciousListingDescription(input.description);
     if (safetyCheck.flagged && !input.saveAsDraft) {
@@ -5507,23 +6716,26 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
     if (!input.saveAsDraft && !locationCheck.valid) {
       return { ok: false, error: locationCheck.error };
     }
-    const mediaCheck = validateLodgeMediaRequirements(input.mediaNames, { requireRoadImage: true });
+    const mediaCheck = validateLodgeMediaRequirements(input.mediaNames);
     if (!input.saveAsDraft && !mediaCheck.valid) {
       return { ok: false, error: mediaCheck.error };
     }
     if (
-      !input.landlordName.trim() ||
-      !input.landlordPhone.trim() ||
-      !input.caretakerName.trim() ||
-      !input.caretakerPhone.trim()
+      !input.saveAsDraft &&
+      (!input.landlordName.trim() ||
+        !input.landlordPhone.trim() ||
+        !input.caretakerName.trim() ||
+        !input.caretakerPhone.trim())
     ) {
       return { ok: false, error: 'Landlord & Caretaker contact details are mandatory.' };
     }
 
     const now = new Date().toISOString();
-    const yearlyRentKobo = nairaToKobo(input.yearlyRentNaira);
+    const safeRentNaira = Math.max(10000, Number(input.yearlyRentNaira) || Math.round(existing.yearlyRentKobo / 100));
+    const yearlyRentKobo = nairaToKobo(safeRentNaira);
     const breakdown = calculateDirectBookingBreakdown(yearlyRentKobo, settings);
     const imageItems = input.mediaNames.filter((m) => m.type === 'image');
+    const entranceItem = imageItems.find((m) => m.category === 'exterior') || imageItems[0];
     const videoItem =
       input.mediaNames.find((m) => m.type === 'video' && m.category !== 'road') ||
       input.mediaNames.find((m) => m.type === 'video');
@@ -5536,15 +6748,18 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
           ? STORAGE_BUCKETS.LODGE_IMAGES
           : resolvedKind === 'room_photo'
           ? STORAGE_BUCKETS.ROOM_IMAGES
-          : resolvedKind === 'walkthrough_video'
+          : resolvedKind === 'room_video' || resolvedKind === 'walkthrough_video'
           ? STORAGE_BUCKETS.LODGE_VIDEOS
           : STORAGE_BUCKETS.ROAD_MEDIA;
+      const bucket = m.storageBucket || fallbackBucket;
       return {
         id: m.id || `med_${Date.now()}_${idx}`,
         type: m.type,
         category: cat,
-        url: m.previewUrl || existing.coverImageUrl,
-        storageBucket: m.storageBucket || fallbackBucket,
+        url:
+          m.previewUrl ||
+          (m.storagePath ? `storage://${bucket}/${m.storagePath}` : existing.coverImageUrl),
+        storageBucket: bucket,
         storagePath: m.storagePath,
         mimeType: m.mimeType,
         roomId: m.roomId,
@@ -5566,41 +6781,50 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       }
     }
 
-    const docsMapped: PropertyDocumentItem[] = (input.propertyDocuments || []).map((d, idx) => ({
-      id: d.id || `pdoc_${Date.now()}_${idx}`,
-      propertyId,
-      agentUid: currentUser.uid,
-      documentType: d.documentType,
-      storageBucket: 'property-documents',
-      storagePath: d.storagePath,
-      fileName: d.fileName,
-      mimeType: d.mimeType,
-      fileSizeBytes: d.fileSizeBytes,
-      isPrivate: true,
-      verificationStatus: 'pending',
-      createdAt: now,
-    }));
-
-    const nextDocPaths = new Set(docsMapped.map((d) => d.storagePath));
-    for (const prevDoc of existing.propertyDocuments || []) {
-      if (prevDoc.storagePath && !nextDocPaths.has(prevDoc.storagePath)) {
-        void deleteStorageObject('property-documents', prevDoc.storagePath);
-      }
-    }
+    const docsMapped: PropertyDocumentItem[] =
+      input.propertyDocuments && input.propertyDocuments.length > 0
+        ? input.propertyDocuments.map((d, idx) => ({
+            id: d.id || `pdoc_${Date.now()}_${idx}`,
+            propertyId,
+            agentUid: currentUser.uid,
+            documentType: d.documentType,
+            storageBucket: 'property-documents',
+            storagePath: d.storagePath,
+            fileName: d.fileName,
+            mimeType: d.mimeType,
+            fileSizeBytes: d.fileSizeBytes,
+            isPrivate: true,
+            verificationStatus: 'pending',
+            createdAt: now,
+          }))
+        : existing.propertyDocuments || [];
 
     const updatedRooms = existing.rooms.map((rm) => ({
       ...rm,
+      roomType: resolvedLodgeType,
       media: mediaMapped.filter((m) => m.roomId === rm.roomId || m.roomNumber === rm.roomNumber),
       updatedAt: now,
     }));
 
+    const nextLodgeStatus: LodgeStatus = input.saveAsDraft
+      ? 'Draft'
+      : existing.lodgeStatus === 'Draft' || existing.lodgeStatus === 'Rejected'
+      ? 'Pending'
+      : existing.lodgeStatus;
+
+    const nextVerificationStatus =
+      nextLodgeStatus === 'Draft' || nextLodgeStatus === 'Pending'
+        ? 'Pending Verification'
+        : existing.verificationStatus;
+
     const updatedProperty: PropertyListing = {
       ...existing,
       landlordId: input.landlordId ?? existing.landlordId,
-      title: input.title.trim(),
-      category: input.category,
+      title: input.title.trim() || existing.title,
+      category: resolvedLodgeType,
+      accommodationType: resolvedLodgeType,
       locationArea: input.locationArea,
-      preciseAddress: input.preciseAddress.trim(),
+      preciseAddress: input.preciseAddress.trim() || existing.preciseAddress,
       coordinates: isValidCoordinate(effectiveCoords) ? effectiveCoords : { lat: 0, lng: 0 },
       entranceVerified: Boolean(
         effectivePinConfirmed &&
@@ -5620,25 +6844,35 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         updatedRooms.length > 0
           ? updatedRooms.filter((r) => r.status === 'Available').length
           : Math.max(0, input.availableRooms),
+      lodgeStatus: nextLodgeStatus,
+      verificationStatus: nextVerificationStatus,
       coverImageUrl:
-        imageItems.find((m) => m.category !== 'road')?.previewUrl ||
-        imageItems[0]?.previewUrl ||
-        existing.coverImageUrl,
+        entranceItem?.previewUrl ||
+        (entranceItem?.storagePath
+          ? `storage://${entranceItem.storageBucket || STORAGE_BUCKETS.LODGE_IMAGES}/${entranceItem.storagePath}`
+          : existing.coverImageUrl),
       media: mediaMapped,
       roadMedia: mediaMapped.filter((m) => m.category === 'road'),
       propertyDocuments: docsMapped,
-      videoTourUrl: videoItem?.previewUrl,
-      description: input.description.trim(),
+      videoTourUrl:
+        videoItem?.previewUrl ||
+        (videoItem?.storagePath
+          ? `storage://${videoItem.storageBucket || STORAGE_BUCKETS.LODGE_VIDEOS}/${videoItem.storagePath}`
+          : existing.videoTourUrl),
+      description: input.description.trim() || existing.description,
       amenities: input.amenities,
       electricityInfo: input.electricityInfo?.trim() || existing.electricityInfo,
       waterInfo: input.waterInfo?.trim() || existing.waterInfo,
       securityInfo: input.securityInfo?.trim() || existing.securityInfo,
-      landlordName: input.landlordName.trim(),
-      landlordPhone: input.landlordPhone.trim(),
-      caretakerName: input.caretakerName.trim(),
-      caretakerPhone: input.caretakerPhone.trim(),
+      landlordName: input.landlordName.trim() || existing.landlordName,
+      landlordPhone: input.landlordPhone.trim() || existing.landlordPhone,
+      caretakerName: input.caretakerName.trim() || existing.caretakerName,
+      caretakerPhone: input.caretakerPhone.trim() || existing.caretakerPhone,
       landlordAuthorizationDoc:
-        docsMapped[0]?.fileName || input.landlordAuthorizationDoc.trim() || existing.landlordAuthorizationDoc,
+        docsMapped[0]?.fileName ||
+        input.landlordAuthorizationDoc?.trim() ||
+        existing.landlordAuthorizationDoc ||
+        'Not Required',
       lastConfirmedAt: now,
     };
 
@@ -5651,12 +6885,19 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
       prev.map((p) => (p.propertyId === propertyId ? updatedProperty : p))
     );
     appendAudit(
-      'PROPERTY_UPDATED',
+      input.saveAsDraft ? 'PROPERTY_DRAFT_SAVED' : 'PROPERTY_UPDATED',
       'property',
       propertyId,
-      `${currentUser.fullName} updated ${updatedProperty.title} media, rooms, and details.`
+      `${currentUser.fullName} ${input.saveAsDraft ? 'saved draft' : 'updated'} ${updatedProperty.title} media, rooms, and details.`
     );
-    showToast('success', `${updatedProperty.title} updated successfully.`);
+    showToast(
+      'success',
+      input.saveAsDraft
+        ? `${updatedProperty.title} saved as Draft.`
+        : existing.lodgeStatus === 'Draft'
+        ? `${updatedProperty.title} submitted for SUG Admin approval.`
+        : `${updatedProperty.title} updated successfully.`
+    );
     return { ok: true };
   };
 
@@ -5737,22 +6978,36 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
   };
 
   const toggleLodgeAvailability = (propertyId: string, nextStatus?: LodgeStatus) => {
+    const targetProp = properties.find((p) => p.propertyId === propertyId);
+    const nextAvail: 'Available' | 'Unavailable' = nextStatus
+      ? nextStatus === 'Taken' || nextStatus === 'Booked'
+        ? 'Unavailable'
+        : 'Available'
+      : targetProp?.availabilityStatus === 'Available'
+      ? 'Unavailable'
+      : 'Available';
+
     setProperties((prev) =>
       prev.map((p) => {
         if (p.propertyId !== propertyId) return p;
-        const nextAvail = p.availabilityStatus === 'Available' ? 'Unavailable' : 'Available';
         return {
           ...p,
-          availabilityStatus: nextStatus
-            ? nextStatus === 'Taken' || nextStatus === 'Booked'
-              ? 'Unavailable'
-              : 'Available'
-            : nextAvail,
+          availabilityStatus: nextAvail,
           lodgeStatus: nextStatus || (nextAvail === 'Available' ? 'Approved' : 'Taken'),
           lastConfirmedAt: new Date().toISOString(),
         };
       })
     );
+    const supabase = getSupabaseClient();
+    if (supabase && currentUser && !currentUser.isDemo && isValidUuid(propertyId)) {
+      const patch: Record<string, unknown> = {
+        availability_status: resolveDbAvailabilityStatusForWrite(nextAvail),
+      };
+      if (nextStatus === 'Pending') {
+        patch.verification_status = 'pending';
+      }
+      void supabase.from('properties').update(patch).eq('id', propertyId);
+    }
     appendAudit('AVAILABILITY_TOGGLED', 'property', propertyId, `Updated availability for lodge ${propertyId}.`);
     showToast('info', 'Lodge availability updated.');
   };
@@ -6771,6 +8026,9 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         submitLandlordBankChangeRequest,
         reviewBankChangeRequestAsAdmin,
         retryNotificationLogAsAdmin,
+        ensureAgentDraftProperty,
+        saveDraftPropertyMediaItem,
+        deleteDraftPropertyMediaItem,
         submitNewLodge,
         updateLodge,
         getPrivateDocumentSignedUrl,
@@ -6802,6 +8060,390 @@ export function MarketplaceProvider({ children }: { children: React.ReactNode })
         replyToSupportTicket,
         manageSupportTicketAsStaff,
         markSupportTicketRead,
+        policies,
+        policyFocusSlug,
+        setPolicyFocusSlug,
+        openPoliciesPage,
+        myPolicyAcceptances,
+        policyAuditLogs,
+        policyAcceptanceStats: policies.map((p) => {
+          const pubId = p.publishedVersion?.versionId || null;
+          const totalAcceptances = policyAcceptancesAll.filter(
+            (a) => a.policyId === p.document.policyId
+          ).length;
+          const currentVersionAcceptances = pubId
+            ? policyAcceptancesAll.filter((a) => a.policyVersionId === pubId).length
+            : 0;
+          const distinctEarlierUsers = new Set(
+            policyAcceptancesAll
+              .filter((a) => a.policyId === p.document.policyId && a.policyVersionId !== pubId && a.userId)
+              .map((a) => a.userId)
+          );
+          const distinctCurrentUsers = new Set(
+            policyAcceptancesAll
+              .filter((a) => a.policyVersionId === pubId && a.userId)
+              .map((a) => a.userId)
+          );
+          let pendingReacceptanceUsersEstimate = 0;
+          if (p.publishedVersion?.requiresReacceptance) {
+            distinctEarlierUsers.forEach((uid) => {
+              if (!distinctCurrentUsers.has(uid)) pendingReacceptanceUsersEstimate += 1;
+            });
+          }
+          return {
+            policyId: p.document.policyId,
+            policySlug: p.document.slug,
+            policyTitle: p.document.title,
+            publishedVersionId: pubId,
+            publishedVersionNumber: p.publishedVersion?.versionNumber || null,
+            totalAcceptances,
+            currentVersionAcceptances,
+            pendingReacceptanceUsersEstimate,
+          };
+        }),
+        pendingReacceptancePolicies: getPendingReacceptancePolicies(
+          policies,
+          myPolicyAcceptances,
+          currentUser?.uid,
+          currentUser?.role
+        ),
+        isLoadingPolicies,
+        refreshPolicies,
+        recordPolicyAcceptances,
+        managePolicyAsAdmin: async (payload) => {
+          if (!currentUser || !isAnyAdminRole(currentUser.role)) {
+            return { ok: false, error: 'Only authorized administrators can manage policies.' };
+          }
+
+          if (!currentUser.isDemo && isSupabaseConfigured()) {
+            const res = await invokeSupabaseEdgeFunction<{ ok: boolean; error?: string }>(
+              'manage-policies',
+              payload
+            );
+            if (!res.ok || !res.data?.ok) {
+              return { ok: false, error: res.error || res.data?.error || 'Policy operation failed.' };
+            }
+            await refreshPoliciesInternal(currentUser);
+            return { ok: true };
+          }
+
+          // Sandbox preview implementation preserving identical immutability and RBAC rules
+          const now = new Date().toISOString();
+          const today = now.slice(0, 10);
+
+          if (payload.action === 'create_policy') {
+            if (!isSuperAdminRole(currentUser.role) && currentUser.role !== 'sug_president') {
+              return { ok: false, error: 'Only Technical Admin or SUG President may create policies.' };
+            }
+            const title = String(payload.title || '').trim();
+            const slug = String(payload.slug || '').trim().toLowerCase();
+            const summary = String(payload.summary || '').trim();
+            const sections = payload.sections || [];
+            const audienceRoles = payload.audienceRoles || ['public'];
+            const containsInternalSplit = Boolean(payload.containsInternalSplit);
+            const isInternalGovernance = Boolean(payload.isInternalGovernance);
+            if (!title || !slug || !summary) {
+              return { ok: false, error: 'Title, slug, and summary are required.' };
+            }
+            const check = validatePolicyVersionContent({
+              document: { audienceRoles, containsInternalSplit, isInternalGovernance },
+              sections,
+            });
+            if (!check.valid) return { ok: false, error: check.error };
+
+            const policyId = `pol_${Date.now().toString().slice(-6)}`;
+            const versionNumber = payload.versionNumber || '1.0.0';
+            const versionId = `ver_${policyId}_${versionNumber.replace(/\./g, '_')}`;
+            const newDoc: PolicyDocumentRecord = {
+              policyId,
+              slug,
+              documentNumber: policies.length + 1,
+              title,
+              category: payload.category || 'legal_general',
+              summary,
+              audienceRoles,
+              governanceOwner: isSuperAdminRole(currentUser.role)
+                ? payload.governanceOwner || 'tech_admin'
+                : 'sug_admin',
+              isInternalGovernance,
+              containsInternalSplit,
+              isMandatorySignup: Boolean(payload.isMandatorySignup),
+              isMandatoryOnboarding: Boolean(payload.isMandatoryOnboarding),
+              isMandatoryBooking: Boolean(payload.isMandatoryBooking),
+              isMandatoryListing: Boolean(payload.isMandatoryListing),
+              hasPendingDecisions: Boolean(payload.hasPendingDecisions),
+              pendingDecisionNotes: payload.pendingDecisionNotes,
+              displayOrder: policies.length + 1,
+              isActive: true,
+              createdAt: now,
+              updatedAt: now,
+            };
+            const newDraft: PolicyVersionRecord = {
+              versionId,
+              policyId,
+              versionNumber,
+              status: 'draft',
+              effectiveDate: payload.effectiveDate || today,
+              lastUpdated: today,
+              changeSummary: payload.changeSummary || 'Initial draft created.',
+              requiresReacceptance: Boolean(payload.requiresReacceptance),
+              sections,
+              createdByUid: currentUser.uid,
+              createdByName: currentUser.fullName,
+              createdAt: now,
+            };
+            setPolicies((prev) => [
+              ...prev,
+              { document: newDoc, versions: [newDraft], publishedVersion: null, draftVersion: newDraft },
+            ]);
+            setPolicyAuditLogs((prev) => [
+              {
+                auditId: `pa_${Date.now()}`,
+                policyId,
+                policySlug: slug,
+                versionId,
+                versionNumber,
+                actorId: currentUser.uid,
+                actorName: currentUser.fullName,
+                actorRole: currentUser.role,
+                action: 'policy_created',
+                details: `Created draft "${title}" v${versionNumber}.`,
+                createdAt: now,
+              },
+              ...prev,
+            ]);
+            return { ok: true };
+          }
+
+          const targetEntry = policies.find((p) => p.document.policyId === payload.policyId);
+          if (!targetEntry && payload.action !== 'update_draft' && payload.action !== 'publish' && payload.action !== 'retire') {
+            return { ok: false, error: 'Policy not found.' };
+          }
+
+          if (payload.action === 'create_version' && targetEntry) {
+            const perm = canManagePolicyDocument(currentUser.role, targetEntry.document);
+            if (!perm.canEdit) return { ok: false, error: perm.reason };
+            if (targetEntry.draftVersion) {
+              return { ok: false, error: 'A draft already exists for this policy.' };
+            }
+            const verNum = String(payload.versionNumber || '').trim();
+            const sections = payload.sections || targetEntry.publishedVersion?.sections || [];
+            const check = validatePolicyVersionContent({
+              document: targetEntry.document,
+              sections,
+            });
+            if (!check.valid) return { ok: false, error: check.error };
+            const verId = `ver_${targetEntry.document.policyId}_${verNum.replace(/\./g, '_')}`;
+            const draft: PolicyVersionRecord = {
+              versionId: verId,
+              policyId: targetEntry.document.policyId,
+              versionNumber: verNum,
+              status: 'draft',
+              effectiveDate: payload.effectiveDate || today,
+              lastUpdated: today,
+              changeSummary: payload.changeSummary || `Draft v${verNum} created.`,
+              requiresReacceptance: Boolean(payload.requiresReacceptance),
+              sections,
+              createdByUid: currentUser.uid,
+              createdByName: currentUser.fullName,
+              createdAt: now,
+            };
+            setPolicies((prev) =>
+              prev.map((p) =>
+                p.document.policyId === targetEntry.document.policyId
+                  ? { ...p, versions: [draft, ...p.versions], draftVersion: draft }
+                  : p
+              )
+            );
+            setPolicyAuditLogs((prev) => [
+              {
+                auditId: `pa_${Date.now()}`,
+                policyId: targetEntry.document.policyId,
+                policySlug: targetEntry.document.slug,
+                versionId: verId,
+                versionNumber: verNum,
+                actorId: currentUser.uid,
+                actorName: currentUser.fullName,
+                actorRole: currentUser.role,
+                action: 'version_created',
+                details: `Created draft v${verNum} for "${targetEntry.document.title}".`,
+                createdAt: now,
+              },
+              ...prev,
+            ]);
+            return { ok: true };
+          }
+
+          if (payload.action === 'update_draft') {
+            const entry = policies.find((p) => p.draftVersion?.versionId === payload.versionId);
+            if (!entry || !entry.draftVersion) {
+              return { ok: false, error: 'Only an active draft version can be edited.' };
+            }
+            const perm = canManagePolicyDocument(currentUser.role, entry.document);
+            if (!perm.canEdit) return { ok: false, error: perm.reason };
+            const sections = payload.sections || entry.draftVersion.sections;
+            const check = validatePolicyVersionContent({ document: entry.document, sections });
+            if (!check.valid) return { ok: false, error: check.error };
+            const updatedDraft: PolicyVersionRecord = {
+              ...entry.draftVersion,
+              sections,
+              effectiveDate: payload.effectiveDate || entry.draftVersion.effectiveDate,
+              lastUpdated: today,
+              changeSummary: payload.changeSummary ?? entry.draftVersion.changeSummary,
+              requiresReacceptance:
+                typeof payload.requiresReacceptance === 'boolean'
+                  ? payload.requiresReacceptance
+                  : entry.draftVersion.requiresReacceptance,
+            };
+            setPolicies((prev) =>
+              prev.map((p) =>
+                p.document.policyId === entry.document.policyId
+                  ? {
+                      ...p,
+                      document: {
+                        ...p.document,
+                        hasPendingDecisions:
+                          typeof payload.hasPendingDecisions === 'boolean'
+                            ? payload.hasPendingDecisions
+                            : p.document.hasPendingDecisions,
+                        pendingDecisionNotes:
+                          payload.pendingDecisionNotes !== undefined
+                            ? payload.pendingDecisionNotes
+                            : p.document.pendingDecisionNotes,
+                        updatedAt: now,
+                      },
+                      draftVersion: updatedDraft,
+                      versions: p.versions.map((v) =>
+                        v.versionId === updatedDraft.versionId ? updatedDraft : v
+                      ),
+                    }
+                  : p
+              )
+            );
+            setPolicyAuditLogs((prev) => [
+              {
+                auditId: `pa_${Date.now()}`,
+                policyId: entry.document.policyId,
+                policySlug: entry.document.slug,
+                versionId: updatedDraft.versionId,
+                versionNumber: updatedDraft.versionNumber,
+                actorId: currentUser.uid,
+                actorName: currentUser.fullName,
+                actorRole: currentUser.role,
+                action: 'draft_saved',
+                details: `Saved draft edits on "${entry.document.title}" v${updatedDraft.versionNumber}.`,
+                createdAt: now,
+              },
+              ...prev,
+            ]);
+            return { ok: true };
+          }
+
+          if (payload.action === 'publish') {
+            if (!payload.confirmed) {
+              return { ok: false, error: 'Explicit publish confirmation is required.' };
+            }
+            const entry = policies.find((p) => p.draftVersion?.versionId === payload.versionId);
+            if (!entry || !entry.draftVersion) {
+              return { ok: false, error: 'Draft version not found for publishing.' };
+            }
+            const perm = canManagePolicyDocument(currentUser.role, entry.document);
+            if (!perm.canPublish) return { ok: false, error: perm.reason };
+            const check = validatePolicyVersionContent({
+              document: entry.document,
+              sections: entry.draftVersion.sections,
+            });
+            if (!check.valid) return { ok: false, error: check.error };
+
+            const publishedVer: PolicyVersionRecord = {
+              ...entry.draftVersion,
+              status: 'published',
+              effectiveDate: payload.effectiveDate || entry.draftVersion.effectiveDate,
+              lastUpdated: today,
+              requiresReacceptance:
+                typeof payload.requiresReacceptance === 'boolean'
+                  ? payload.requiresReacceptance
+                  : entry.draftVersion.requiresReacceptance,
+              publishedByUid: currentUser.uid,
+              publishedByName: currentUser.fullName,
+              publishedAt: now,
+            };
+            setPolicies((prev) =>
+              prev.map((p) => {
+                if (p.document.policyId !== entry.document.policyId) return p;
+                const nextVersions = p.versions.map((v) => {
+                  if (v.versionId === publishedVer.versionId) return publishedVer;
+                  if (v.status === 'published') return { ...v, status: 'retired' as const, retiredAt: now };
+                  return v;
+                });
+                return {
+                  ...p,
+                  document: { ...p.document, updatedAt: now },
+                  versions: nextVersions,
+                  publishedVersion: publishedVer,
+                  draftVersion: null,
+                };
+              })
+            );
+            setPolicyAuditLogs((prev) => [
+              {
+                auditId: `pa_${Date.now()}`,
+                policyId: entry.document.policyId,
+                policySlug: entry.document.slug,
+                versionId: publishedVer.versionId,
+                versionNumber: publishedVer.versionNumber,
+                actorId: currentUser.uid,
+                actorName: currentUser.fullName,
+                actorRole: currentUser.role,
+                action: 'version_published',
+                details: `Published "${entry.document.title}" v${publishedVer.versionNumber}.`,
+                createdAt: now,
+              },
+              ...prev,
+            ]);
+            return { ok: true };
+          }
+
+          if (payload.action === 'retire') {
+            const entry = policies.find((p) => p.publishedVersion?.versionId === payload.versionId);
+            if (!entry || !entry.publishedVersion) {
+              return { ok: false, error: 'Active published version not found.' };
+            }
+            const retiredVersion = entry.publishedVersion;
+            const perm = canManagePolicyDocument(currentUser.role, entry.document);
+            if (!perm.canPublish) return { ok: false, error: perm.reason };
+            setPolicies((prev) =>
+              prev.map((p) => {
+                if (p.document.policyId !== entry.document.policyId) return p;
+                const nextVersions = p.versions.map((v) =>
+                  v.versionId === payload.versionId
+                    ? { ...v, status: 'retired' as const, retiredAt: now }
+                    : v
+                );
+                return { ...p, versions: nextVersions, publishedVersion: null };
+              })
+            );
+            setPolicyAuditLogs((prev) => [
+              {
+                auditId: `pa_${Date.now()}`,
+                policyId: entry.document.policyId,
+                policySlug: entry.document.slug,
+                versionId: retiredVersion.versionId,
+                versionNumber: retiredVersion.versionNumber,
+                actorId: currentUser.uid,
+                actorName: currentUser.fullName,
+                actorRole: currentUser.role,
+                action: 'version_retired',
+                details: `Retired "${entry.document.title}" v${retiredVersion.versionNumber}.`,
+                createdAt: now,
+              },
+              ...prev,
+            ]);
+            return { ok: true };
+          }
+
+          return { ok: false, error: 'Unsupported policy action.' };
+        },
       }}
     >
       {children}

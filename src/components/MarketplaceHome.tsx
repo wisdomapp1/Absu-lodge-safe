@@ -17,6 +17,7 @@ import {
   RENT_PROTECTION_RULE_COPY,
   resolveRentProtectionRuleCta,
 } from '../domain/rentProtectionRule';
+import { POLICY_FOOTER_CATEGORIES, SEED_POLICIES_WITH_VERSIONS } from '../data/policies';
 import { RENT_PROTECTION_BANNER_TEXT } from '../domain/validation';
 import { LodgeCard } from './LodgeCard';
 
@@ -47,6 +48,8 @@ export function MarketplaceHome() {
     openPropertyDetails,
     announcements,
     setActivePage,
+    openPoliciesPage,
+    policies,
     navigateToHomeSection,
     setAuthModalOpen,
     currentUser,
@@ -85,21 +88,33 @@ export function MarketplaceHome() {
     [publicProperties]
   );
 
+  const availableCategories = useMemo(() => {
+    const dynamicTypes = new Set<string>(CATEGORIES);
+    for (const prop of publicProperties) {
+      const label = (prop.accommodationType || prop.category || '').trim();
+      if (label) dynamicTypes.add(label);
+    }
+    return Array.from(dynamicTypes);
+  }, [publicProperties]);
+
   const filteredLodges = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const minKobo = minRentNaira ? nairaToKobo(Number(minRentNaira)) : 0;
     const maxKobo = maxRentNaira ? nairaToKobo(Number(maxRentNaira)) : Number.MAX_SAFE_INTEGER;
 
     const list = publicProperties.filter((p) => {
+      const propType = (p.accommodationType || p.category || '').trim();
       if (locationFilter !== 'All' && p.locationArea !== locationFilter) return false;
-      if (categoryFilter !== 'All' && p.category !== categoryFilter) return false;
+      if (categoryFilter !== 'All' && propType.toLowerCase() !== categoryFilter.toLowerCase()) {
+        return false;
+      }
       if (onlyAvailable && p.availableRooms <= 0) return false;
       if (p.yearlyRentKobo < minKobo || p.yearlyRentKobo > maxKobo) return false;
       if (
         q &&
         !p.title.toLowerCase().includes(q) &&
         !p.locationArea.toLowerCase().includes(q) &&
-        !p.category.toLowerCase().includes(q) &&
+        !propType.toLowerCase().includes(q) &&
         !p.description.toLowerCase().includes(q)
       ) {
         return false;
@@ -436,7 +451,7 @@ export function MarketplaceHome() {
 
             <div>
               <label htmlFor="filter-category" className="block text-xs font-medium text-slate-600 mb-1">
-                Room Type
+                Lodge Type
               </label>
               <select
                 id="filter-category"
@@ -444,7 +459,7 @@ export function MarketplaceHome() {
                 onChange={(e) => setCategoryFilter(e.target.value as PropertyCategory | 'All')}
                 className="w-full px-3 py-2.5 text-sm bg-white border border-slate-200 rounded-xl text-[#111827]"
               >
-                {CATEGORIES.map((cat) => (
+                {availableCategories.map((cat) => (
                   <option key={cat} value={cat}>
                     {cat}
                   </option>
@@ -621,7 +636,7 @@ export function MarketplaceHome() {
           <div className="lg:col-span-4 flex flex-wrap lg:justify-end gap-3">
             <button
               type="button"
-              onClick={() => setActivePage('policies')}
+              onClick={() => openPoliciesPage('refund-cancellation-and-dispute-policy')}
               className="min-h-[48px] px-4 py-2.5 text-xs font-semibold bg-white text-[#111827] rounded-xl hover:bg-slate-100 transition-colors whitespace-nowrap"
             >
               Read Refund Policy
@@ -659,47 +674,77 @@ export function MarketplaceHome() {
 
       {/* Footer */}
       <footer className="border-t border-slate-200 bg-slate-50">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-10 grid sm:grid-cols-2 lg:grid-cols-4 gap-8 text-sm">
-          <div className="space-y-2">
-            <p className="font-display font-bold text-[#16A34A] text-base">ABSU LodgeSafe</p>
-            <p className="text-xs text-slate-600 leading-relaxed">
-              Official Accommodation Marketplace owned by the Abia State University Students’ Union Government (SUG), Uturu, Abia State.
-            </p>
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-10 space-y-8 text-sm">
+          <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-8">
+            <div className="space-y-2">
+              <p className="font-display font-bold text-[#16A34A] text-base">ABSU LodgeSafe</p>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Official Accommodation Marketplace owned by the Abia State University Students’ Union Government (SUG), Uturu, Abia State.
+              </p>
+            </div>
+            <div className="space-y-2">
+              <p className="font-semibold text-[#111827] text-xs uppercase tracking-wide">
+                Uturu Locations
+              </p>
+              <ul className="space-y-1 text-xs text-slate-600">
+                <li>School Gate · ABSU Gate</li>
+                <li>Uturu · Okigwe Road · Back Gate</li>
+              </ul>
+            </div>
+            <div className="space-y-2">
+              <p className="font-semibold text-[#111827] text-xs uppercase tracking-wide">
+                Policy Centre
+              </p>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Review all public Terms, Privacy, Booking, Refund, Inspection, and Safety policies in one structured centre.
+              </p>
+              <button
+                type="button"
+                onClick={() => openPoliciesPage('terms-and-conditions')}
+                className="inline-flex items-center text-xs font-semibold text-[#15803D] hover:text-[#16A34A] underline"
+              >
+                Open Full Policy Centre
+              </button>
+            </div>
+            <div className="space-y-2">
+              <p className="font-semibold text-[#111827] text-xs uppercase tracking-wide">
+                SUG Secretariat Support
+              </p>
+              <p className="text-xs text-slate-600">
+                SUG Secretariat, Abia State University, Uturu
+              </p>
+              <p className="text-xs text-slate-600 font-mono">support@absulodgesafe.ng</p>
+            </div>
           </div>
-          <div className="space-y-2">
-            <p className="font-semibold text-[#111827] text-xs uppercase tracking-wide">
-              Uturu Locations
-            </p>
-            <ul className="space-y-1 text-xs text-slate-600">
-              <li>School Gate · ABSU Gate</li>
-              <li>Uturu · Okigwe Road · Back Gate</li>
-            </ul>
-          </div>
-          <div className="space-y-2">
-            <p className="font-semibold text-[#111827] text-xs uppercase tracking-wide">
-              Policies &amp; Protection
-            </p>
-            <ul className="space-y-1.5 text-xs text-slate-600">
-              <li>
-                <button type="button" onClick={() => setActivePage('policies')} className="hover:text-[#16A34A] underline">
-                  Terms &amp; Direct Rent Rule
-                </button>
-              </li>
-              <li>
-                <button type="button" onClick={() => setActivePage('policies')} className="hover:text-[#16A34A] underline">
-                  30-Min Lock &amp; 48-Hour Protection Policy
-                </button>
-              </li>
-            </ul>
-          </div>
-          <div className="space-y-2">
-            <p className="font-semibold text-[#111827] text-xs uppercase tracking-wide">
-              SUG Secretariat Support
-            </p>
-            <p className="text-xs text-slate-600">
-              SUG Secretariat, Abia State University, Uturu
-            </p>
-            <p className="text-xs text-slate-600 font-mono">support@absulodgesafe.ng</p>
+
+          <div className="border-t border-slate-200 pt-6 grid sm:grid-cols-2 lg:grid-cols-4 gap-6">
+            {POLICY_FOOTER_CATEGORIES.map((cat) => {
+              const sourceList = policies.length > 0 ? policies : SEED_POLICIES_WITH_VERSIONS;
+              return (
+                <div key={cat.id} className="space-y-2">
+                  <p className="font-semibold text-[#111827] text-xs uppercase tracking-wide">
+                    {cat.title}
+                  </p>
+                  <ul className="space-y-1.5 text-xs text-slate-600">
+                    {cat.slugs.map((slug) => {
+                      const found = sourceList.find((p) => p.document.slug === slug);
+                      const label = found?.document.title || slug;
+                      return (
+                        <li key={slug}>
+                          <button
+                            type="button"
+                            onClick={() => openPoliciesPage(slug)}
+                            className="text-left hover:text-[#16A34A] underline"
+                          >
+                            {label}
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              );
+            })}
           </div>
         </div>
       </footer>

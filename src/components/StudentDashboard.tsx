@@ -27,6 +27,7 @@ import {
 } from '../domain/validation';
 import { MySupportRequestsPanel } from './MySupportRequestsPanel';
 import { NotificationsPanel } from './NotificationsPanel';
+import { SignedStorageImage } from './SignedStorageMedia';
 
 const DISPUTE_REASONS: DisputeReason[] = [
   'Agent did not show up',
@@ -263,11 +264,9 @@ export function StudentDashboard() {
       `Booking Status: ${bk.status}`,
       '--------------------------------------------------------------',
       `Agent Fee (${settings.agentCommissionPct}%): ${formatNairaFromKobo(bk.breakdown.agentCommissionKobo)}`,
-      `  -> Agent (40%): ${formatNairaFromKobo(bk.breakdown.agentEarningsKobo)}`,
-      `  -> ABSU SUG (35%): ${formatNairaFromKobo(bk.breakdown.sugAllocationKobo)}`,
-      `  -> Tech Team (25%): ${formatNairaFromKobo(bk.breakdown.platformAgentShareKobo)}`,
-      `Inspection Fee (100% Platform): ${formatNairaFromKobo(bk.breakdown.infrastructureFeeKobo + bk.breakdown.inspectionFeeKobo)}`,
-      `TOTAL PLATFORM CHARGES PAID ONLINE: ${formatNairaFromKobo(bk.breakdown.totalPayableKobo)}`,
+      `Inspection Fee: ${formatNairaFromKobo(bk.breakdown.infrastructureFeeKobo + bk.breakdown.inspectionFeeKobo)}`,
+      `TOTAL BOOKING FEES PAID ONLINE: ${formatNairaFromKobo(bk.breakdown.totalPayableKobo)}`,
+      `Annual Rent Payable Direct to Landlord: ${formatNairaFromKobo(bk.breakdown.yearlyRentKobo)}`,
       `Paystack Ref: ${bk.paystackReference || bk.bookingReference}`,
     ].join('\n');
 
@@ -510,18 +509,16 @@ export function StudentDashboard() {
                     >
                       <div className="flex flex-col sm:flex-row gap-4 justify-between">
                         <div className="flex gap-4">
-                          {bk.propertyCoverUrl ? (
-                            <img
-                              src={bk.propertyCoverUrl}
-                              alt={bk.propertyTitle}
-                              referrerPolicy="no-referrer"
-                              className="w-24 h-20 rounded-xl object-cover border border-slate-200 shrink-0"
-                            />
-                          ) : (
-                            <div className="w-24 h-20 rounded-xl bg-slate-100 border border-slate-200 flex items-center justify-center text-slate-400 shrink-0">
-                              <Building2 className="w-6 h-6" />
-                            </div>
-                          )}
+                          <SignedStorageImage
+                            src={bk.propertyCoverUrl}
+                            alt={bk.propertyTitle}
+                            className="w-24 h-20 rounded-xl object-cover border border-slate-200 shrink-0"
+                            fallback={
+                              <div className="w-24 h-20 rounded-xl bg-slate-100 border border-slate-200 flex items-center justify-center text-slate-400 shrink-0">
+                                <Building2 className="w-6 h-6" />
+                              </div>
+                            }
+                          />
                           <div className="space-y-1">
                             <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 font-mono">
                               <span>{bk.bookingReference}</span>
@@ -1165,7 +1162,7 @@ export function StudentDashboard() {
               Booking: {confirmTarget.bookingReference} · {confirmTarget.propertyTitle} ({confirmTarget.roomNumber})
             </p>
             <div className="bg-green-50 border border-green-200 rounded-xl p-3.5 text-sm text-[#111827] leading-relaxed">
-              &quot;I confirm my room allocation is accurate and authorize settlement release of the held Platform Charges (40% Agent / 35% SUG / 25% Tech Team + 100% Inspection Fee).&quot;
+              &quot;I confirm my room allocation is accurate and authorize settlement release of my held booking fees ({settings.agentCommissionPct}% Agent Fee + Inspection Fee).&quot;
             </div>
             <label className="flex items-start gap-2.5 text-xs font-semibold text-[#111827] cursor-pointer">
               <input

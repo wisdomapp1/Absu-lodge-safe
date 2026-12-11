@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
+  BookOpen,
   CheckCircle2,
   Clock,
   Eye,
@@ -12,8 +13,13 @@ import {
   RefreshCw,
   ShieldCheck,
   WifiOff,
+  X,
 } from 'lucide-react';
 import { useMarketplace } from '../context/MarketplaceContext';
+import {
+  getMandatoryPoliciesForContext,
+  PolicyWithVersions,
+} from '../domain/policies';
 import {
   validatePasswordStrength,
   validatePasswordsMatch,
@@ -31,6 +37,7 @@ export function AgentInviteSetupView() {
     completeOnboardingSuccessRedirect,
     requestExpiredInviteResend,
     currentUser,
+    policies,
     completeAgentInviteOnboarding,
     completeAdminInviteOnboarding,
     completePasswordRecovery,
@@ -40,6 +47,8 @@ export function AgentInviteSetupView() {
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPw, setShowPw] = useState(false);
+  const [agreedOnboardingPolicies, setAgreedOnboardingPolicies] = useState(false);
+  const [previewPolicy, setPreviewPolicy] = useState<PolicyWithVersions | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -445,6 +454,17 @@ export function AgentInviteSetupView() {
   const mismatch =
     confirmPassword.length > 0 && !validatePasswordsMatch(newPassword, confirmPassword).valid;
 
+  const isAgentInvite = activeAuthFlow === 'agent-invite';
+  const isAdminInvite = activeAuthFlow === 'admin-invite';
+  const isInvite = isAgentInvite || isAdminInvite;
+
+  const mandatoryInvitePolicies = React.useMemo(() => {
+    if (!isInvite) return [];
+    const ctx = isAgentInvite ? 'agent_onboarding' : 'admin_onboarding';
+    const role = currentUser?.role || (isAgentInvite ? 'agent' : 'sug_admin');
+    return getMandatoryPoliciesForContext(policies, ctx, role);
+  }, [isInvite, isAgentInvite, currentUser?.role, policies]);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -459,13 +479,21 @@ export function AgentInviteSetupView() {
       setError(matchCheck.error || 'Passwords do not match.');
       return;
     }
+    if (isInvite && !agreedOnboardingPolicies) {
+      setError('You must review and agree to the mandatory ABSU LodgeSafe onboarding policies before activating your account.');
+      return;
+    }
+
+    const acceptedPolicyVersionIds = mandatoryInvitePolicies
+      .map((p) => p.publishedVersion?.versionId)
+      .filter((id): id is string => Boolean(id));
 
     setLoading(true);
     const res =
       activeAuthFlow === 'agent-invite'
-        ? await completeAgentInviteOnboarding(newPassword, confirmPassword)
+        ? await completeAgentInviteOnboarding(newPassword, confirmPassword, acceptedPolicyVersionIds)
         : activeAuthFlow === 'admin-invite'
-        ? await completeAdminInviteOnboarding(newPassword, confirmPassword)
+        ? await completeAdminInviteOnboarding(newPassword, confirmPassword, acceptedPolicyVersionIds)
         : await completePasswordRecovery(newPassword, confirmPassword);
     setLoading(false);
 
@@ -473,10 +501,6 @@ export function AgentInviteSetupView() {
       setError(res.error || 'Could not complete password setup.');
     }
   };
-
-  const isAgentInvite = activeAuthFlow === 'agent-invite';
-  const isAdminInvite = activeAuthFlow === 'admin-invite';
-  const isInvite = isAgentInvite || isAdminInvite;
 
   const adminRoleTitle =
     currentUser.role === 'sug_president'
@@ -610,6 +634,38 @@ export function AgentInviteSetupView() {
             )}
           </div>
 
+          {isInvite && mandatoryInvitePolicies.length > 0 && (
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-2">
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={agreedOnboardingPolicies}
+                  onChange={(e) => {
+                    setAgreedOnboardingPolicies(e.target.checked);
+                    if (error) setError(null);
+                  }}
+                  className="mt-0.5 w-4 h-4 accent-[#16A34A]"
+                />
+                <span className="text-xs text-slate-700 leading-relaxed">
+                  <strong className="text-[#111827]">Mandatory Governance &amp; Compliance Agreement:</strong> I have read and agree to comply with{' '}
+                  {mandatoryInvitePolicies.map((p, idx) => (
+                    <React.Fragment key={p.document.policyId}>
+                      {idx > 0 && (idx === mandatoryInvitePolicies.length - 1 ? ', and ' : ', ')}
+                      <button
+                        type="button"
+                        onClick={() => setPreviewPolicy(p)}
+                        className="font-semibold text-[#15803D] underline hover:text-[#16A34A]"
+                      >
+                        {p.document.title} (v{p.publishedVersion?.versionNumber || '1.0.0'})
+                      </button>
+                    </React.Fragment>
+                  ))}
+                  . <span className="text-rose-600">*</span>
+                </span>
+              </label>
+            </div>
+          )}
+
           {error && (
             <div className="bg-rose-50 border border-rose-200 rounded-xl p-3 text-xs text-rose-800">
               {error}
@@ -619,8 +675,8 @@ export function AgentInviteSetupView() {
           <div className="flex flex-col sm:flex-row gap-2.5">
             <button
               type="submit"
-              disabled={loading}
-              className="flex-1 min-h-[48px] py-3 px-4 bg-[#16A34A] hover:bg-[#15803D] text-white text-sm font-bold rounded-xl disabled:opacity-50"
+              disabled={loading || (isInvite && !agreedOnboardingPolicies)}
+              className="flex-1 min-h-[48px] py-3 px-4 bg-[#16A34A] hover:bg-[#15803D] text-white text-sm font-bold rounded-xl disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {loading
                 ? 'Completing Setup...'
@@ -640,6 +696,66 @@ export function AgentInviteSetupView() {
           </div>
         </form>
       </div>
+
+      {previewPolicy?.publishedVersion && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 bg-black/65 flex items-center justify-center p-4"
+        >
+          <div className="bg-white rounded-2xl max-w-2xl w-full max-h-[85vh] flex flex-col border border-slate-200 shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <BookOpen className="w-4 h-4 text-[#16A34A]" />
+                <div>
+                  <h3 className="text-sm font-display font-bold text-[#111827]">
+                    {previewPolicy.document.title}
+                  </h3>
+                  <p className="text-[11px] font-mono text-slate-500">
+                    Version {previewPolicy.publishedVersion.versionNumber} · Effective {previewPolicy.publishedVersion.effectiveDate}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPreviewPolicy(null)}
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100"
+                aria-label="Close policy preview"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 overflow-y-auto space-y-4 text-xs text-slate-700 leading-relaxed">
+              {previewPolicy.publishedVersion.sections.map((sec) => (
+                <div key={sec.id} className="space-y-1.5">
+                  <h4 className="text-sm font-bold text-[#111827]">
+                    {sec.number}. {sec.heading}
+                  </h4>
+                  {sec.paragraphs.map((p, i) => (
+                    <p key={i}>{p}</p>
+                  ))}
+                  {sec.bullets && sec.bullets.length > 0 && (
+                    <ul className="list-disc pl-5 space-y-1">
+                      {sec.bullets.map((b, i) => (
+                        <li key={i}>{b}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              ))}
+            </div>
+            <div className="px-5 py-3 border-t border-slate-200 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setPreviewPolicy(null)}
+                className="px-4 py-2 text-xs font-bold bg-[#16A34A] text-white rounded-xl"
+              >
+                Close Preview
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

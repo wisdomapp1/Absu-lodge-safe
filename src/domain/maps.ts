@@ -195,9 +195,54 @@ export function validateAgentLodgeLocation(params: {
   return { valid: true };
 }
 
+export function isDistinctLodgeEntranceCoordinate(
+  coords?: { lat?: number | null; lng?: number | null } | null,
+  gateOrigin: { lat: number; lng: number } = VERIFIED_ABSU_MAIN_GATE
+): coords is { lat: number; lng: number } {
+  if (!isValidCoordinate(coords)) return false;
+  if (!isWithinUturuArea(coords)) return false;
+  if (areCoordinatesNearlyIdentical(coords, gateOrigin, 15)) return false;
+  if (areCoordinatesNearlyIdentical(coords, LEGACY_UNVERIFIED_GATE_COORDS, 15)) return false;
+  return true;
+}
+
+export function buildGoogleMapsViewLocationUrl(
+  coords?: { lat?: number | null; lng?: number | null } | null,
+  gateOrigin: { lat: number; lng: number } = VERIFIED_ABSU_MAIN_GATE
+): string | null {
+  if (!isDistinctLodgeEntranceCoordinate(coords, gateOrigin)) return null;
+  const search = new URLSearchParams({
+    api: '1',
+    query: `${coords.lat},${coords.lng}`,
+  });
+  return `https://www.google.com/maps/search/?${search.toString()}`;
+}
+
+export function buildGoogleMapsNavigationUrl(
+  coords?: { lat?: number | null; lng?: number | null } | null,
+  options?: {
+    travelMode?: MapsTravelMode | 'walking' | 'driving' | 'two-wheeler';
+    gateOrigin?: { lat: number; lng: number };
+  }
+): string | null {
+  const gate = options?.gateOrigin || VERIFIED_ABSU_MAIN_GATE;
+  if (!isDistinctLodgeEntranceCoordinate(coords, gate)) return null;
+
+  const rawMode = String(options?.travelMode || 'driving').toUpperCase();
+  const googleTravelMode = rawMode === 'WALKING' ? 'walking' : 'driving';
+
+  const search = new URLSearchParams({
+    api: '1',
+    destination: `${coords.lat},${coords.lng}`,
+    travelmode: googleTravelMode,
+  });
+
+  return `https://www.google.com/maps/dir/?${search.toString()}`;
+}
+
 export function buildOfficialGoogleMapsDirectionsUrl(params: {
-  originLat: number;
-  originLng: number;
+  originLat?: number;
+  originLng?: number;
   originPlaceId?: string;
   destLat: number;
   destLng: number;
@@ -212,10 +257,18 @@ export function buildOfficialGoogleMapsDirectionsUrl(params: {
 
   const search = new URLSearchParams({
     api: '1',
-    origin: `${params.originLat},${params.originLng}`,
-    destination: `${params.destLat},${params.destLng}`,
-    travelmode: googleTravelMode,
   });
+
+  if (
+    params.originLat !== undefined &&
+    params.originLng !== undefined &&
+    isValidCoordinate({ lat: params.originLat, lng: params.originLng })
+  ) {
+    search.set('origin', `${params.originLat},${params.originLng}`);
+  }
+
+  search.set('destination', `${params.destLat},${params.destLng}`);
+  search.set('travelmode', googleTravelMode);
 
   if (params.originPlaceId && params.originPlaceId.trim()) {
     search.set('origin_place_id', params.originPlaceId.trim());

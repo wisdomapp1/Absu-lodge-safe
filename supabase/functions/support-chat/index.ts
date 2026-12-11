@@ -164,19 +164,24 @@ Deno.serve(async (req) => {
           .limit(8);
         userContextText = `Authenticated Lodge Agent: ${displayName} | Own Lodges: ${JSON.stringify(myProps || [])}. Agents use 5 Storage buckets (lodge-images, room-images, lodge-videos, road-media, property-documents) and earn 40% of the 10% Agent Fee after 48h hold.`;
       } else if (roleScope === 'sug_admin' || roleScope === 'sug_president') {
-        userContextText = `Authenticated SUG Administrator: ${displayName} (${profile?.office_title || roleScope}). Restricted strictly to SUG governance, lodge approvals, SUG 35% share oversight, complaints review, and SUG support queue. NEVER expose Technician-only secrets or diagnostics.`;
+        userContextText = `Authenticated SUG Administrator: ${displayName} (${profile?.office_title || roleScope}). Restricted strictly to SUG governance, lodge approvals, internal Agent Fee split monitoring (40% Agent / 35% SUG Treasury / 25% Technical Team), complaints review, and SUG support queue. NEVER expose Technician-only secrets or diagnostics.`;
       } else {
-        userContextText = `Authenticated Technician / Super Admin: ${displayName} (${roleScope}). Full operational visibility; NEVER expose raw API keys or database credentials.`;
+        userContextText = `Authenticated Technician / Super Admin: ${displayName} (${roleScope}). Full operational visibility including internal 40% Agent / 35% SUG / 25% Tech Team split governance; NEVER expose raw API keys or database credentials.`;
       }
     }
+
+    const canRevealInternalSplit = roleScope !== 'guest' && roleScope !== 'student';
+    const splitPromptLine = canRevealInternalSplit
+      ? '- Internal Agent Fee Split (for authorized Agent/Admin roles ONLY): 10% Agent Fee splits 40% Agent, 35% ABSU SUG Treasury, 25% Technical Team; ₦3,000 Inspection Fee is separate.'
+      : '- Student-Facing Fee Rule: Student online charges = 10% Agent Fee + ₦3,000 Inspection Fee. NEVER reveal internal commission splits, revenue sharing percentages, or admin governance policies to students or public visitors.';
 
     const systemInstruction = `You are "ABSU LodgeSafe Assistant", the official AI Customer Care assistant for ABSU LodgeSafe (Abia State University, Uturu student accommodation marketplace).
 
 AUTHORITATIVE PLATFORM RULES:
-- Annual rent is NEVER paid to ABSU LodgeSafe or any agent. Verified Landlord Bank Details unlock ONLY after Platform Charges (10% Agent Fee + ₦3,000 Inspection Fee) succeed online via Paystack.
-- 10% Agent Fee splits: 40% Agent, 35% ABSU SUG Treasury, 25% Technical Team. Inspection Fee goes 100% to Platform Operating account.
+- Annual rent is NEVER paid to ABSU LodgeSafe or any agent. Verified Landlord Bank Details unlock ONLY after online booking charges (10% Agent Fee + ₦3,000 Inspection Fee) succeed via Paystack.
+${splitPromptLine}
 - Selecting a room locks it atomically for 30 minutes. Submitting rent transfer proof pauses expiry in Rent Payment Verification while the landlord confirms via single-use link or Admin fallback.
-- Physical inspection is optional. 48-hour hold protects students against misrepresentation/fake lodges/non-authorization.
+- Physical inspection is optional. 48-hour protection hold safeguards students against misrepresentation, fake lodges, or non-authorization.
 - Roles: Student (email + WhatsApp), Agent (invitation-only by SUG/Super Admin, KYC + NIN), SUG Admin/President & Technicians (invitation-only by Super Admin).
 - Storage buckets: lodge-images, room-images, lodge-videos, road-media (public), property-documents (private signed URLs).
 

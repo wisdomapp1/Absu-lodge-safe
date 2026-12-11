@@ -22,6 +22,8 @@ import { isSugAdminRole, PropertyListing } from '../domain/types';
 import { AgentManagementPanel } from './AgentManagementPanel';
 import { MySupportRequestsPanel } from './MySupportRequestsPanel';
 import { NotificationsPanel } from './NotificationsPanel';
+import { PolicyManagementPanel } from './PolicyManagementPanel';
+import { SignedStorageImage } from './SignedStorageMedia';
 import { SupportInboxPanel } from './SupportInboxPanel';
 
 export function SugAdminDashboard() {
@@ -293,7 +295,7 @@ export function SugAdminDashboard() {
                         </span>
                       </div>
                       <p className="text-slate-600">
-                        {p.locationArea} · {p.category} · Agent: <strong>{p.agentName}</strong> · Rooms: {p.rooms?.length || p.availableRooms} units
+                        {p.locationArea} · {p.accommodationType || p.category} · Agent: <strong>{p.agentName}</strong> · Rooms: {p.rooms?.length || p.availableRooms} units
                       </p>
                       <p className="font-mono text-[#111827] tabular-nums">
                         Annual Rent: {formatNairaFromKobo(p.yearlyRentKobo)} · {settings.agentCommissionPct}% Agent Fee:{' '}
@@ -323,40 +325,47 @@ export function SugAdminDashboard() {
                         {p.media
                           .filter((m) => m.type === 'image')
                           .map((m) => (
-                            <img
+                            <SignedStorageImage
                               key={m.id}
                               src={m.url}
+                              storageBucket={m.storageBucket}
+                              storagePath={m.storagePath}
                               alt={m.caption}
                               className="w-20 h-14 rounded-lg object-cover border border-slate-200 shrink-0"
                             />
                           ))}
                       </div>
-                      <div className="bg-emerald-50/60 border border-emerald-200 rounded-xl p-3 space-y-1.5">
-                        <p className="font-bold text-[#15803D] flex items-center gap-1.5">
-                          <Lock className="w-3.5 h-3.5" />
-                          <span>Private Verification Documents (property-documents)</span>
-                        </p>
-                        {p.propertyDocuments && p.propertyDocuments.length > 0 ? (
-                          <div className="flex flex-wrap gap-2">
-                            {p.propertyDocuments.map((doc) => (
-                              <button
-                                key={doc.id}
-                                type="button"
-                                onClick={() => void handleOpenPrivateDoc(doc.fileName, doc.storagePath)}
-                                className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-white border border-emerald-300 rounded-lg font-semibold text-[#111827] hover:border-[#16A34A]"
-                              >
-                                <FileText className="w-3.5 h-3.5 text-[#16A34A]" />
-                                <span>{doc.fileName}</span>
-                                <ExternalLink className="w-3 h-3 text-slate-400" />
-                              </button>
-                            ))}
-                          </div>
-                        ) : (
-                          <p className="text-slate-600">
-                            Authorization Ref: <span className="font-mono">{p.landlordAuthorizationDoc}</span>
+                      {((p.propertyDocuments && p.propertyDocuments.length > 0) ||
+                        (p.landlordAuthorizationDoc &&
+                          p.landlordAuthorizationDoc !== 'Not Required' &&
+                          p.landlordAuthorizationDoc !== 'Signed_Landlord_Authorization.pdf')) && (
+                        <div className="bg-emerald-50/60 border border-emerald-200 rounded-xl p-3 space-y-1.5">
+                          <p className="font-bold text-[#15803D] flex items-center gap-1.5">
+                            <Lock className="w-3.5 h-3.5" />
+                            <span>Legacy Verification Documents (property-documents)</span>
                           </p>
-                        )}
-                      </div>
+                          {p.propertyDocuments && p.propertyDocuments.length > 0 ? (
+                            <div className="flex flex-wrap gap-2">
+                              {p.propertyDocuments.map((doc) => (
+                                <button
+                                  key={doc.id}
+                                  type="button"
+                                  onClick={() => void handleOpenPrivateDoc(doc.fileName, doc.storagePath)}
+                                  className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-white border border-emerald-300 rounded-lg font-semibold text-[#111827] hover:border-[#16A34A]"
+                                >
+                                  <FileText className="w-3.5 h-3.5 text-[#16A34A]" />
+                                  <span>{doc.fileName}</span>
+                                  <ExternalLink className="w-3 h-3 text-slate-400" />
+                                </button>
+                              ))}
+                            </div>
+                          ) : (
+                            <p className="text-slate-600">
+                              Authorization Ref: <span className="font-mono">{p.landlordAuthorizationDoc}</span>
+                            </p>
+                          )}
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex flex-wrap gap-2 shrink-0">
@@ -638,6 +647,8 @@ export function SugAdminDashboard() {
             </button>
           </form>
         )}
+
+        {tab === 'policies_mgmt' && <PolicyManagementPanel />}
 
         {tab === 'support' && (
           <div className="space-y-5">

@@ -40,16 +40,19 @@ export type LocationArea =
   | 'Uturu Main Town'
   | 'Eke-Okigwe Axis';
 
-export type PropertyCategory =
-  | 'Self Contain'
-  | 'Single Room'
-  | '2 Bedroom'
-  | '3 Bedroom'
-  | 'Face Me I Face You'
-  | 'Self-Contain'
-  | 'Two-Bedroom'
-  | 'Apartment'
-  | 'Shared Hostel';
+export const PRESET_PROPERTY_CATEGORIES = [
+  'Self Contain',
+  'Single Room',
+  '2 Bedroom',
+  '3 Bedroom',
+  'Face Me I Face You',
+  'Self-Contain',
+  'Two-Bedroom',
+  'Apartment',
+  'Shared Hostel',
+] as const;
+
+export type PropertyCategory = (typeof PRESET_PROPERTY_CATEGORIES)[number] | (string & {});
 
 export const ALLOWED_AGENT_FEES_NAIRA = [5000, 10000, 15000, 20000, 30000, 40000] as const;
 export type AllowedAgentFeeNaira = (typeof ALLOWED_AGENT_FEES_NAIRA)[number];
@@ -363,6 +366,7 @@ export interface PropertyMediaItem {
   roomNumber?: string;
   uploadedBy?: string;
   isPrivate?: boolean;
+  isCover?: boolean;
   displayOrder?: number;
   caption: string;
   fileName: string;
@@ -427,6 +431,7 @@ export interface PropertyListing {
   agentName: string;
   title: string;
   category: PropertyCategory;
+  accommodationType?: string;
   locationArea: LocationArea;
   preciseAddress: string;
   coordinates: { lat: number; lng: number };
@@ -463,7 +468,7 @@ export interface PropertyListing {
   landlordPhone: string;
   caretakerName: string;
   caretakerPhone: string;
-  landlordAuthorizationDoc: string;
+  landlordAuthorizationDoc?: string;
   lastConfirmedAt: string;
   createdAt: string;
 }
@@ -728,7 +733,8 @@ export interface AuditLogEntry {
     | 'user'
     | 'settlement'
     | 'refund'
-    | 'support_ticket';
+    | 'support_ticket'
+    | 'policy';
   targetId: string;
   summary: string;
   createdAt: string;
